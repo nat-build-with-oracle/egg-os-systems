@@ -49,6 +49,12 @@ just net-boot-pi prove        # ทดสอบใน Raspberry Pi จำลอ�
 - **ไม่รวม:** เสียงพูดภาษาไทยของ claw-linux (`./build voice`) เพราะเป็นเสียงของคน ไม่มีส่วนนี้ระบบยังทำงาน แต่ตอบเป็นข้อความอย่างเดียว
 - **คำในเอกสาร:** `black` คือคอมพิวเตอร์ในบ้านที่ส่งระบบให้ Pi, `white` คือเครื่อง build, Nat คือคนที่ถือบอร์ด, เลขแบบ `#155` คือบันทึกงานภายในของเรา
 
+## สงสัยหรืออยากแก้
+
+ทุกอย่างในนี้เป็น open source สงสัยหรือเจอจุดที่ผิด [เปิด issue](https://github.com/nat-build-with-oracle/egg-os-systems/issues/new) ได้เลย อยากแก้อะไร แก้แล้ว[ส่ง pull request](https://github.com/nat-build-with-oracle/egg-os-systems/pulls) มาได้เลย เขียนภาษาไทยหรืออังกฤษก็ได้
+
+*Questions, corrections and pull requests are welcome, in Thai or English.*
+
 ## License
 
 GPL-3.0-or-later ดู [LICENSE](LICENSE) ระบบแบบ bare metal ใช้ [Circle](https://github.com/rsta2/circle) ของ R. Stange ส่วนของคนอื่นที่แต่ละระบบใช้ อยู่ใน `LICENCES.md` ของ folder นั้น ไม่ใช่ผลิตภัณฑ์ของ Raspberry Pi Ltd.
