@@ -1,0 +1,94 @@
+What the emulated Raspberry Pi 4 gets so that it fits into a web page. It comes after tools/qemu.patch; page.c beside this file goes to net/.
+
+- hw/arm/raspi4b.c: the board with 1 GB instead of 2 GB (a real one: revision a03111), so that a tab needs less memory.
+- hw/arm/bcm2838.c: cores 1 to 3 stay off. Cat Lab OS uses one; the others would only run a waiting loop, each in a thread of its own.
+- hw/display/bcm2835_fb.c: tells net/page.c where the picture is.
+- hw/input/hid.c: tells it where keyboard and tablet keep what the Pi has not read yet, so that nothing gets lost there.
+- configs/meson/emscripten.txt: memory of the page, and what of it JavaScript may see.
+
+diff -ru a/configs/meson/emscripten.txt b/configs/meson/emscripten.txt
+--- a/configs/meson/emscripten.txt
++++ b/configs/meson/emscripten.txt
+@@ -4,8 +4,8 @@
+ objc_args = ['-pthread']
+ # -sPROXY_TO_PTHREAD link time flag always requires -pthread even during
+ # configuration so explicitly add the flag here.
+-c_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=2GB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS']
+-cpp_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=2GB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS']
++c_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=1344MB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS,HEAPU8,HEAPU32']
++cpp_link_args = ['-pthread','-sASYNCIFY=1','-sPROXY_TO_PTHREAD=1','-sFORCE_FILESYSTEM','-sALLOW_TABLE_GROWTH','-sTOTAL_MEMORY=1344MB','-sWASM_BIGINT','-sEXPORT_ES6=1','-sASYNCIFY_IMPORTS=ffi_call_js','-sEXPORTED_RUNTIME_METHODS=addFunction,removeFunction,TTY,FS,HEAPU8,HEAPU32']
+ 
+ [project options]
+ # Workaround for failure to find glib-2.0 when building idef parser,
+diff -ru a/hw/arm/bcm2838.c b/hw/arm/bcm2838.c
+--- a/hw/arm/bcm2838.c
++++ b/hw/arm/bcm2838.c
+@@ -97,7 +97,7 @@
+         /* start powered off if not enabled */
+         object_property_set_bool(OBJECT(&s_base->cpu[n].core),
+                                  "start-powered-off",
+-                                 n >= s_base->enabled_cpus, &error_abort);
++                                 n >= 1, &error_abort); /* the others only wait */
+ 
+         if (!qdev_realize(DEVICE(&s_base->cpu[n].core), NULL, errp)) {
+             return;
+diff -ru a/hw/arm/raspi4b.c b/hw/arm/raspi4b.c
+--- a/hw/arm/raspi4b.c
++++ b/hw/arm/raspi4b.c
+@@ -89,7 +89,7 @@
+     MachineClass *mc = MACHINE_CLASS(oc);
+     RaspiBaseMachineClass *rmc = RASPI_BASE_MACHINE_CLASS(oc);
+ 
+-    rmc->board_rev = 0xb03115; /* Revision 1.5, 2 Gb RAM */
++    rmc->board_rev = 0xa03111; /* Revision 1.1, 1 Gb RAM: the smallest that was sold */
+     raspi_machine_class_common_init(mc, rmc->board_rev);
+     mc->auto_create_sdcard = true;
+     mc->init = raspi4b_machine_init;
+diff -ru a/hw/display/bcm2835_fb.c b/hw/display/bcm2835_fb.c
+--- a/hw/display/bcm2835_fb.c
++++ b/hw/display/bcm2835_fb.c
+@@ -253,6 +253,8 @@
+     }
+ }
+ 
++void page_monitor(BCM2835FBState *s);   /* net/page.c */
++
+ void bcm2835_fb_reconfigure(BCM2835FBState *s, BCM2835FBConfig *newconfig)
+ {
+     s->lock = true;
+@@ -261,6 +263,7 @@
+ 
+     s->invalidate = true;
+     qemu_console_resize(s->con, s->config.xres, s->config.yres);
++    page_monitor(s);
+     s->lock = false;
+ }
+ 
+diff -ru a/hw/input/hid.c b/hw/input/hid.c
+--- a/hw/input/hid.c
++++ b/hw/input/hid.c
+@@ -525,10 +525,13 @@
+     .sync  = hid_pointer_sync,
+ };
+ 
++void page_hid(HIDState *hs);                /* net/page.c */
++
+ void hid_init(HIDState *hs, int kind, HIDEventFunc event)
+ {
+     hs->kind = kind;
+     hs->event = event;
++    page_hid(hs);
+ 
+     if (hs->kind == HID_KEYBOARD) {
+         hs->s = qemu_input_handler_register((DeviceState *)hs,
+diff -ru a/net/meson.build b/net/meson.build
+--- a/net/meson.build
++++ b/net/meson.build
+@@ -9,6 +9,7 @@
+   'filter.c',
+   'hub.c',
+   'net.c',
++  'page.c',
+   'queue.c',
+   'socket.c',
+   'stream.c',

@@ -1,0 +1,330 @@
+What the board has, and QEMU 11.2.0 has not in the same way:
+- The SD card is on the controller EMMC2, as on a Raspberry Pi 4. QEMU put it on the older controller, as on a Pi 3. That one belongs to the
+  Wi-Fi chip here.
+- The firmware sets the pins of its GPIO expander when a program asks for that. Circle does not use the card slot without this answer.
+- The firmware knows the MAC address of the Ethernet port. It can wait until the monitor begins its next picture, 60 times a second
+  (-global bcm2835-property.refresh=30 is a 4K monitor; 0: no answer). It allows a picture of 1800 lines, as our config.txt wants it.
+- USB: when a device is pulled out, its transfers end with an error, as on a real controller. QEMU forgot them, and a driver waited in vain.
+  And for tests: "glitch" of the controller makes so many answers of keyboards, mice and hubs get lost.
+
+--- a/hw/arm/bcm2838_peripherals.c
++++ b/hw/arm/bcm2838_peripherals.c
+@@ -57,8 +57,12 @@
+     /* GPIO */
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_BCM2838_GPIO);
+ 
++    /*
++     * The card slot of the board is wired to EMMC2. The older controller at
++     * 0x300000 has the Wi-Fi chip, on GPIO 34 to 39.
++     */
+     object_property_add_const_link(OBJECT(&s->gpio), "sdbus-sdhci",
+-                                   OBJECT(&s_base->sdhci.sdbus));
++                                   OBJECT(&s->emmc2.sdbus));
+     object_property_add_const_link(OBJECT(&s->gpio), "sdbus-sdhost",
+                                    OBJECT(&s_base->sdhost.sdbus));
+ 
+@@ -257,6 +261,9 @@
+     regs_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->genet), 0);
+     memory_region_add_subregion(&s->peri_low_mr, GENET_OFFSET, regs_mr);
+ 
++    /* A guest may ask the firmware for the address of this port */
++    s_base->property.macaddr = s->genet.nic_conf.macaddr;
++
+     /* GPIO */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->gpio), errp)) {
+         return;
+--- a/hw/display/bcm2835_fb.c
++++ b/hw/display/bcm2835_fb.c
+@@ -39,9 +39,13 @@
+ #define DEFAULT_VCRAM_SIZE 0x4000000
+ #define BCM2835_FB_OFFSET  0x00100000
+ 
+-/* Maximum permitted framebuffer size; experimentally determined on an rpi2 */
++/*
++ * Maximum permitted framebuffer size; experimentally determined on an rpi2.
++ * The height is twice what config.txt says as "max_framebuffer_height": 1280
++ * without that line. Our card says 1800.
++ */
+ #define XRES_MAX 3840
+-#define YRES_MAX 2560
++#define YRES_MAX 3600
+ /* Framebuffer size used if guest requests zero size */
+ #define XRES_SMALL 592
+ #define YRES_SMALL 488
+--- a/hw/gpio/bcm2838_gpio.c
++++ b/hw/gpio/bcm2838_gpio.c
+@@ -98,30 +98,7 @@
+         }
+     }
+ 
+-    /* SD controller selection (48-53) */
+-    if (s->sd_fsel != BCM2838_FSEL_GPIO_IN
+-        && (s->fsel[48] == BCM2838_FSEL_GPIO_IN)
+-        && (s->fsel[49] == BCM2838_FSEL_GPIO_IN)
+-        && (s->fsel[50] == BCM2838_FSEL_GPIO_IN)
+-        && (s->fsel[51] == BCM2838_FSEL_GPIO_IN)
+-        && (s->fsel[52] == BCM2838_FSEL_GPIO_IN)
+-        && (s->fsel[53] == BCM2838_FSEL_GPIO_IN)
+-       ) {
+-        /* SDHCI controller selected */
+-        sdbus_reparent_card(s->sdbus_sdhost, s->sdbus_sdhci);
+-        s->sd_fsel = BCM2838_FSEL_GPIO_IN;
+-    } else if (s->sd_fsel != BCM2838_FSEL_ALT0
+-               && (s->fsel[48] == BCM2838_FSEL_ALT0) /* SD_CLK_R */
+-               && (s->fsel[49] == BCM2838_FSEL_ALT0) /* SD_CMD_R */
+-               && (s->fsel[50] == BCM2838_FSEL_ALT0) /* SD_DATA0_R */
+-               && (s->fsel[51] == BCM2838_FSEL_ALT0) /* SD_DATA1_R */
+-               && (s->fsel[52] == BCM2838_FSEL_ALT0) /* SD_DATA2_R */
+-               && (s->fsel[53] == BCM2838_FSEL_ALT0) /* SD_DATA3_R */
+-              ) {
+-        /* SDHost controller selected */
+-        sdbus_reparent_card(s->sdbus_sdhci, s->sdbus_sdhost);
+-        s->sd_fsel = BCM2838_FSEL_ALT0;
+-    }
++    /* GPIO 48 to 53 have no card slot on this board, so they move no card */
+ }
+ 
+ static int gpfsel_is_out(BCM2838GpioState *s, int index)
+--- a/hw/misc/bcm2835_property.c
++++ b/hw/misc/bcm2835_property.c
+@@ -16,6 +16,7 @@
+ #include "system/dma.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
++#include "qemu/timer.h"
+ #include "trace.h"
+ #include "hw/arm/raspi_platform.h"
+ 
+@@ -314,6 +315,22 @@
+                                     resplen);
+             break;
+ 
++        case RPI_FWREQ_SET_GPIO_STATE:
++            /*
++             * The pins of the GPIO expander, which only the firmware can
++             * reach: card slot voltage, Wi-Fi power, LED. Nothing here
++             * depends on them, but the guest wants to know that it worked.
++             */
++            stl_le_phys(&s->dma_as, value + 12, 0);
++            resplen = 8;
++            break;
++
++        case RPI_FWREQ_FRAMEBUFFER_SET_VSYNC:
++            /* The answer comes when the monitor begins its next picture */
++            s->wait_for_monitor = s->refresh != 0;
++            resplen = 4;
++            break;
++
+         case RPI_FWREQ_GET_THROTTLED:
+             stl_le_phys(&s->dma_as, value + 12, 0);
+             resplen = 4;
+@@ -465,6 +482,15 @@
+     return res;
+ }
+ 
++static void bcm2835_property_answer(void *opaque)
++{
++    BCM2835PropertyState *s = opaque;
++
++    if (s->pending) {
++        qemu_set_irq(s->mbox_irq, 1);
++    }
++}
++
+ static void bcm2835_property_write(void *opaque, hwaddr offset,
+                                    uint64_t value, unsigned size)
+ {
+@@ -475,7 +501,15 @@
+         /* bcm2835_mbox should check our pending status before pushing */
+         assert(!s->pending);
+         s->pending = true;
++        s->wait_for_monitor = false;
+         bcm2835_property_mbox_push(s, value);
++        if (s->wait_for_monitor) {
++            int64_t turn = NANOSECONDS_PER_SECOND / s->refresh;
++            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++            timer_mod(s->monitor, (now / turn + 1) * turn);
++            break;
++        }
+         qemu_set_irq(s->mbox_irq, 1);
+         break;
+ 
+@@ -521,6 +555,7 @@
+ 
+     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
+     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->mbox_irq);
++    s->monitor = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcm2835_property_answer, s);
+ }
+ 
+ static void bcm2835_property_reset(DeviceState *dev)
+@@ -528,6 +563,7 @@
+     BCM2835PropertyState *s = BCM2835_PROPERTY(dev);
+ 
+     s->pending = false;
++    timer_del(s->monitor);
+ }
+ 
+ static void bcm2835_property_realize(DeviceState *dev, Error **errp)
+@@ -554,6 +590,7 @@
+ static const Property bcm2835_property_props[] = {
+     DEFINE_PROP_UINT32("board-rev", BCM2835PropertyState, board_rev, 0),
+     DEFINE_PROP_STRING("command-line", BCM2835PropertyState, command_line),
++    DEFINE_PROP_UINT32("refresh", BCM2835PropertyState, refresh, 60),
+ };
+ 
+ static void bcm2835_property_class_init(ObjectClass *klass, const void *data)
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -1666,6 +1666,8 @@
+ 
+ static int xhci_try_complete_packet(XHCITransfer *xfer)
+ {
++    XHCIState *xhci = xfer->epctx->xhci;
++
+     if (xfer->packet.status == USB_RET_ASYNC) {
+         trace_usb_xhci_xfer_async(xfer);
+         xfer->running_async = 1;
+@@ -1685,6 +1687,12 @@
+         xhci_xfer_unmap(xfer);
+     }
+ 
++    if (xfer->packet.status == USB_RET_SUCCESS && xhci->glitch &&
++        xfer->epctx->type == ET_INTR_IN) {
++        xhci->glitch--;
++        xfer->packet.status = USB_RET_IOERROR;
++    }
++
+     if (xfer->packet.status == USB_RET_SUCCESS) {
+         trace_usb_xhci_xfer_success(xfer, xfer->packet.actual_length);
+         xfer->status = CC_SUCCESS;
+@@ -1907,6 +1915,59 @@
+             xhci->slots[slotid - 1].uport->dev->attached);
+ }
+ 
++/*
++ * A device that was pulled out does not answer any more. A real controller
++ * finds that out for each of its transfers, and ends them with an error: at
++ * once, or when it is the turn of an endpoint that has turns. Until the guest
++ * has noticed that the device is gone, it may well start new ones.
++ */
++static void xhci_nobody_there(XHCIEPContext *epctx)
++{
++    XHCIState *xhci = epctx->xhci;
++    bool iso = epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN;
++    bool turns = iso || epctx->type == ET_INTR_OUT || epctx->type == ET_INTR_IN;
++    uint64_t now = xhci_mfindex_get(xhci);
++    uint64_t next = epctx->mfindex_last + epctx->interval;
++    XHCITransfer *xfer;
++    int i, length;
++
++    if (epctx->state == EP_HALTED || epctx->nr_pstreams ||
++        !epctx->ring.dequeue) {
++        return;
++    }
++    length = xhci_ring_chain_length(xhci, &epctx->ring);
++    if (length <= 0) {
++        return;
++    }
++    if (turns && now < next) {
++        timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  (next - now) * 125000);
++        return;
++    }
++    xfer = xhci_ep_alloc_xfer(epctx, length);
++    if (xfer == NULL) {
++        return;
++    }
++    for (i = 0; i < length; i++) {
++        if (!xhci_ring_fetch(xhci, &epctx->ring, &xfer->trbs[i], NULL)) {
++            xhci_die(xhci);
++            xhci_ep_free_xfer(xfer);
++            return;
++        }
++    }
++    epctx->mfindex_last = now;
++    xhci_set_ep_state(xhci, epctx, NULL, EP_RUNNING);
++    xfer->status = CC_USB_TRANSACTION_ERROR;
++    xhci_xfer_report(xfer);
++    xhci_stall_ep(xfer);                /* isochronous ones just go on */
++    xhci_set_ep_state(xhci, epctx, NULL, epctx->state);
++    xhci_ep_free_xfer(xfer);
++    if (iso) {
++        timer_mod(epctx->kick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  epctx->interval * 125000);
++    }
++}
++
+ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
+ {
+     XHCIState *xhci = epctx->xhci;
+@@ -1925,6 +1986,7 @@
+     /* If the device has been detached, but the guest has not noticed this
+        yet the 2 above checks will succeed, but we must NOT continue */
+     if (!xhci_slot_ok(xhci, epctx->slotid)) {
++        xhci_nobody_there(epctx);
+         return;
+     }
+ 
+@@ -2447,11 +2509,25 @@
+     }
+ 
+     for (ep = 0; ep < 31; ep++) {
+-        if (xhci->slots[slot].eps[ep]) {
+-            xhci_ep_nuke_xfers(xhci, slot + 1, ep + 1, 0);
++        XHCIEPContext *epctx = xhci->slots[slot].eps[ep];
++        XHCITransfer *xfer;
++
++        if (epctx) {
++            xfer = QTAILQ_FIRST(&epctx->transfers);
++            if (xfer && (xfer->running_async || xfer->running_retry)) {
++                xhci_stall_ep(xfer);
++            }
++            xhci_ep_nuke_xfers(xhci, slot + 1, ep + 1,
++                               CC_USB_TRANSACTION_ERROR);
+         }
+     }
+     xhci->slots[slot].uport = NULL;
++    for (ep = 0; ep < 31; ep++) {       /* what is still in their rings */
++        if (xhci->slots[slot].eps[ep]) {
++            timer_mod(xhci->slots[slot].eps[ep]->kick_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 125000);
++        }
++    }
+ }
+ 
+ static TRBCCode xhci_get_port_bandwidth(XHCIState *xhci, uint64_t pctx)
+@@ -3408,6 +3484,8 @@
+     XHCIPort *port;
+     unsigned int i, usbports, speedmask;
+ 
++    object_property_add_uint32_ptr(OBJECT(xhci), "glitch", &xhci->glitch,
++                                   OBJ_PROP_FLAG_READWRITE);
+     xhci->usbsts = USBSTS_HCH;
+ 
+     if (xhci->numports_2 > XHCI_MAXPORTS_2) {
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -186,6 +186,7 @@
+ 
+     /* properties */
+     uint32_t numports_2;
++    uint32_t glitch;        /* for tests: so many interrupt transfers fail */
+     uint32_t numports_3;
+     uint32_t numintrs;
+     uint32_t numslots;
+--- a/include/hw/misc/bcm2835_property.h
++++ b/include/hw/misc/bcm2835_property.h
+@@ -31,9 +31,12 @@
+ 
+     MACAddr macaddr;
+     uint32_t board_rev;
++    uint32_t refresh;
+     uint32_t addr;
+     char *command_line;
+     bool pending;
++    bool wait_for_monitor;
++    QEMUTimer *monitor;
+ };
+ 
+ #endif

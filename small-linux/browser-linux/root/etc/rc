@@ -1,0 +1,20 @@
+#!/bin/sh
+# Once, at the start: what the kernel offers, the drivers of network adapters, the settings on the card. All of the system is in the memory
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/shm /run /card
+mount -t tmpfs -o mode=1777,size=160m tmp /tmp
+mount -t tmpfs -o mode=1777,size=64m shm /dev/shm
+hostname browser-pi
+ifconfig lo 127.0.0.1 up
+echo 0 > /proc/sys/kernel/printk
+echo 8192 > /proc/sys/vm/min_free_kbytes
+mkdir -m 700 /tmp/browser && chown 101:101 /tmp/browser
+# The order matters: nobody here looks up what a driver needs
+# brcmfmac asks for its other half, brcmfmac-wcc, by itself, over /sbin/modprobe. Loaded here it came too late now and then, and the Wi-Fi of the Pi was gone
+for m in cdc_ether cdc_ncm rndis_host r8152 asix ax88179_178a libaes aes_generic ctr ccm cmac rfkill cfg80211 libarc4 mac80211 crc-ccitt \
+  rt2x00lib rt2x00usb rt2800lib rt2800usb brcmutil brcmfmac; do insmod /lib/modules/$m.ko; done
+n=0
+until mount -t vfat -o ro,noexec,nosuid,nodev,umask=077 /dev/mmcblk0p1 /card 2> /dev/null || [ $n = 100 ]; do n=$((n + 1)); usleep 100000; done

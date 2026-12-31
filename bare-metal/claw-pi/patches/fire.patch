@@ -1,0 +1,74 @@
+The small orb gets smaller while the flames burn (src/fire.h), else their tips are cut off at the edge of its column.
+And flow.c works on the flames only as far as they reach in each direction, not as far as the longest there may be, and on the burst only if there is one: the
+same picture to the last pixel (test/fire.sh), in less time
+--- a/src/core/flow.c
++++ b/src/core/flow.c
+@@ -109,6 +109,7 @@
+     uint32_t rim_phase[3], flame_phase[3];
+     double rim_amount, glint, power;
+     struct hand *hand[FLOW_HANDS];
++    int32_t tongue[SECTORS];                                   // where the flames end, as "reach"
+ };
+ 
+ TIGHT int32_t least(int32_t a, int32_t b) { return a < b ? a : b; }
+@@ -490,7 +491,7 @@
+         const int place = g < from || g >= to ? OUTSIDE : far > f->disc_from ? EDGE : INSIDE;
+         const int wide = (a1 - a0 + (1u << 25)) >> 26 != 0;    // near the centre a block goes over more sectors than sectors() thinks of
+         const int bar = wide ? far > f->shine_from && near < f->shine_to : far > f->reach[a0 >> 24] && near < f->far[a0 >> 24];
+-        const int flame = (far > f->radius && near < f->flame_end) || size(near - f->shock_at) < f->shock_far + 9 * f->units;
++        const int flame = (far > f->radius && near < (wide ? f->flame_end : f->tongue[a0 >> 24])) || (f->shock && size(near - f->shock_at) < f->shock_far + 9 * f->units);
+         const int line = far > f->rim_at - f->rim_far && near < f->rim_at + f->rim_far;
+         const int rim = f->power > 0 && flame ? FLAMES : line ? LINE : DARK;
+         rgb *o = ink + g * KNOT, window_here[KNOT], *back = o;
+@@ -666,7 +667,21 @@
+     }
+     from = least(from, f->rim_at - f->rim_far);
+     to = most(to, f->rim_at + f->rim_far);
+-    if (f->power > 0) to = most(to, most(f->flame_end, f->shock_at + f->shock_far));
++    if (f->power > 0) {                                        // how far the flames reach in a sector and its neighbours: most of them are much shorter than the longest there may be
++        int32_t tip[SECTORS], longest = 0;
++        for (int i = 0; i < SECTORS; i++) {
++            tip[i] = 0;
++            for (int k = 0; k < ANGLES / SECTORS; k++) tip[i] = most(tip[i], f->flame[i * (ANGLES / SECTORS) + k].of);
++            longest = most(longest, tip[i]);
++        }
++        for (int i = 0; i < SECTORS; i++) {
++            int32_t far = 0;
++            for (int k = -3; k <= 3; k++) far = most(far, tip[(i + k) & (SECTORS - 1)]);
++            f->tongue[i] = f->radius + far + 1;
++        }
++        f->flame_end = f->radius + longest + 1;
++        to = most(to, f->shock ? most(f->flame_end, f->shock_at + f->shock_far) : f->flame_end);
++    }
+     if (f->kind != PORTHOLE) to = most(to, f->ripple_at + f->ripple_half);
+     if (f->kind == BETWEEN) to = 1 << 30;                      // two pictures get mixed, everywhere
+     f->shine_from = from;
+@@ -888,7 +903,7 @@
+     static const double burst[3] = { 1.0, 0.92, 0.6 }, flush[3] = { 1.0, 0.91, 0.63 };     // bloom: half white, half gold
+     double t = look->time > -1e6f && look->time < 1e6f ? look->time : 0, lv = limit(look->level), bass = limit(look->bass);
+     double voice = limit(look->voice), peak = limit(look->peak), power = limit(look->power), flip = limit(look->flip);
+-    double box = limit(look->box), scale = mix(1, 0.68, box), side = f->side * scale, u = side * f->units, c[3];
++    double box = limit(look->box), scale = mix(1, 0.68, box) * (1 - 0.5 * limit(2 * look->smaller)), side = f->side * scale, u = side * f->units, c[3];
+     f->to = to;
+     f->pitch = pitch_bytes;
+     f->spectrum = look->spectrum;
+--- a/src/core/flow.h
++++ b/src/core/flow.h
+@@ -20,6 +20,7 @@
+     float box;                                                 // 0: flowengine's porthole. 1: the "voice box" of the Swift app
+     float power;                                               // 0..1: held key, flames (Swift app: "Super Saiyan")
+     const unsigned char *spectrum;                             // 256 bins; needed until the last piece of the frame is done
++    float smaller;                                             // 0: as large as always. 0.2: all of it a fifth smaller, so there is room for the flames
+     float rest, breath;                                        // 0..1, of the voice box while nobody speaks, see sound_rest: how far its
+                                                                // ripple is gone, and how much larger its glow is
+ };
+--- a/src/pi/cores.cpp
++++ b/src/pi/cores.cpp
+@@ -392,6 +392,7 @@
+         if (claw && front.console) claw_orb(large, -1, NULL);
+         else if (claw) flow = claw_orb(large, page, &to);
+         live_before(!claw || front.console);
++        l.smaller = claw && flow != large ? claw_smaller() : 0;    // around the small orb there is little room for flames
+         flow_frame(flow, &l, to, screen.pitch);
+         for (int part = 0; part < FLOW_STEPS; part++) {
+             if (stop) never_again();

@@ -1,0 +1,170 @@
+The firmware gets three seconds for each answer, as in the Linux of the Raspberry Pi (drivers/firmware/raspberrypi.c). One second was not enough there: what
+has to do with the monitor may take longer, and a late answer is still a good one. Before, whoever asked waited for ever, and all others who had a
+question waited for that one: a single answer that does not come, at the start or when a page of the picture changes, stopped the whole system. Who asks
+now hears "no", which each of our questions knows already. If two of them get no answer, one after the other, nobody asks any more until something comes.
+
+--- a/include/circle/bcmmailbox.h
++++ b/include/circle/bcmmailbox.h
+@@ -31,12 +31,18 @@
+ 		     boolean bEarlyUse = FALSE);	// do not use spinlock early
+ 	~CBcmMailBox (void);
+ 
++	/// \return 0, if no answer comes within three seconds
+ 	u32 WriteRead (unsigned nData);
+ 
++	/// \return Have the last two questions got no answer? Nobody needs to ask another one, until something comes
++	static boolean IsSilent (void);
++
++	boolean IsEarlyUse (void) const			{ return m_bEarlyUse; }
++
+ private:
+ 	void Flush (void);
+ 
+-	u32 Read (void);
++	u32 Read (u32 nData);		// the answer to this, others are too late. 0, if it does not come
+ 	void Write (u32 nData);
+ 
+ private:
+@@ -44,6 +50,7 @@
+ 	boolean m_bEarlyUse;
+ 
+ 	static CSpinLock s_SpinLock;
++	static volatile unsigned s_nMissing;	// answers, one after the other
+ };
+ 
+ #endif
+--- a/lib/bcmmailbox.cpp
++++ b/lib/bcmmailbox.cpp
+@@ -25,6 +25,8 @@
+ 
+ CSpinLock CBcmMailBox::s_SpinLock (TASK_LEVEL);
+ 
++volatile unsigned CBcmMailBox::s_nMissing = 0;
++
+ CBcmMailBox::CBcmMailBox (unsigned nChannel, boolean bEarlyUse)
+ :	m_nChannel (nChannel),
+ 	m_bEarlyUse (bEarlyUse)
+@@ -35,6 +37,16 @@
+ {
+ }
+ 
++boolean CBcmMailBox::IsSilent (void)
++{
++	if (!(read32 (MAILBOX0_STATUS) & MAILBOX_STATUS_EMPTY))		// Flush() takes it
++	{
++		s_nMissing = 0;
++	}
++
++	return s_nMissing >= 2;
++}
++
+ u32 CBcmMailBox::WriteRead (u32 nData)
+ {
+ 	PeripheralEntry ();
+@@ -48,7 +60,7 @@
+ 
+ 	Write (nData);
+ 
+-	u32 nResult = Read ();
++	u32 nResult = Read (nData);
+ 
+ 	if (!m_bEarlyUse)
+ 	{
+@@ -70,27 +82,37 @@
+ 	}
+ }
+ 
+-u32 CBcmMailBox::Read (void)
++u32 CBcmMailBox::Read (u32 nData)
+ {
+ 	u32 nResult;
+-	
++	unsigned nStartTicks = CTimer::GetClockTicks ();
++
+ 	do
+ 	{
+ 		while (read32 (MAILBOX0_STATUS) & MAILBOX_STATUS_EMPTY)
+ 		{
+-			// do nothing
++			if (CTimer::GetClockTicks () - nStartTicks > 3*CLOCKHZ)	// as long as in Linux
++			{
++				s_nMissing = s_nMissing + 1;
++
++				return 0;
++			}
+ 		}
+ 		
+ 		nResult = read32 (MAILBOX0_READ);
+ 	}
+-	while ((nResult & 0xF) != m_nChannel);		// channel number is in the lower 4 bits
++	while (nResult != (nData | m_nChannel));	// channel number is in the lower 4 bits
++
++	s_nMissing = 0;
+ 
+ 	return nResult & ~0xF;
+ }
+ 
+ void CBcmMailBox::Write (u32 nData)
+ {
+-	while (read32 (MAILBOX1_STATUS) & MAILBOX_STATUS_FULL)
++	unsigned nStartTicks = CTimer::GetClockTicks ();
++	while (   (read32 (MAILBOX1_STATUS) & MAILBOX_STATUS_FULL)
++	       && CTimer::GetClockTicks () - nStartTicks <= 3*CLOCKHZ)
+ 	{
+ 		// do nothing
+ 	}
+--- a/lib/bcmpropertytags.cpp
++++ b/lib/bcmpropertytags.cpp
+@@ -22,6 +22,7 @@
+ #include <circle/util.h>
+ #include <circle/synchronize.h>
+ #include <circle/bcm2835.h>
++#include <circle/logger.h>
+ #include <circle/memory.h>
+ #include <circle/macros.h>
+ #include <assert.h>
+@@ -82,8 +83,21 @@
+ 
+ 	s_BufferLock.Acquire ();
+ 
++	if (CBcmMailBox::IsSilent ())
++	{
++		s_BufferLock.Release ();
++
++		return FALSE;
++	}
++
++	// Eight places, one after the other: an answer that comes too late must not get into the next question
++	static unsigned s_nPlace = 0;
++	const unsigned PlaceSize = PAGE_SIZE / 8;
++	assert (nBufferSize <= PlaceSize);
++	s_nPlace = (s_nPlace + 1) % 8;
++
+ 	TPropertyBuffer *pBuffer =
+-		(TPropertyBuffer *) CMemorySystem::GetCoherentPage (COHERENT_SLOT_PROP_MAILBOX);
++		(TPropertyBuffer *) (CMemorySystem::GetCoherentPage (COHERENT_SLOT_PROP_MAILBOX) + s_nPlace * PlaceSize);
+ 
+ 	pBuffer->nBufferSize = nBufferSize;
+ 	pBuffer->nCode = CODE_REQUEST;
+@@ -95,7 +109,8 @@
+ 	DataSyncBarrier ();
+ 
+ 	u32 nBufferAddress = BUS_ADDRESS ((uintptr) pBuffer);
+-	boolean bOK = m_MailBox.WriteRead (nBufferAddress) == nBufferAddress;
++	boolean bAnswer = m_MailBox.WriteRead (nBufferAddress) == nBufferAddress;
++	boolean bOK = bAnswer;
+ 
+ 	DataMemBarrier ();
+ 
+@@ -110,5 +125,11 @@
+ 
+ 	s_BufferLock.Release ();
+ 
++	if (   !bAnswer
++	    && !m_MailBox.IsEarlyUse ())	// the very first question asks how much memory there is: no log without that
++	{
++		CLogger::Get ()->Write ("firmware", LogWarning, "No answer to question 0x%X for 3 seconds", ((TPropertyTag *) pTags)->nTagId);
++	}
++
+ 	return bOK;
+ }

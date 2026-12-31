@@ -1,0 +1,6 @@
+#!/bin/sh
+# The first program that Linux starts, see "init=" in cmdline.txt: the kitten is on the monitor before OpenWrt begins.
+# OpenWrt makes its /dev a moment later. For this one the card has a /dev of its own, with 4 files.
+/usr/lib/catlab/cable splash > /dev/null 2>&1 < /dev/null &
+ifconfig eth0 up > /dev/null 2>&1 &              # a real network port needs 2 to 4 seconds to agree with the other end
+exec /sbin/init

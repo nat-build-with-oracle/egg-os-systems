@@ -1,0 +1,191 @@
+The SD card reads and writes many blocks at once.
+
+QEMU asks the disk for each block of 512 bytes, and waits for a thread that does it. On a computer with much to do that takes a
+millisecond: more than a minute to read a file of 34 MB (the speech model), and a recording of the microphone was sometimes written too
+slowly. Now blocks that follow each other are read 64 KB at a time, and the blocks of one write command go to the disk together.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -197,6 +197,12 @@
+     uint32_t data_offset;
+     size_t data_size;
+     uint8_t data[512];
++    /* Blocks that go together, see sd_blk_read() and sd_blk_write() */
++    uint8_t blocks[64 * KiB];
++    uint64_t blocks_start;
++    uint32_t ahead_len;         /* so many bytes of them have been read ahead */
++    uint32_t unwritten_len;     /* or so many wait to be written */
++    uint64_t next_read;
+     struct {
+         uint32_t write_counter;
+         uint8_t key[RPMB_KEY_MAC_LEN];
+@@ -907,6 +913,8 @@
+     return addr;
+ }
+ 
++static void sd_blk_flush(SDState *sd);
++
+ static inline uint64_t sd_addr_to_wpnum(uint64_t addr)
+ {
+     return addr >> (HWBLOCK_SHIFT + SECTOR_SHIFT + WPGROUP_SHIFT);
+@@ -920,6 +928,7 @@
+     uint64_t sect;
+ 
+     trace_sdcard_reset();
++    sd_blk_flush(sd);
+     if (sd->blk) {
+         blk_get_geometry(sd->blk, &sect);
+     } else {
+@@ -957,6 +966,7 @@
+     sd->dat_lines = 0xf;
+     sd->cmd_line = true;
+     sd->multi_blk_cnt = 0;
++    sd->ahead_len = 0;
+ }
+ 
+ static bool sd_get_inserted(SDState *sd)
+@@ -1061,6 +1071,12 @@
+     },
+ };
+ 
++static int sd_vmstate_pre_save(void *opaque)
++{
++    sd_blk_flush(opaque);
++    return 0;
++}
++
+ static int sd_vmstate_pre_load(void *opaque)
+ {
+     SDState *sd = opaque;
+@@ -1093,6 +1109,7 @@
+     .name = "sd-card",
+     .version_id = 2,
+     .minimum_version_id = 2,
++    .pre_save = sd_vmstate_pre_save,
+     .pre_load = sd_vmstate_pre_load,
+     .post_load = sd_vmstate_post_load,
+     .fields = (const VMStateField[]) {
+@@ -1141,13 +1158,22 @@
+     qemu_notify_event();
+ }
+ 
+-static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
++/*
++ * The disk is asked by another thread, and to wait for that costs far more time
++ * than 512 bytes. So the blocks of one command WRITE_MULTIPLE_BLOCK are written
++ * together: when it has ended, or when this buffer is full. A real card, too,
++ * may lose what the command that is going on has brought, but no more.
++ */
++static void sd_blk_flush(SDState *sd)
+ {
+-    trace_sdcard_read_block(addr, len);
+-    addr += sd_part_offset(sd);
+-    if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+-        fprintf(stderr, "sd_blk_read: read error on host side\n");
++    if (!sd->unwritten_len) {
++        return;
+     }
++    if (!sd->blk || blk_pwrite(sd->blk, sd->blocks_start, sd->unwritten_len,
++                               sd->blocks, 0) < 0) {
++        fprintf(stderr, "sd_blk_flush: write error on host side\n");
++    }
++    sd->unwritten_len = 0;
+     sd_blk_done();
+ }
+ 
+@@ -1155,10 +1181,50 @@
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
+-    if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+-        fprintf(stderr, "sd_blk_write: write error on host side\n");
++    sd->ahead_len = 0;
++    if (addr != sd->blocks_start + sd->unwritten_len ||
++        sd->unwritten_len + len > sizeof(sd->blocks)) {
++        sd_blk_flush(sd);
+     }
+-    sd_blk_done();
++    if (!sd->unwritten_len) {
++        sd->blocks_start = addr;
++    }
++    memcpy(sd->blocks + sd->unwritten_len, sd->data, len);
++    sd->unwritten_len += len;
++}
++
++/*
++ * It is the same with reading: a block that follows the last one brings those
++ * behind it along. A block anywhere else comes from the disk, and alone.
++ */
++static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
++{
++    uint64_t n = len;
++    bool follows;
++    int64_t size;
++
++    trace_sdcard_read_block(addr, len);
++    sd_blk_flush(sd);
++    addr += sd_part_offset(sd);
++    follows = addr == sd->next_read;
++    if (!follows || !sd->ahead_len ||
++        addr + len > sd->blocks_start + sd->ahead_len) {
++        size = sd->blk ? blk_getlength(sd->blk) : 0;
++        if (follows && size > addr) {
++            n = MAX(len, MIN(sizeof(sd->blocks), size - addr));
++        }
++        sd->blocks_start = addr;
++        sd->ahead_len = n;
++        if (!sd->blk || blk_pread(sd->blk, addr, n, sd->blocks, 0) < 0) {
++            sd->ahead_len = 0;
++            fprintf(stderr, "sd_blk_read: read error on host side\n");
++        }
++        sd_blk_done();
++    }
++    if (sd->ahead_len) {
++        memcpy(sd->data, sd->blocks + (addr - sd->blocks_start), len);
++    }
++    sd->next_read = addr + len;
+ }
+ 
+ static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,
+@@ -1322,6 +1388,7 @@
+         }
+         sd->rpmb.result.address = frame->address;
+         addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
++        sd->ahead_len = 0;
+         if (blk_pwrite(sd->blk, addr, RPMB_DATA_LEN, frame->data, 0) < 0) {
+             error_report("sd_blk_write: write error on host side");
+             stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_WRITE_FAILURE);
+@@ -1396,6 +1463,7 @@
+         }
+         sd_blk_write(sd, erase_addr, erase_len);
+     }
++    sd_blk_flush(sd);
+ }
+ 
+ static uint32_t sd_wpbits(SDState *sd, uint64_t addr)
+@@ -2532,6 +2600,9 @@
+         return 0;
+     }
+ 
++    /* STOP_TRANSMISSION, or any other end of what was written */
++    sd_blk_flush(sd);
++
+     if (sd->state == sd_inactive_state) {
+         rtype = sd_illegal;
+         goto send_response;
+@@ -2728,6 +2799,7 @@
+             /* TODO: Check CRC before committing */
+             sd->state = sd_programming_state;
+             sd_blk_write(sd, sd->data_start, sd->data_offset);
++            sd_blk_flush(sd);
+             sd->blk_written ++;
+             sd->csd[14] |= 0x40;
+             /* Bzzzzzzztt .... Operation complete.  */
+@@ -2775,6 +2847,7 @@
+             if (sd->multi_blk_cnt != 0) {
+                 if (--sd->multi_blk_cnt == 0) {
+                     /* Stop! */
++                    sd_blk_flush(sd);
+                     sd->state = sd_transfer_state;
+                     break;
+                 }

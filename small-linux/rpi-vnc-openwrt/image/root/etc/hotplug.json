@@ -1,0 +1,26 @@
+[
+	[ "case", "ACTION", {
+		"add": [
+			[ "if",
+				[ "and", [ "has", "MAJOR" ], [ "has", "MINOR" ], [ "has", "DEVNAME" ] ],
+				[
+					[ "if",
+						[ "eq", "DEVNAME", [ "null", "zero", "full", "random", "urandom", "tty", "ptmx" ] ],
+						[ [ "makedev", "/dev/%DEVNAME%", "0666" ], [ "return" ] ]
+					],
+					[ "makedev", "/dev/%DEVNAME%", "0600" ]
+				]
+			],
+			[ "if",
+				[ "has", "FIRMWARE" ],
+				[ "load-firmware", "/lib/firmware" ]
+			]
+		],
+		"remove": [
+			[ "if",
+				[ "and", [ "has", "MAJOR" ], [ "has", "MINOR" ], [ "has", "DEVNAME" ] ],
+				[ "rm", "/dev/%DEVNAME%" ]
+			]
+		]
+	} ]
+]

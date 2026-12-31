@@ -1,0 +1,643 @@
+A USB network adapter that is plugged in and pulled out, on a Raspberry Pi 3. On top of usb.patch and network.patch.
+
+Taken from net-boot-pi/patches/10-from-flow-os.patch, which has loaded a system over an adapter on a real Pi 3 A+:
+- the CDC Ethernet driver notices the cable, ends a frame that fills its last packet, loses no beginning of a frame, and can be pulled out;
+- a net device can go away: IsNetDevice(), and whoever kept a pointer asks for it;
+- an empty packet can be sent: it ends a frame that fills its last packet;
+- the device factory passes a network adapter on to its driver, although this program has its own for keyboards and mice;
+- RTL8156 in its CDC Ethernet configuration.
+Other than there: the device is "used by tasks" (usb.patch), so its open requests end with an error when it is pulled out.
+
+diff -ru -x t -x '*.orig' a/include/circle/net/netdevlayer.h b/include/circle/net/netdevlayer.h
+--- a/include/circle/net/netdevlayer.h
++++ b/include/circle/net/netdevlayer.h
+@@ -38,7 +38,7 @@
+ 
+ 	void Process (void);
+ 
+-	// returns 0, if net device is not available yet
++	// returns 0, if net device was not available yet. The address stays when it is pulled out
+ 	const CMACAddress *GetMACAddress (void) const;
+ 
+ 	void Send (CNetBuffer *pNetBuffer);
+@@ -52,7 +52,10 @@
+ private:
+ 	TNetDeviceType m_DeviceType;
+ 	CNetConfig *m_pNetConfig;
+-	CNetDevice *m_pDevice;
++	CNetDevice *m_pDevice;		// may be gone: ask CNetDevice::IsNetDevice()
++
++	boolean m_bMACAddressValid;
++	CMACAddress m_MACAddress;
+ 
+ 	CNetBufferQueue m_TxQueue;
+ 	CNetBufferQueue m_RxQueue;
+diff -ru -x t -x '*.orig' a/include/circle/netdevice.h b/include/circle/netdevice.h
+--- a/include/circle/netdevice.h
++++ b/include/circle/netdevice.h
+@@ -49,7 +49,7 @@
+ class CNetDevice	/// Base class (interface) of net devices
+ {
+ public:
+-	virtual ~CNetDevice (void) {}
++	virtual ~CNetDevice (void);			// one at USB can be pulled out
+ 
+ 	/// \return Type of this net device
+ 	virtual TNetDeviceType GetType (void)		{ return NetDeviceTypeEthernet; }
+@@ -101,6 +101,9 @@
+ 	/// \return Pointer to the first device object of this type
+ 	static CNetDevice *GetNetDevice (TNetDeviceType Type);
+ 
++	/// \return Is this device still there? For somebody who has kept a pointer to it
++	static boolean IsNetDevice (const CNetDevice *pDevice);
++
+ protected:
+ 	void AddNetDevice (void);
+ 
+diff -ru -x t -x '*.orig' a/include/circle/usb/usbcdcethernet.h b/include/circle/usb/usbcdcethernet.h
+--- a/include/circle/usb/usbcdcethernet.h
++++ b/include/circle/usb/usbcdcethernet.h
+@@ -30,6 +30,10 @@
+ 
+ class CUSBCDCEthernetDevice : public CUSBFunction, CNetDevice
+ {
++private:
++	enum { ReceiveSize = 2048 };		// a whole number of packets at each speed. Larger than any frame
++	enum { NotifySize = 64 };		// at full speed no packet of an interrupt endpoint is larger
++
+ public:
+ 	CUSBCDCEthernetDevice (CUSBFunction *pFunction);
+ 	~CUSBCDCEthernetDevice (void);
+@@ -43,6 +47,8 @@
+ 	// pBuffer must have size FRAME_BUFFER_SIZE
+ 	boolean ReceiveFrame (void *pBuffer, unsigned *pResultLength);
+ 
++	boolean IsLinkUp (void);
++
+ 	boolean SetMulticastFilter (const u8 Groups[][MAC_ADDRESS_SIZE]);
+ 
+ private:
+@@ -50,11 +56,19 @@
+ 
+ 	u8 GetMACAddressStringIndex (void);	// returns 0 on error
+ 
++	// The control interface has an endpoint of its own. There the device tells when the network cable goes in or out.
++	const TUSBEndpointDescriptor *GetNotifyDescriptor (void);	// returns 0, if it does not have one
++	boolean WaitForNotification (void);
++	static void NotifyRoutine (CUSBRequest *pURB, void *pParam, void *pContext);
++
+ 	boolean InitMACAddress (u8 iMACAddress);
+ 
++	boolean SetPacketFilter (u16 usFilter);
++
+ private:
+ 	u8 m_uchControlInterface;
+ 	u8 m_iMACAddress;
++	const TUSBEndpointDescriptor *m_pNotifyDesc;	// has to be found before the data interface is selected
+ 	boolean m_bInterfaceOK;
+ 
+ 	CUSBEndpoint *m_pEndpointBulkIn;
+@@ -63,8 +77,21 @@
+ 	CMACAddress m_MACAddress;
+ 
+ 	CUSBRequest *volatile m_pURB;
+-	DMA_BUFFER (u8, m_RxBuffer, FRAME_BUFFER_SIZE);
++	DMA_BUFFER (u8, m_RxBuffer, ReceiveSize);
+ 	volatile unsigned m_nRxLength;
++	volatile boolean m_bRxFailed;
++	unsigned m_nRxFailedTicks;		// when we saw it
++
++	CUSBEndpoint *m_pEndpointNotify;
++	DMA_BUFFER (u8, m_NotifyBuffer, NotifySize);
++	unsigned m_nNotifyErrors;		// one after the other
++	unsigned m_nNotifyErrorTicks;		// when the last one came
++	volatile boolean m_bCableOut;		// some devices never tell, then it counts as plugged in
++
++	volatile unsigned m_nBusy;		// so many are waiting for the device
++
++	unsigned m_nDeviceNumber;
++	static unsigned s_nDeviceNumbers;	// a bit for each one in use
+ };
+ 
+ #endif
+diff -ru -x t -x '*.orig' a/lib/net/netdevlayer.cpp b/lib/net/netdevlayer.cpp
+--- a/lib/net/netdevlayer.cpp
++++ b/lib/net/netdevlayer.cpp
+@@ -35,6 +35,7 @@
+ :	m_DeviceType (DeviceType),
+ 	m_pNetConfig (pNetConfig),
+ 	m_pDevice (0),
++	m_bMACAddressValid (FALSE),
+ 	m_TxQueue (TRUE),
+ 	m_pRxBuffer (new CNetBuffer (CNetBuffer::Receive, FRAME_BUFFER_SIZE))
+ {
+@@ -104,17 +105,28 @@
+ 
+ void CNetDeviceLayer::Process (void)
+ {
+-	if (m_pDevice == 0)
++	CNetDevice *pDevice = CNetDevice::GetNetDevice (m_DeviceType);
++	if (pDevice != m_pDevice)			// one at USB comes and goes
+ 	{
+-		m_pDevice = CNetDevice::GetNetDevice (m_DeviceType);
++		m_pDevice = pDevice;
+ 		if (m_pDevice == 0)
+ 		{
++			m_TxQueue.Flush ();		// it is too late for these
++
+ 			return;
+ 		}
+ 
+ 		new CPHYTask (m_pDevice);
+ 	}
+ 
++	if (m_pDevice == 0)
++	{
++		return;
++	}
++
++	m_MACAddress = *m_pDevice->GetMACAddress ();
++	m_bMACAddressValid = TRUE;
++
+ 	DMA_BUFFER (u8, Buffer, FRAME_BUFFER_SIZE);
+ 	unsigned nLength;
+ 	CNetBuffer *pTxBuffer;
+@@ -145,7 +157,10 @@
+ 
+ 		if (!m_pDevice->SendFrame (pBuffer, nLength))
+ 		{
+-			CLogger::Get ()->Write (FromNetDev, LogWarning, "Frame dropped");
++			if (m_pDevice->IsLinkUp ())	// otherwise it was just pulled out
++			{
++				CLogger::Get ()->Write (FromNetDev, LogWarning, "Frame dropped");
++			}
+ 
+ 			delete pTxBuffer;
+ 
+@@ -171,12 +186,7 @@
+ 
+ const CMACAddress *CNetDeviceLayer::GetMACAddress (void) const
+ {
+-	if (m_pDevice == 0)
+-	{
+-		return 0;
+-	}
+-
+-	return m_pDevice->GetMACAddress ();
++	return m_bMACAddressValid ? &m_MACAddress : 0;
+ }
+ 
+ void CNetDeviceLayer::Send (CNetBuffer *pNetBuffer)
+@@ -198,11 +208,14 @@
+ 
+ boolean CNetDeviceLayer::IsRunning (void) const
+ {
+-	return m_pDevice != 0 && m_pDevice->IsLinkUp ();
++	return    m_pDevice != 0
++	       && CNetDevice::IsNetDevice (m_pDevice)
++	       && m_pDevice->IsLinkUp ();
+ }
+ 
+ boolean CNetDeviceLayer::SetMulticastFilter (const u8 Groups[][MAC_ADDRESS_SIZE])
+ {
+-	assert (m_pDevice != 0);
+-	return m_pDevice->SetMulticastFilter (Groups);
++	return    m_pDevice != 0
++	       && CNetDevice::IsNetDevice (m_pDevice)
++	       && m_pDevice->SetMulticastFilter (Groups);
+ }
+diff -ru -x t -x '*.orig' a/lib/net/phytask.cpp b/lib/net/phytask.cpp
+--- a/lib/net/phytask.cpp
++++ b/lib/net/phytask.cpp
+@@ -37,7 +37,8 @@
+ 	while (1)
+ 	{
+ 		assert (m_pDevice != 0);
+-		if (!m_pDevice->UpdatePHY ())
++		if (   !CNetDevice::IsNetDevice (m_pDevice)	// pulled out
++		    || !m_pDevice->UpdatePHY ())
+ 		{
+ 			return;
+ 		}
+diff -ru -x t -x '*.orig' a/lib/netdevice.cpp b/lib/netdevice.cpp
+--- a/lib/netdevice.cpp
++++ b/lib/netdevice.cpp
+@@ -33,6 +33,35 @@
+ 
+ CNetDevice *CNetDevice::s_pDevice[MAX_NET_DEVICES];
+ 
++CNetDevice::~CNetDevice (void)
++{
++	for (unsigned i = 0; i < s_nDeviceNumber; i++)
++	{
++		if (s_pDevice[i] == this)
++		{
++			for (s_nDeviceNumber--; i < s_nDeviceNumber; i++)
++			{
++				s_pDevice[i] = s_pDevice[i+1];
++			}
++
++			s_pDevice[i] = 0;
++		}
++	}
++}
++
++boolean CNetDevice::IsNetDevice (const CNetDevice *pDevice)
++{
++	for (unsigned i = 0; i < s_nDeviceNumber; i++)
++	{
++		if (s_pDevice[i] == pDevice)
++		{
++			return TRUE;
++		}
++	}
++
++	return FALSE;
++}
++
+ void CNetDevice::AddNetDevice (void)
+ {
+ 	if (s_nDeviceNumber < MAX_NET_DEVICES)
+diff -ru -x t -x '*.orig' a/lib/usb/dwhcidevice.cpp b/lib/usb/dwhcidevice.cpp
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -359,7 +359,8 @@
+ 	{
+ 		assert (   pURB->GetEndpoint ()->GetType () == EndpointTypeBulk
+ 		        || pURB->GetEndpoint ()->GetType () == EndpointTypeInterrupt);
+-		assert (pURB->GetBufLen () > 0);
++		assert (   pURB->GetBufLen () > 0
++			|| !pURB->GetEndpoint ()->IsDirectionIn ());	// an empty packet ends a transfer
+ 		
+ 		if (!TransferStage (pURB, pURB->GetEndpoint ()->IsDirectionIn (), FALSE, nTimeoutMs))
+ 		{
+diff -ru -x t -x '*.orig' a/lib/usb/dwhcixferstagedata.cpp b/lib/usb/dwhcixferstagedata.cpp
+--- a/lib/usb/dwhcixferstagedata.cpp
++++ b/lib/usb/dwhcixferstagedata.cpp
+@@ -79,6 +79,10 @@
+ 		}
+ 
+ 		m_nPackets = (m_nTransferSize + m_nMaxPacketSize - 1) / m_nMaxPacketSize;
++		if (m_nPackets == 0)
++		{
++			m_nPackets = 1;		// an empty one
++		}
+ 		
+ 		if (m_bSplitTransaction)
+ 		{
+diff -ru -x t -x '*.orig' a/lib/usb/usbcdcethernet.cpp b/lib/usb/usbcdcethernet.cpp
+--- a/lib/usb/usbcdcethernet.cpp
++++ b/lib/usb/usbcdcethernet.cpp
+@@ -18,9 +18,13 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ //
+ #include <circle/usb/usbcdcethernet.h>
++#include <circle/usb/usbdevice.h>
+ #include <circle/usb/usbhostcontroller.h>
+ #include <circle/usb/usbstring.h>
+ #include <circle/usb/usb.h>
++#include <circle/devicenameservice.h>
++#include <circle/sched/scheduler.h>
++#include <circle/timer.h>
+ #include <circle/logger.h>
+ #include <circle/macros.h>
+ #include <circle/util.h>
+@@ -45,22 +49,61 @@
+ }
+ PACKED;
+ 
++struct TCDCNotification
++{
++	u8	bmRequestType;
++	u8	bNotification;
++#define NETWORK_CONNECTION		0x00
++	u16	wValue;			// 0: the cable is out
++	u16	wIndex;
++	u16	wLength;
++}
++PACKED;
++
+ static const char FromCDCEthernet[] = "ucdceth";
++static const char DevicePrefix[] = "ueth";
++
++unsigned CUSBCDCEthernetDevice::s_nDeviceNumbers = 0;
+ 
+ CUSBCDCEthernetDevice::CUSBCDCEthernetDevice (CUSBFunction *pFunction)
+ :	CUSBFunction (pFunction),
+ 	m_uchControlInterface (GetInterfaceNumber ()),
+ 	m_iMACAddress (GetMACAddressStringIndex ()),
++	m_pNotifyDesc (GetNotifyDescriptor ()),
+ 	m_bInterfaceOK (SelectInterfaceByClass (10, 0, 0, 2)),
+ 	m_pEndpointBulkIn (0),
+ 	m_pEndpointBulkOut (0),
+ 	m_pURB (0),
+-	m_nRxLength (0)
++	m_nRxLength (0),
++	m_bRxFailed (FALSE),
++	m_nRxFailedTicks (0),
++	m_pEndpointNotify (0),
++	m_nNotifyErrors (0),
++	m_nNotifyErrorTicks (0),
++	m_bCableOut (FALSE),
++	m_nBusy (0),
++	m_nDeviceNumber (0)
+ {
++	GetDevice ()->SetUsedByTasks ();	// they send, and wait for the end of it
+ }
+ 
+ CUSBCDCEthernetDevice::~CUSBCDCEthernetDevice (void)
+ {
++	// It was pulled out, and that has ended all requests. But the task that waited for one has not come out of here yet.
++	while (m_nBusy > 0)
++	{
++		CScheduler::Get ()->Yield ();
++	}
++
++	if (m_nDeviceNumber != 0)
++	{
++		CDeviceNameService::Get ()->RemoveDevice (DevicePrefix, m_nDeviceNumber, FALSE);
++		s_nDeviceNumbers &= ~(1U << m_nDeviceNumber);
++	}
++
++	delete m_pEndpointNotify;
++	m_pEndpointNotify = 0;
++
+ 	delete m_pEndpointBulkOut;
+ 	m_pEndpointBulkOut = 0;
+ 
+@@ -136,8 +179,25 @@
+ 		return FALSE;
+ 	}
+ 
++	// Without it some devices take no frames for all. Others do not know this message, and take everything.
++	SetPacketFilter (PACKET_TYPE_DIRECTED | PACKET_TYPE_BROADCAST | PACKET_TYPE_ALL_MULTICAST);
++
++	for (m_nDeviceNumber = 1; m_nDeviceNumber < 31 && (s_nDeviceNumbers & (1U << m_nDeviceNumber)); m_nDeviceNumber++)
++	{
++	}
++	s_nDeviceNumbers |= 1U << m_nDeviceNumber;
++	CDeviceNameService::Get ()->AddDevice (DevicePrefix, m_nDeviceNumber, this, FALSE);
++
+ 	AddNetDevice ();
+ 
++	if (m_pNotifyDesc != 0)
++	{
++		m_pEndpointNotify = new CUSBEndpoint (GetDevice (), m_pNotifyDesc);
++		assert (m_pEndpointNotify != 0);
++
++		WaitForNotification ();		// it works without, too
++	}
++
+ 	return TRUE;
+ }
+ 
+@@ -151,7 +211,21 @@
+ 	assert (m_pEndpointBulkOut != 0);
+ 	assert (pBuffer != 0);
+ 	assert (nLength <= FRAME_BUFFER_SIZE);
+-	return GetHost ()->Transfer (m_pEndpointBulkOut, (void *) pBuffer, nLength) >= 0;
++
++	m_nBusy++;
++
++	boolean bOK = GetHost ()->Transfer (m_pEndpointBulkOut, (void *) pBuffer, nLength) >= 0;
++
++	// The device knows by a packet, which is not full, that the frame is complete. If it fits exactly, that is an empty one.
++	if (   bOK
++	    && nLength % m_pEndpointBulkOut->GetMaxPacketSize () == 0)
++	{
++		bOK = GetHost ()->Transfer (m_pEndpointBulkOut, (void *) pBuffer, 0) >= 0;
++	}
++
++	m_nBusy--;
++
++	return bOK;
+ }
+ 
+ boolean CUSBCDCEthernetDevice::ReceiveFrame (void *pBuffer, unsigned *pResultLength)
+@@ -172,17 +246,35 @@
+ 		bResult = TRUE;
+ 	}
+ 
+-	if (m_pURB == 0)
++	if (m_bRxFailed)			// that will not get better at once
++	{
++		m_bRxFailed = FALSE;
++		m_nRxFailedTicks = CTimer::Get ()->GetTicks ();
++	}
++
++	if (   m_nRxFailedTicks != 0
++	    && CTimer::Get ()->GetTicks () - m_nRxFailedTicks >= HZ/10)
++	{
++		m_nRxFailedTicks = 0;
++	}
++
++	if (   m_pURB == 0
++	    && m_nRxLength == 0			// one may have come since the question above
++	    && m_nRxFailedTicks == 0)
+ 	{
+ 		assert (m_pEndpointBulkIn != 0);
+-		m_pURB = new CUSBRequest (m_pEndpointBulkIn, m_RxBuffer, FRAME_BUFFER_SIZE);
++		m_pURB = new CUSBRequest (m_pEndpointBulkIn, m_RxBuffer, ReceiveSize);
+ 		assert (m_pURB != 0);
+ 
+ 		m_pURB->SetCompletionRoutine (CompletionRoutine, 0, this);
+ 
+-		m_pURB->SetCompleteOnNAK ();
+-
+-		GetHost ()->SubmitAsyncRequest (m_pURB);
++		// It waits in the controller until a frame comes, and ends when the device is pulled out.
++		// "Complete on NAK" would lose the beginning of a frame, if the device needs time in the middle of it.
++		if (!GetHost ()->SubmitAsyncRequest (m_pURB))
++		{
++			delete m_pURB;
++			m_pURB = 0;
++		}
+ 	}
+ 
+ 	return bResult;
+@@ -198,8 +290,12 @@
+ 	if (pURB->GetStatus () != 0)
+ 	{
+ 		assert (pThis->m_nRxLength == 0);
+-		pThis->m_nRxLength = pURB->GetResultLength ();
+-		assert (pThis->m_nRxLength <= FRAME_BUFFER_SIZE);
++		unsigned nLength = pURB->GetResultLength ();
++		pThis->m_nRxLength = nLength < FRAME_BUFFER_SIZE ? nLength : 0;		// no frame is so long
++	}
++	else
++	{
++		pThis->m_bRxFailed = TRUE;
+ 	}
+ 
+ 	delete pURB;
+@@ -207,6 +303,11 @@
+ 	pThis->m_pURB = 0;
+ }
+ 
++boolean CUSBCDCEthernetDevice::IsLinkUp (void)
++{
++	return !GetDevice ()->IsRemoved () && !m_bCableOut;
++}
++
+ boolean CUSBCDCEthernetDevice::SetMulticastFilter (const u8 Groups[][MAC_ADDRESS_SIZE])
+ {
+ 	u16 usFilter = PACKET_TYPE_DIRECTED | PACKET_TYPE_BROADCAST;
+@@ -217,11 +318,22 @@
+ 		usFilter |= PACKET_TYPE_ALL_MULTICAST;
+ 	}
+ 
+-	return GetHost ()->ControlMessage (GetEndpoint0 (),
+-					   REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_INTERFACE,
+-					   SET_ETHERNET_PACKET_FILTER,
+-					   usFilter,
+-					   m_uchControlInterface, 0, 0) >= 0;
++	return SetPacketFilter (usFilter);
++}
++
++boolean CUSBCDCEthernetDevice::SetPacketFilter (u16 usFilter)
++{
++	m_nBusy++;
++
++	boolean bOK = GetHost ()->ControlMessage (GetEndpoint0 (),
++						  REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_INTERFACE,
++						  SET_ETHERNET_PACKET_FILTER,
++						  usFilter,
++						  m_uchControlInterface, 0, 0) >= 0;
++
++	m_nBusy--;
++
++	return bOK;
+ }
+ 
+ u8 CUSBCDCEthernetDevice::GetMACAddressStringIndex (void)
+@@ -241,6 +353,90 @@
+ 	return 0;
+ }
+ 
++const TUSBEndpointDescriptor *CUSBCDCEthernetDevice::GetNotifyDescriptor (void)
++{
++	const TUSBEndpointDescriptor *pEndpointDesc;
++	while ((pEndpointDesc = (TUSBEndpointDescriptor *) GetDescriptor (DESCRIPTOR_ENDPOINT)) != 0)
++	{
++		if (   (pEndpointDesc->bmAttributes & 0x3F)     == 0x03		// Interrupt
++		    && (pEndpointDesc->bEndpointAddress & 0x80) == 0x80		// Input
++		    && (pEndpointDesc->wMaxPacketSize & 0x7FF)  >= sizeof (TCDCNotification)
++		    && (pEndpointDesc->wMaxPacketSize & 0x7FF)  <= NotifySize)
++		{
++			return pEndpointDesc;
++		}
++	}
++
++	return 0;
++}
++
++boolean CUSBCDCEthernetDevice::WaitForNotification (void)
++{
++	assert (m_pEndpointNotify != 0);
++	CUSBRequest *pURB = new CUSBRequest (m_pEndpointNotify, m_NotifyBuffer, m_pEndpointNotify->GetMaxPacketSize ());
++	assert (pURB != 0);
++
++	pURB->SetCompletionRoutine (NotifyRoutine, 0, this);
++
++	if (!GetHost ()->SubmitAsyncRequest (pURB))
++	{
++		delete pURB;
++
++		return FALSE;
++	}
++
++	return TRUE;
++}
++
++void CUSBCDCEthernetDevice::NotifyRoutine (CUSBRequest *pURB, void *pParam, void *pContext)
++{
++	CUSBCDCEthernetDevice *pThis = (CUSBCDCEthernetDevice *) pContext;
++	assert (pThis != 0);
++	assert (pURB != 0);
++
++	if (   pURB->GetStatus () == 0
++	    && pURB->GetUSBError () == USBErrorAborted)		// it was pulled out, and did not get a cable by that
++	{
++		delete pURB;
++
++		return;
++	}
++
++	boolean bGoOn = TRUE;
++	if (pURB->GetStatus () != 0)
++	{
++		const TCDCNotification *pNotification = (const TCDCNotification *) pThis->m_NotifyBuffer;
++		if (   pURB->GetResultLength () >= sizeof *pNotification
++		    && pNotification->bmRequestType == (REQUEST_IN | REQUEST_CLASS | REQUEST_TO_INTERFACE)
++		    && pNotification->bNotification == NETWORK_CONNECTION)
++		{
++			pThis->m_bCableOut = pNotification->wValue == 0;
++		}
++
++		pThis->m_nNotifyErrors = 0;
++	}
++	else if (pURB->GetUSBError () != USBErrorFrameOverrun)
++	{
++		// As in usbhiddevice.cpp: "nothing new" ends no request, so only the time tells that there were no errors in between
++		unsigned nTicks = CTimer::Get ()->GetTicks ();
++		if (nTicks - pThis->m_nNotifyErrorTicks >= 2*HZ)
++		{
++			pThis->m_nNotifyErrors = 0;
++		}
++		pThis->m_nNotifyErrorTicks = nTicks;
++
++		bGoOn = ++pThis->m_nNotifyErrors < 50;
++	}
++
++	delete pURB;
++
++	if (   !bGoOn
++	    || !pThis->WaitForNotification ())
++	{
++		pThis->m_bCableOut = FALSE;		// nobody would tell when it comes back
++	}
++}
++
+ boolean CUSBCDCEthernetDevice::InitMACAddress (u8 iMACAddress)
+ {
+ 	CUSBString MACAddressString (GetDevice ());
+@@ -260,6 +456,10 @@
+ 		for (unsigned j = 0; j < 2; j++)
+ 		{
+ 			char chChar = *pMACString++;
++			if ('a' <= chChar && chChar <= 'f')
++			{
++				chChar -= 'a'-'A';
++			}
+ 			if (chChar > '9')
+ 			{
+ 				chChar -= 'A'-'9'-1;
+diff -ru -x t -x '*.orig' a/lib/usb/usbdevice.cpp b/lib/usb/usbdevice.cpp
+--- a/lib/usb/usbdevice.cpp
++++ b/lib/usb/usbdevice.cpp
+@@ -276,6 +276,12 @@
+ 	{
+ 		ucConfigIndex++;
+ 	}
++
++	if (   m_pDeviceDesc->idVendor  == 0x0BDA	// Realtek
++	    && m_pDeviceDesc->idProduct == 0x8156)	// RTL8156: 1 its own mode, 2 NCM, 3 Ethernet
++	{
++		ucConfigIndex = 2;
++	}
+ #endif
+ 
+ 	if (m_pHost->GetDescriptor (m_pEndpoint0,
+diff -ru -x t -x '*.orig' a/lib/usb/usbdevicefactory.cpp b/lib/usb/usbdevicefactory.cpp
+--- a/lib/usb/usbdevicefactory.cpp
++++ b/lib/usb/usbdevicefactory.cpp
+@@ -97,7 +97,8 @@
+ 	{
+ 		pResult = (*s_pHIDFactory) (pParent);
+ 	}
+-	else if (s_pHIDFactory != 0)
++	else if (   s_pHIDFactory != 0
++		 && pName->Compare ("int2-6-0") != 0)	// a network adapter
+ 	{
+ 		// nobody would use it
+ 	}

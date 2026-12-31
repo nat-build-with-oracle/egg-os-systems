@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# In the tool box of browser-linux, with the internet: what the browser asks of a kernel. qemu-user writes down every system call.   calls PROGRAM OUT
+b=$1 out=$2; export HOME=/tmp QEMU_CPU=cortex-a53 QEMU_LD_PREFIX=/tmp/root
+mkdir -p /tmp/root/lib "$out"; cp -L /opt/arm64/usr/lib/aarch64-linux-gnu/*.so* /tmp/root/lib/ 2> /dev/null; ln -s lib /tmp/root/lib64
+one() { local n=$1; shift; QEMU_STRACE=1 QEMU_LOG_FILENAME=$out/$n.strace timeout 60 "$b" "$@" > "$out/$n.out" 2> "$out/$n.err"; echo "$n: exit code $?, $(wc -c < "$out/$n.out") bytes"; }
+one version version &
+one html html https://example.com/ &
+one wiki text --timeout 50000 https://en.wikipedia.org/wiki/Egg &
+export BLOOD_BROWSER_MCP_TOKEN=0123456789abcdef0123
+QEMU_STRACE=1 QEMU_LOG_FILENAME=$out/serve.strace timeout 40 "$b" serve --mcp --port 9223 > "$out/serve.out" 2> "$out/serve.err" & s=$!
+sleep 4; printf '%s\n' '["goto",{"url":"https://example.com/"}]' '["screenshot",{}]' '["goto",{"url":"https://en.wikipedia.org/wiki/Cat"}]' '["screenshot",{}]' |
+  MCP_TOKEN=$BLOOD_BROWSER_MCP_TOKEN timeout 34 python3 -I "$(dirname "$0")/../../../small-linux/browser-linux/tools/mcp.py" http://127.0.0.1:9223/mcp 2>&1 | cut -c1-160 || true
+grep -E "^Vm(Peak|HWM|RSS)|^Threads" /proc/$(pgrep -f "serve --mcp" | tail -1)/status 2> /dev/null; kill $s 2> /dev/null; wait
+for n in version html wiki serve; do echo "== $n: $(grep -aoE '^[0-9]+ [a-z_0-9]+\(' "$out/$n.strace" | awk '{print $2}' | tr -d '(' | sort | uniq -c | sort -rn | awk '{printf "%s %s, ", $2, $1}')"; done

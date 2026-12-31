@@ -1,0 +1,5 @@
+#!/bin/sh
+# OpenWrt runs this before its services. Its own version waits 4 seconds for somebody who wants to repair a router, and then looks for a place on the card where it can write
+[ -n "$PREINIT" ] || exec /sbin/init
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mkdir -p /tmp/run /tmp/state /tmp/lock /tmp/log

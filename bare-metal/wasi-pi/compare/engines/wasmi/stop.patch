@@ -1,0 +1,124 @@
+diff --git a/crates/core/src/fuel.rs b/crates/core/src/fuel.rs
+index 4f7e2b9..9b86bb2 100644
+--- a/crates/core/src/fuel.rs
++++ b/crates/core/src/fuel.rs
+@@ -3,8 +3,12 @@ use core::{
+     error::Error,
+     fmt::{self, Debug},
+     mem,
++    sync::atomic::{AtomicBool, Ordering},
+ };
+ 
++/// The flag of a [`Fuel`] that nobody stops.
++static NEVER: AtomicBool = AtomicBool::new(false);
++
+ /// Fuel costs for Wasmi IR instructions.
+ pub trait FuelCosts {
+     /// Returns the amount of bytes that can be copied for a single unit of fuel.
+@@ -238,6 +242,8 @@ pub struct Fuel {
+     enabled: bool,
+     /// The fuel costs.
+     costs: FuelCostsProvider,
++    /// Set by another core or by an interrupt: the program has to stop.
++    stop: &'static AtomicBool,
+ }
+ 
+ impl Fuel {
+@@ -247,9 +253,21 @@ impl Fuel {
+             remaining: 0,
+             enabled,
+             costs,
++            stop: &NEVER,
+         }
+     }
+ 
++    /// Takes `stop` as the flag to look at from now on.
++    pub fn set_stop(&mut self, stop: &'static AtomicBool) {
++        self.stop = stop;
++    }
++
++    /// Returns `true` if the program has to stop.
++    #[inline(always)]
++    pub fn stopped(&self) -> bool {
++        self.stop.load(Ordering::Relaxed)
++    }
++
+     /// Returns `true` if fuel metering is enabled.
+     fn is_fuel_metering_enabled(&self) -> bool {
+         self.enabled
+diff --git a/crates/wasmi/src/engine/executor/handler/exec.rs b/crates/wasmi/src/engine/executor/handler/exec.rs
+index ff63d21..ebf97e3 100644
+--- a/crates/wasmi/src/engine/executor/handler/exec.rs
++++ b/crates/wasmi/src/engine/executor/handler/exec.rs
+@@ -28,7 +28,7 @@ use crate::{
+         },
+         utils::unreachable_unchecked,
+     },
+-    errors::{FuelError, MemoryError, TableError},
++    errors::{MemoryError, TableError},
+     ir::{self, BoundedSlotSpan},
+     store::{PrunedStore, StoreError},
+ };
+@@ -69,19 +69,34 @@ execution_handler! {
+         freg64: Freg64,
+     ) -> Done = {
+         let mut args = Args::from_parts(ip, sp, mem0, mem0_len, instance, ireg, freg32, freg64);
+-        let crate::ir::decode::ConsumeFuel { fuel } = unsafe { args.decode_op() };
+-        let consumption_result = store
+-            .inner_mut()
+-            .fuel_mut()
+-            .consume_fuel_unchecked(u64::from(fuel));
+-        if let Err(FuelError::OutOfFuel { required_fuel }) = consumption_result {
+-            args.set_ip(ip);
+-            out_of_fuel!(store, args, required_fuel)
++        let crate::ir::decode::ConsumeFuel { fuel: _ } = unsafe { args.decode_op() };
++        if store.inner_mut().fuel_mut().stopped() {
++            return stopped(store, ip, sp, mem0, mem0_len, instance, ireg, freg32, freg64);
+         }
+         dispatch!(store, args)
+     }
+ }
+ 
++// Not a part of `consume_fuel`, which would save registers each time then.
++execution_handler! {
++    fn stopped(
++        store: &mut PrunedStore,
++        ip: Ip,
++        sp: Sp,
++        mem0: Mem0Ptr,
++        mem0_len: Mem0Len,
++        instance: Inst,
++        ireg: Ireg,
++        freg32: Freg32,
++        freg64: Freg64,
++    ) -> Done = {
++        let mut args = Args::from_parts(ip, sp, mem0, mem0_len, instance, ireg, freg32, freg64);
++        let crate::ir::decode::ConsumeFuel { fuel } = unsafe { args.decode_op() };
++        args.set_ip(ip);
++        out_of_fuel!(store, args, u64::from(fuel))
++    }
++}
++
+ execution_handler! {
+     fn branch(
+         store: &mut PrunedStore,
+diff --git a/crates/wasmi/src/store/mod.rs b/crates/wasmi/src/store/mod.rs
+index ef1579f..aadc615 100644
+--- a/crates/wasmi/src/store/mod.rs
++++ b/crates/wasmi/src/store/mod.rs
+@@ -200,6 +200,15 @@ impl<T> Store<T> {
+     pub fn set_fuel(&mut self, fuel: u64) -> Result<(), Error> {
+         self.inner.set_fuel(fuel)
+     }
++
++    /// Soon after `stop` has become `true` the program ends, as if its fuel had run out.
++    ///
++    /// # Note
++    ///
++    /// It is looked at where fuel would be counted, so [`Config::consume_fuel`](crate::Config::consume_fuel) has to be on.
++    pub fn set_stop(&mut self, stop: &'static ::core::sync::atomic::AtomicBool) {
++        self.inner.fuel_mut().set_stop(stop);
++    }
+ }
+ 
+ /// Generically handle an [`ArenaError`] given a contextual message.

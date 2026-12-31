@@ -1,0 +1,1245 @@
+The Wi-Fi part of Circle, for the stick with the RT3070: what the patches of ../flow-os-pi change in addon/wlan and in hostap, in one piece.
+wpa_supplicant_status() is that of ../cat-lab-wifi-stick: it also says whether there is a network with this name, and whether it has the WPA2 that we have.
+Private until Nat releases it, as 10-from-flow-os.patch.
+
+--- a/addon/wlan/bcm4343.cpp
++++ b/addon/wlan/bcm4343.cpp
+@@ -30,6 +30,8 @@
+ 
+ LOGMODULE ("bcm4343");
+ 
++#define MAX_TX_QUEUE	64		// frames, which wait for the chip
++
+ extern "C" void ether4330link (void);
+ 
+ static ether_pnp_t *s_pEtherPnpHandler = 0;
+@@ -92,6 +94,8 @@
+ 
+ 	if (waserror ())
+ 	{
++		LOGERR ("%s", up->errstr);	// "can't find brcmfmac43455-sdio.bin", for example
++
+ 		return FALSE;
+ 	}
+ 
+@@ -114,6 +118,26 @@
+ 	return &m_MACAddress;
+ }
+ 
++boolean CBcm4343Device::IsSendFrameAdvisable (void)
++{
++	assert (s_EtherDevice.oq != 0);
++	if (qlen (s_EtherDevice.oq) < MAX_TX_QUEUE)
++	{
++		return TRUE;
++	}
++
++	// the chip takes nothing at the moment, look again
++	if (!waserror ())
++	{
++		assert (s_EtherDevice.transmit != 0);
++		(*s_EtherDevice.transmit) (&s_EtherDevice);
++
++		poperror ();
++	}
++
++	return qlen (s_EtherDevice.oq) < MAX_TX_QUEUE;
++}
++
+ boolean CBcm4343Device::SendFrame (const void *pBuffer, unsigned nLength)
+ {
+ 	//hexdump (pBuffer, nLength, "wlantx");
+@@ -275,7 +299,9 @@
+ 	RegisterEventHandler (OpenNetEventHandler, this);
+ 
+ 	assert (pSSID != 0);
+-	boolean bOK = Control ("join %s %s 0 off", pSSID, "FFFFFFFFFFFF");
++	CString SSID (pSSID);
++	SSID.Replace (" ", "\\x20");		// parsecmd() takes it back
++	boolean bOK = Control ("join %s %s 0 off", (const char *) SSID, "FFFFFFFFFFFF");
+ 
+ 	m_bOpenNet = bOK;
+ 
+@@ -316,13 +342,24 @@
+ void CBcm4343Device::FrameReceived (const void *pBuffer, unsigned nLength)
+ {
+ 	assert (s_pThis != 0);
+-	s_pThis->m_RxQueue.Enqueue (pBuffer, nLength);
++
++	// a frame in the air can be longer than one on a cable, and the
++	// net device layer takes only what is shorter than its buffer
++	if (0 < nLength && nLength < FRAME_BUFFER_SIZE)
++	{
++		s_pThis->m_RxQueue.Enqueue (pBuffer, nLength);
++	}
+ }
+ 
+ void CBcm4343Device::ScanResultReceived (const void *pBuffer, unsigned nLength)
+ {
+ 	assert (s_pThis != 0);
+-	s_pThis->m_ScanResultQueue.Enqueue (pBuffer, nLength);
++
++	// so can the beacon of any stranger nearby
++	if (0 < nLength && nLength <= FRAME_BUFFER_SIZE)
++	{
++		s_pThis->m_ScanResultQueue.Enqueue (pBuffer, nLength);
++	}
+ }
+ 
+ void CBcm4343Device::OpenNetEventHandler (ether_event_type_t Type,
+--- a/addon/wlan/bcm4343.h
++++ b/addon/wlan/bcm4343.h
+@@ -42,6 +42,8 @@
+ 
+ 	const CMACAddress *GetMACAddress (void) const;
+ 
++	boolean IsSendFrameAdvisable (void);
++
+ 	boolean SendFrame (const void *pBuffer, unsigned nLength);
+ 
+ 	// pBuffer must have size FRAME_BUFFER_SIZE
+@@ -51,29 +53,29 @@
+ 
+ 	boolean SetMulticastFilter (const u8 Groups[][MAC_ADDRESS_SIZE]);
+ 
+-public:
++public:		// virtual: another WLAN device can take its place
+ 	/// \param pHandler Pointer to event handler (0 for unregister)
+ 	/// \param pContext Pointer to be handed over to the handler
+-	void RegisterEventHandler (TBcm4343EventHandler *pHandler, void *pContext);
++	virtual void RegisterEventHandler (TBcm4343EventHandler *pHandler, void *pContext);
+ 
+ 	/// \param pHandler Pointer to event handler (0 for unregister)
+-	void RegisterConnectedProvider (TBcm4343ConnectedProvider *pHandler);
++	virtual void RegisterConnectedProvider (TBcm4343ConnectedProvider *pHandler);
+ 
+ 	/// \param pFormat Device specific control command (0-terminated)
+ 	/// \return Operation successful?
+-	boolean Control (const char *pFormat, ...);
++	virtual boolean Control (const char *pFormat, ...);
+ 
+ 	/// \brief Poll for a received scan result message
+ 	/// \param pBuffer Message will be placed here, buffer must have size FRAME_BUFFER_SIZE
+ 	/// \param pResultLength Pointer to variable, which receives the valid message length
+ 	/// \return TRUE if a message is returned in buffer, FALSE if nothing has been received
+-	boolean ReceiveScanResult (void *pBuffer, unsigned *pResultLength);
++	virtual boolean ReceiveScanResult (void *pBuffer, unsigned *pResultLength);
+ 
+-	const CMACAddress *GetBSSID (void);
++	virtual const CMACAddress *GetBSSID (void);
+ 
+ 	/// \param pSSID SSID of open network to be joined
+ 	/// \return Operation successful?
+-	boolean JoinOpenNet (const char *pSSID);
++	virtual boolean JoinOpenNet (const char *pSSID);
+ 
+ 	/// \param pSSID SSID of open network to be created
+ 	/// \param nChannel 802.11 channel of open network to be created
+--- a/addon/wlan/emmc.c
++++ b/addon/wlan/emmc.c
+@@ -206,6 +206,25 @@
+ 	r[reg] = val;
+ }
+ 
++/*
++ * The controller resets itself in some microseconds. If it does not, nobody may
++ * wait for ever: this is core 0. Linux gives it 100 ms, too (sdhci.c). What
++ * comes next fails then, and the start of the chip tries again.
++ */
++static void
++ctlrwait(volatile u32int *reg, u32int bits)
++{
++	int i;
++
++	for(i = 0; *reg & bits; i++){
++		if(i == 10000){
++			print("emmc: the controller hangs, bits %x\n", bits);
++			return;
++		}
++		microdelay(10);
++	}
++}
++
+ static uint
+ clkdiv(uint d)
+ {
+@@ -280,7 +299,8 @@
+ 	volatile u32int *r;
+ 	ulong clk;
+ 
+-	emmc.dmabuf = malloc(DMABUFSZ);
++	if(emmc.dmabuf == nil)		/* a second try of the start comes here again */
++		emmc.dmabuf = malloc(DMABUFSZ);
+ 	assert(emmc.dmabuf);
+ 
+ 	clk = getclkrate(ClkEmmc);
+@@ -294,8 +314,7 @@
+ 		r[Control0], r[Control1], r[Control2]);
+ 	WR(Control1, Srsthc);
+ 	delay(10);
+-	while(r[Control1] & Srsthc)
+-		;
++	ctlrwait(&r[Control1], Srsthc);
+ 	WR(Control1, Srstdata);
+ 	delay(10);
+ 	WR(Control1, 0);
+@@ -326,11 +345,16 @@
+ static void
+ emmcenable(void)
+ {
++	static int connected;
++
+ 	emmcclk(Initfreq);
+ 	WR(Irpten, 0);
+ 	WR(Irptmask, ~0);
+ 	WR(Interrupt, ~0);
+-	intrenable(IRQmmc, mmcinterrupt, nil, 0, "mmc");
++	if(!connected){			/* this works only once */
++		connected = 1;
++		intrenable(IRQmmc, mmcinterrupt, nil, 0, "mmc");
++	}
+ }
+ 
+ int
+@@ -345,7 +369,9 @@
+ 		if(!wait)
+ 			return 0;
+ 		WR(Irpten, r[Irpten] | Cardintr);
+-		sleep(&emmc.cardr, cardintready, 0);
++		tsleep(&emmc.cardr, cardintready, 0, 10000);
++		if(((i = r[Interrupt]) & Cardintr) == 0)
++			break;		/* nothing for so long: who calls asks the chip, which answers if it is still there */
+ 	}
+ 	WR(Interrupt, Cardintr);
+ 	return i;
+@@ -386,20 +412,16 @@
+ 		print("emmccmd: need to reset Cmdinhibit intr %x stat %x\n",
+ 			r[Interrupt], r[Status]);
+ 		WR(Control1, r[Control1] | Srstcmd);
+-		while(r[Control1] & Srstcmd)
+-			;
+-		while(r[Status] & Cmdinhibit)
+-			;
++		ctlrwait(&r[Control1], Srstcmd);
++		ctlrwait(&r[Status], Cmdinhibit);
+ 	}
+ 	if((r[Status] & Datinhibit) &&
+ 	   ((c & Isdata) || (c & Respmask) == Resp48busy)){
+ 		print("emmccmd: need to reset Datinhibit intr %x stat %x\n",
+ 			r[Interrupt], r[Status]);
+ 		WR(Control1, r[Control1] | Srstdata);
+-		while(r[Control1] & Srstdata)
+-			;
+-		while(r[Status] & Datinhibit)
+-			;
++		ctlrwait(&r[Control1], Srstdata);
++		ctlrwait(&r[Status], Datinhibit);
+ 	}
+ 	WR(Arg1, arg);
+ 	if((i = (r[Interrupt] & ~Cardintr)) != 0){
+@@ -418,8 +440,7 @@
+ 		WR(Interrupt, i);
+ 		if(r[Status]&Cmdinhibit){
+ 			WR(Control1, r[Control1]|Srstcmd);
+-			while(r[Control1]&Srstcmd)
+-				;
++			ctlrwait(&r[Control1], Srstcmd);
+ 		}
+ 		error(Eio);
+ 	}
+@@ -500,11 +521,22 @@
+ static void
+ emmciosetup(int write, void *buf, int bsize, int bcount)
+ {
++	volatile u32int *r;
++
+ 	USED(write);
+ 	USED(buf);
+ #if RASPPI >= 5
+ 	emmc.blksize = bsize;
+ #endif
++	/*
++	 * The controller ignores a new block size as long as a transfer that
++	 * broke off counts as active. What emmccmd() does would be too late.
++	 */
++	r = (u32int*)EMMCREGS;
++	if(r[Status] & Datinhibit){
++		WR(Control1, r[Control1] | Srstdata);
++		ctlrwait(&r[Control1], Srstdata);
++	}
+ 	WR(Blksizecnt, bcount<<16 | bsize);
+ }
+ 
+@@ -514,6 +546,7 @@
+ 	volatile u32int *r;
+ #if RASPPI <= 4
+ 	uchar *dmabuf = 0;
++	unsigned now;			/* like m->ticks, which starts again at 0 some day */
+ #else
+ 	u32int mask = write ? Writerdy : Readrdy;
+ 	u32int *p = (u32int *)buf;
+@@ -542,7 +575,21 @@
+ 	}else
+ 		dmastart(DmaChanEmmc, DmaDevEmmc, DmaD2M,
+ 			(void *) &r[Data], dmabuf ? dmabuf : buf, len);
+-	if(dmawait(DmaChanEmmc) < 0)
++	/*
++	 * After an error on the bus the DMA waits for the rest of the data for
++	 * ever, and this core with it. So ask the controller first. All goes well
++	 * in less than a millisecond; else the other tasks have to go on.
++	 */
++	now = m->ticks;
++	while((r[Interrupt] & (Datadone|Err)) == 0)
++		if(m->ticks-now > 1){
++			WR(Irpten, r[Irpten]|Datadone|Err);
++			tsleep(&emmc.r, datadone, 0, 1000);
++			break;
++		}
++	if((r[Interrupt] & (Datadone|Err)) != Datadone)
++		dmacancel(DmaChanEmmc);		/* the error gets reported below */
++	else if(dmawait(DmaChanEmmc) < 0)
+ 		error(Eio);
+ 	if(!write){
+ 		cachedinvse(dmabuf ? dmabuf : buf, len);
+--- a/addon/wlan/ether4330.c
++++ b/addon/wlan/ether4330.c
+@@ -32,6 +32,7 @@
+ 
+ 	Corescansz = 512,
+ 	Uploadsz = 2048,
++	Configsz = 8192,	/* the whole file, there is only one piece */
+ 
+ 	Wifichan = 0,		/* default channel */
+ 	Firmwarecmp	= 1,
+@@ -200,7 +201,7 @@
+ 	int	socramrev;
+ 	ulong	socramsize;
+ 	ulong	rambase;
+-	short	reqid;
++	ushort	reqid;
+ 	uchar	fcmask;
+ 	uchar	txwindow;
+ 	uchar	txseq;
+@@ -319,6 +320,7 @@
+ static void wlsetvar(Ctlr*, char*, void*, int);
+ static void etherbcmscan(void *a, uint secs);
+ static void callevhndlr(Ctlr*, ether_event_type_t, const ether_event_params_t *);
++static void linkdown(Ctlr*);
+ 
+ static uchar*
+ put2(uchar *p, short v)
+@@ -497,9 +499,11 @@
+ 	int i;
+ 
+ #if RASPPI <= 4
++#if RASPPI <= 3
+ 	/* disconnect emmc from SD card (connect sdhost instead) */
+ 	for(i = 48; i <= 53; i++)
+ 		gpiosel(i, Alt0);
++#endif				/* on a Raspberry Pi 4 these pins belong to the Ethernet chip */
+ 	/* connect emmc to wifi */
+ 	for(i = 34; i <= 39; i++){
+ 		gpiosel(i, Alt3);
+@@ -527,6 +531,25 @@
+ 	sdio.enable();
+ 	sdiocmd(GO_IDLE_STATE, 0);
+ 	ocr = trysdiocmd(IO_SEND_OP_COND, 0);
++	if(ocr == 0){
++		/*
++		 * No answer. After a restart without a loss of power the chip still has
++		 * its address, and only a reset makes it listen to this once more.
++		 * GO_IDLE_STATE is none for it. (Linux always does this: sdio_reset)
++		 */
++		trysdiocmd(IO_RW_DIRECT, 1<<31 | Ioabort<<9 | 1<<3);
++		ocr = trysdiocmd(IO_SEND_OP_COND, 0);
++	}
++	if(ocr == 0){
++		/*
++		 * Or it has an address, and the command that selects it got lost. Then
++		 * it hears nothing but the two for that, not even a reset.
++		 */
++		rca = trysdiocmd(SEND_RELATIVE_ADDR, 0) >> Rcashift;
++		trysdiocmd(SELECT_CARD, rca << Rcashift);
++		trysdiocmd(IO_RW_DIRECT, 1<<31 | Ioabort<<9 | 1<<3);
++		ocr = trysdiocmd(IO_SEND_OP_COND, 0);
++	}
+ 	i = 0;
+ 	while((ocr & (1<<31)) == 0){
+ 		if(++i > 5){
+@@ -670,10 +693,15 @@
+ 	poperror();
+ }
+ 
++/*
++ * Only for the start, more than a megabyte. It does no harm if the chip gets a
++ * piece twice, so one lost command does not cost all of it.
++ */
+ static void
+ sbmem(int write, uchar *buf, int len, ulong off)
+ {
+ 	ulong n;
++	int retry;
+ 
+ 	n = ROUNDUP(off, Sbwsize) - off;
+ 	if(n == 0)
+@@ -681,8 +709,13 @@
+ 	while(len > 0){
+ 		if(n > len)
+ 			n = len;
++		retry = 0;
++		while(waserror())
++			if(++retry == 10)
++				nexterror();
+ 		sbwindow(off);
+ 		sbrw(Fn1, write, buf, n, off & (Sbwsize-1));
++		poperror();
+ 		off += n;
+ 		buf += n;
+ 		len -= n;
+@@ -690,13 +723,38 @@
+ 	}
+ }
+ 
++/*
++ * Both sides forget the rest of a packet that broke off. This must not fail:
++ * who calls it still has a lock. But the chip should hear it: else it takes
++ * the next packet for the rest of this one.
++ */
++static void
++haltframe(int halt, int left)
++{
++	int i;
++
++	i = 0;
++	while(waserror())
++		if(++i == 3)
++			return;
++	cfgw(Framectl, halt);
++	poperror();
++	if(waserror())
++		return;
++	for(i = 0; i < 1000 && (cfgr(left+1) | cfgr(left)) != 0; i++)
++		;
++	poperror();
++}
++
+ static void
+ packetrw(int write, uchar *buf, int len)
+ {
+ 	uchar b[2048];
++	uchar *start;
+ 	int n, m;
+ 	int retry;
+ 
++	start = buf;
+ 	n = 2048;
+ 	while(len > 0){
+ 		m = n;
+@@ -705,8 +763,10 @@
+ 		retry = 0;
+ 		while(waserror()){
+ 			sdioabort(Fn2);
+-			if(++retry == 3)
++			/* what was read is gone, a second try would get what follows; what gets written starts again with its first byte */
++			if(!write || buf != start || ++retry == 3)
+ 				nexterror();
++			haltframe(Wfhalt, Wfrmcnt);
+ 		}
+ 		if (m != n){
+ 			if (write)
+@@ -1077,8 +1137,9 @@
+ 	Chan *c;
+ 	uchar *buf;
+ 	uchar *cbuf;
+-	int off, n;
++	int off, n, size;
+ 
++	size = isconfig ? Configsz : Uploadsz;
+ 	buf = cbuf = nil;
+ 	c = findfirmware(file);
+ 	if(waserror()){
+@@ -1087,17 +1148,17 @@
+ 		sdfree(cbuf);
+ 		nexterror();
+ 	}
+-	buf = sdmalloc(Uploadsz);
++	buf = sdmalloc(size);
+ 	if(buf == nil)
+ 		error(Enomem);
+ 	if(Firmwarecmp){
+-		cbuf = sdmalloc(Uploadsz);
++		cbuf = sdmalloc(size);
+ 		if(cbuf == nil)
+ 			error(Enomem);
+ 	}
+ 	off = 0;
+ 	for(;;){
+-		n = devtab[c->type]->read(c, buf, Uploadsz, off);
++		n = devtab[c->type]->read(c, buf, size, off);
+ 		if(n <= 0)
+ 			break;
+ 		if(isconfig){
+@@ -1243,6 +1304,20 @@
+  * Communication of data and control packets
+  */
+ 
++/*
++ * The chip is of no use any more. Whoever shows the state of the link has to
++ * know. Only rproc() comes here, as with the events of the chip itself.
++ */
++static void
++giveup(Ctlr *ctl, const char *why)
++{
++	warning(why);
++	if(ctl->status == Connected){
++		linkdown(ctl);
++		callevhndlr(ctl, ether_event_disassoc, 0);
++	}
++}
++
+ static void
+ intwait(Ctlr *ctlr, int wait)
+ {
+@@ -1267,6 +1342,8 @@
+ 			cfgwritel(Fn1, ctlr->sdregs + Sbmbox, 2);	/* ack */
+ 			if(mbox & 0x8)
+ 				print("ether4330: firmware ready\n");
++			if(mbox & 0x10)
++				giveup(ctlr, "The program in the Wi-Fi chip has crashed, only a restart helps");
+ 		}
+ 		if(ints & FrameInt)
+ 			break;
+@@ -1284,6 +1361,12 @@
+ 	b = allocb(2048);
+ 	p = (Sdpcm*)b->wp;
+ 	qlock(&ctl->pktlock);
++	if(waserror()){
++		haltframe(Rfhalt, Rfrmcnt);
++		qunlock(&ctl->pktlock);
++		freeb(b);
++		nexterror();
++	}
+ 	for(;;){
+ 		packetrw(0, b->wp, sizeof(*p));
+ 		len = p->len[0] | p->len[1]<<8;
+@@ -1296,11 +1379,7 @@
+ 		if(lenck != (len ^ 0xFFFF) ||
+ 		   len < sizeof(*p) || len > 2048){
+ 			print("ether4330: wlreadpkt error len %.4x lenck %.4x\n", len, lenck);
+-			cfgw(Framectl, Rfhalt);
+-			while(cfgr(Rfrmcnt+1))
+-				;
+-			while(cfgr(Rfrmcnt))
+-				;
++			haltframe(Rfhalt, Rfrmcnt);
+ 			continue;
+ 		}
+ 		if(len > sizeof(*p))
+@@ -1308,10 +1387,32 @@
+ 		b->wp += len;
+ 		break;
+ 	}
++	poperror();
+ 	qunlock(&ctl->pktlock);
+ 	return b;
+ }
+ 
++/*
++ * How many packets the chip still takes. Commands go out without a look at
++ * this, so the count can be beyond the window: "equal" is not enough of a test
++ */
++static int
++credits(Ctlr *ctl)
++{
++	return (signed char)(ctl->txwindow - ctl->txseq);
++}
++
++static int
++nothingwaits(void *a)
++{
++	Ether *edev;
++	Ctlr *ctl;
++
++	edev = a;
++	ctl = edev->ctlr;
++	return qlen(edev->oq) == 0 && !ctl->tlock.locked;
++}
++
+ static void
+ txstart(Ether *edev)
+ {
+@@ -1329,7 +1430,7 @@
+ 	}
+ 	for(;;){
+ 		lock(&ctl->txwinlock);
+-		if(ctl->txseq == ctl->txwindow){
++		if(credits(ctl) <= 0){
+ 			//print("f");
+ 			unlock(&ctl->txwinlock);
+ 			break;
+@@ -1351,21 +1452,17 @@
+ 		put2(p->len, len);
+ 		put2(p->lenck, ~len);
+ 		p->chanflg = 2;
+-		p->seq = ctl->txseq;
+ 		p->doffset = off;
+ 		put4(b->rp + off, 0x20);	/* BDC header */
+ 		if(iodebug) dump("send", b->rp, len);
+ 		qlock(&ctl->pktlock);
+ 		if(waserror()){
+-			if(iodebug) print("halt frame %x %x\n", cfgr(Wfrmcnt+1), cfgr(Wfrmcnt+1));
+-			cfgw(Framectl, Wfhalt);
+-			while(cfgr(Wfrmcnt+1))
+-				;
+-			while(cfgr(Wfrmcnt))
+-				;
++			haltframe(Wfhalt, Wfrmcnt);
+ 			qunlock(&ctl->pktlock);
++			freeb(b);
+ 			nexterror();
+ 		}
++		p->seq = ctl->txseq;	/* now: wlcmd may have sent something while we waited for the lock */
+ 		packetrw(1, b->rp, len);
+ 		ctl->txseq++;
+ 		poperror();
+@@ -1386,17 +1483,37 @@
+ 	Cmd *q;
+ 	int flowstart;
+ 	int bdc;
++	int n;
++	int fails;
+ 
+ 	edev = a;
+ 	ctl = edev->ctlr;
+ 	flowstart = 0;
++	n = 0;
++	fails = 0;
+ 	for(;;){
++		if(++n % 8 == 0)	/* the others get their turn, however much arrives */
++			sched();
+ 		if(flowstart){
+ 			//print("F");
+ 			flowstart = 0;
+ 			txstart(edev);
+ 		}
++		if(waserror()){		/* an error on the bus: this packet is lost, the next may be good */
++			if(fails < 10)
++				fails++;
++			if(fails < 8)
++				print("ether4330: a packet is lost: %s\n", up->errstr);
++			else if(fails == 8)	/* and 1.3 s after the first time */
++				giveup(ctl, "The Wi-Fi chip does not answer");
++			tsleep(&up->sleep, return0, nil, 5<<fails);	/* 10 ms, but 5 s if nothing works any more */
++			continue;
++		}
+ 		b = wlreadpkt(ctl);
++		poperror();
++		if(fails >= 8)
++			warning("The Wi-Fi chip answers again");
++		fails = 0;
+ 		if(b == nil){
+ 			intwait(ctl, 1);
+ 			continue;
+@@ -1405,7 +1522,7 @@
+ 		if(p->window != ctl->txwindow || p->fcmask != ctl->fcmask){
+ 			lock(&ctl->txwinlock);
+ 			if(p->window != ctl->txwindow){
+-				if(ctl->txseq == ctl->txwindow)
++				if(credits(ctl) <= 0)
+ 					flowstart = 1;
+ 				ctl->txwindow = p->window;
+ 			}
+@@ -1673,7 +1790,7 @@
+ {
+ 	int n;
+ 
+-	sleep(&ctl->joinr, joindone, ctl);
++	tsleep(&ctl->joinr, joindone, ctl, 20000);	/* 0 if the chip never tells how it ended */
+ 	n = ctl->joinstatus;
+ 	ctl->joinstatus = 0;
+ 	return n - 1;
+@@ -1719,6 +1836,10 @@
+ 	put4(q->len, tlen);
+ 	put2(q->flags, write? 2 : 0);
+ 	put2(q->id, ++ctl->reqid);
++	if(ctl->rsp != nil){	/* the answer to the command before came after all, but too late */
++		freeb(ctl->rsp);
++		ctl->rsp = nil;
++	}
+ 	put4(q->status, 0);
+ 	b->wp += sizeof(*q);
+ 
+@@ -1729,16 +1850,25 @@
+ 	b->wp += tlen;
+ 
+ 	if(iodebug) dump("cmd", b->rp, len);
++	if(waserror()){
++		haltframe(Wfhalt, Wfrmcnt);
++		qunlock(&ctl->pktlock);
++		nexterror();
++	}
+ 	packetrw(1, b->rp, len);
++	poperror();
+ 	ctl->txseq++;
+ 	qunlock(&ctl->pktlock);
+ 	freeb(b);
+ 	b = nil;
+ 	USED(b);
+-	sleep(&ctl->cmdr, cmddone, ctl);
++	tsleep(&ctl->cmdr, cmddone, ctl, 5000);
+ 	b = ctl->rsp;
+ 	ctl->rsp = nil;
+-	assert(b != nil);
++	if(b == nil){
++		print("ether4330: no answer to command %d\n", op);
++		error("wlcmd: no answer");
++	}
+ 	p = (Sdpcm*)b->rp;
+ 	q = (Cmd*)(b->rp + p->doffset);
+ 	if(q->status[0] | q->status[1] | q->status[2] | q->status[3]){
+@@ -1901,6 +2031,7 @@
+ 		assert(p == params + sizeof(params) - 4);
+ 	}
+ 
++	ctl->joinstatus = 0;	/* the end of something else, like roaming, does not count */
+ 	wlsetvar(ctl, "join", params, chan? sizeof params : sizeof params - 4);
+ 	ctl->status = Connecting;
+ 	switch(waitjoin(ctl)){
+@@ -2476,11 +2607,9 @@
+ 		break;
+ 	case CMjoin:	/* join essid bssid channel wep|on|off|wpakey */
+ 		if(strcmp(cb->f[1], "") != 0){	/* empty string for no change */
+-			if(cistrcmp(cb->f[1], "default") != 0){
+-				strncpy(ctlr->essid, cb->f[1], sizeof(ctlr->essid)-1);
+-				ctlr->essid[sizeof(ctlr->essid)-1] = 0;
+-			}else
+-				memset(ctlr->essid, 0, sizeof(ctlr->essid));
++			/* "default" is a name like any other: some access points have it */
++			strncpy(ctlr->essid, cb->f[1], sizeof(ctlr->essid)-1);
++			ctlr->essid[sizeof(ctlr->essid)-1] = 0;
+ 		}else if(ctlr->essid[0] == 0)
+ 			cmderror(cb, "essid not set");
+ 		if(parseether(ea, cb->f[2]) < 0)
+@@ -2514,6 +2643,8 @@
+ 			cmderror(cb, "bad ether addr");
+ 		if(wpaparsekey(&ctlr->keys[0], &iv, cb->f[2]))
+ 			cmderror(cb, "bad wpa key");
++		if(ct->index == CMtxkey)	/* the last message of the handshake must not be encrypted with it */
++			tsleep(&ctlr->cmdr, nothingwaits, edev, 200);
+ 		wlwpakey(ctlr, ct->index, iv, ea);
+ 		break;
+ 	case CMdisassoc:	/* disassoc reason */
+@@ -2598,6 +2729,7 @@
+ etherbcmattach(Ether* edev)
+ {
+ 	Ctlr *ctlr;
++	int tries;
+ 
+ 	ctlr = edev->ctlr;
+ 	qlock(&ctlr->alock);
+@@ -2607,17 +2739,46 @@
+ 		nexterror();
+ 	}
+ 	if(ctlr->edev == nil){
++		/*
++		 * More than a megabyte goes over the bus here. One error in it, and
++		 * there would be no Wi-Fi until the computer starts again.
++		 */
++		tries = 1;
++		while(waserror()){
++			if(tries == 10 || strcmp(up->errstr, Eio) != 0)
++				nexterror();
++			if(tries++ < 4)
++				warning("The Wi-Fi chip did not start, one more try");
++			ctlr->chipid = 0;
++			if(tries > 2){
++				wlanpower(0);
++				tsleep(&up->sleep, return0, nil, 50);
++				wlanpower(1);
++			}
++			tsleep(&up->sleep, return0, nil, tries < 5 ? 500 : 2000);
++		}
+ 		if(ctlr->chipid == 0){
+ 			sdioinit();
+ 			sbinit(ctlr);
+ 		}
+ 		fwload(ctlr);
+ 		sbenable(ctlr);
++		poperror();
+ 		kproc("wifireader", rproc, edev);
+ 		kproc("wifitimer", lproc, edev);
++		/* The same for its settings. Its program runs now, and stays. */
++		tries = 1;
++		while(waserror()){
++			if(tries == 10)
++				nexterror();
++			if(tries++ < 4)
++				warning("The Wi-Fi chip did not take its settings, one more try");
++			tsleep(&up->sleep, return0, nil, tries < 5 ? 500 : 2000);
++		}
+ 		if(ctlr->regufile)
+ 			reguload(ctlr, ctlr->regufile);
+ 		wlinit(edev, ctlr);
++		poperror();
+ 		ctlr->edev = edev;
+ 	}
+ 	qunlock(&ctlr->alock);
+--- a/addon/wlan/hostap/src/drivers/driver_circle.cpp
++++ b/addon/wlan/hostap/src/drivers/driver_circle.cpp
+@@ -39,6 +39,7 @@
+ 
+ }
+ 
++#include <circle/logger.h>
+ #include <circle/netdevice.h>
+ #include <circle/macaddress.h>
+ #include <circle/string.h>
+@@ -139,6 +140,12 @@
+ 	return 0;
+ }
+ 
++// Without a country, which stands in this list, associate() refuses each try. Its message goes to nobody.
++extern "C" int wpa_driver_circle_knows_country (const char *alpha2)
++{
++	return is_valid_country_code (alpha2);
++}
++
+ static int wpa_driver_circle_get_bssid (void *priv, u8 *bssid)
+ {
+ 	wpa_driver_circle_data *drv = (wpa_driver_circle_data *) priv;
+@@ -409,7 +416,7 @@
+ 	return -1;
+ }
+ 
+-#define MAX_SCAN_RESULTS	128
++#define MAX_SCAN_RESULTS	1024	// messages: the chip tells the same network several times
+ 
+ static wpa_scan_results *wpa_driver_circle_get_scan_results2 (void *priv)
+ {
+@@ -438,19 +445,25 @@
+ 	assert (drv->netdev != 0);
+ 	while (drv->netdev->ReceiveScanResult (buf, &len))
+ 	{
+-		// remove remaining scan messages, if vector is full
+-		if (results->num == MAX_SCAN_RESULTS)
+-		{
+-			continue;
+-		}
+-
+-		// TODO: validate escan result data
++		// The contents come from networks in the neighborhood: believe no length.
++		// Remaining messages are removed, if vector is full.
+ 		brcmf_escan_result_le *scan_res = (brcmf_escan_result_le *) buf;
+-
+-		brcmf_bss_info_le *bss = &scan_res->bss_info_le;
+-		for (unsigned i = 0; i < scan_res->bss_count; i++)
++		unsigned offset = offsetof (brcmf_escan_result_le, bss_info_le);
++		for (unsigned i = 0;
++		        offset + sizeof (brcmf_bss_info_le) <= len
++		     && i < scan_res->bss_count
++		     && results->num < MAX_SCAN_RESULTS; i++)
+ 		{
+-			assert (bss->version == BRCMF_BSS_INFO_VERSION);
++			brcmf_bss_info_le *bss = (brcmf_bss_info_le *) (buf + offset);
++			if (   bss->version != BRCMF_BSS_INFO_VERSION
++			    || bss->length < sizeof *bss
++			    || bss->length > len - offset
++			    || bss->ie_offset > bss->length
++			    || bss->ie_length > bss->length - bss->ie_offset)
++			{
++				break;
++			}
++			offset += bss->length;
+ 
+ 			int freq = chanspec2freq (bss->chanspec);
+ 			if (freq <= 0)
+@@ -473,7 +486,7 @@
+ 			res->beacon_int = bss->beacon_period;
+ 			res->caps = bss->capability;
+ 			res->noise = bss->phy_noise;
+-			res->level = bss->RSSI;
++			res->level = (s16) bss->RSSI;
+ 			// TODO: set res->tsf
+ 			// TODO: set res->age
+ 
+@@ -484,8 +497,6 @@
+ 
+ 			*res_vector++ = res;
+ 			results->num++;
+-
+-			bss = (brcmf_bss_info_le *) ((u8 *) bss + bss->length);
+ 		}
+ 	}
+ 
+@@ -603,7 +614,15 @@
+ 	assert (drv->netdev != 0);
+ 	if (!drv->netdev->Control ("country %s", country))
+ 	{
+-		return -1;
++		// XX is the maker's name for the rules that hold everywhere (whd_types.h of its open driver, WHD)
++		CLogger::Get ()->Write ("wlan", LogWarning, "The Wi-Fi chip does not know the country %s, it takes the rules that hold everywhere", country);
++
++		if (!drv->netdev->Control ("country XX"))
++		{
++			CLogger::Get ()->Write ("wlan", LogError, "The Wi-Fi chip takes no country, it joins nothing");
++
++			return -1;
++		}
+ 	}
+ 
+ 	drv->country_set = 1;
+--- a/addon/wlan/hostap/src/l2_packet/l2_packet_circle.cpp
++++ b/addon/wlan/hostap/src/l2_packet/l2_packet_circle.cpp
+@@ -21,6 +21,7 @@
+ 
+ }
+ 
++#include <circle/netdevice.h>
+ #include <circle/net/netsubsystem.h>
+ #include <circle/net/netdevlayer.h>
+ #include <circle/net/linklayer.h>
+@@ -63,11 +64,12 @@
+ 
+ 	auth_active = 0;
+ 
+-	const CMACAddress *mac = CNetSubSystem::Get ()->GetNetDeviceLayer ()->GetMACAddress ();
++	CNetSubSystem *net = CNetSubSystem::Get (NetDeviceTypeWLAN);
++	const CMACAddress *mac = net->GetNetDeviceLayer ()->GetMACAddress ();
+ 	assert (mac != 0);
+ 	mac->CopyTo (l2->own_addr);
+ 
+-	l2->link = CNetSubSystem::Get ()->GetLinkLayer ();
++	l2->link = net->GetLinkLayer ();
+ 	assert (l2->link != 0);
+ 	if (!l2->link->EnableReceiveRaw (protocol))
+ 	{
+@@ -134,10 +136,12 @@
+ 	assert (buf != 0);
+ 	os_memcpy (Buffer + sizeof (TEthernetHeader), buf, len);
+ 
+-	assert (l2->link != 0);
+-	l2->link->SendRaw (Buffer, len + sizeof (TEthernetHeader));
++	// Not through the queue of the net task: the chip encrypts with the key that it has when the frame arrives.
++	// The last message of the handshake has to get there before the new key, which comes right after it.
++	CNetDevice *dev = CNetDevice::GetNetDevice (NetDeviceTypeWLAN);
++	assert (dev != 0);
+ 
+-	return 0;
++	return dev->SendFrame (Buffer, len + sizeof (TEthernetHeader)) ? 0 : -1;
+ }
+ 
+ static void l2_packet_receive (int sock, void *eloop_ctx, void *sock_ctx)
+--- a/addon/wlan/hostap/src/utils/config.c
++++ b/addon/wlan/hostap/src/utils/config.c
+@@ -12,6 +12,29 @@
+ #include "common.h"
+ 
+ 
++#ifdef __circle__
++/* What is left of a configuration that is in memory, see wpa_config_read() */
++const char *wpa_config_text;
++
++char * wpa_config_gets(char *s, int size, FIL *f)
++{
++	int n = 0;
++
++	if (wpa_config_text == NULL)
++		return f_gets(s, size, f);
++
++	while (n < size - 1 && *wpa_config_text != '\0') {
++		s[n] = *wpa_config_text++;
++		if (s[n++] == '\n')
++			break;
++	}
++	s[n] = '\0';
++
++	return n > 0 ? s : NULL;
++}
++#endif
++
++
+ static int newline_terminated(const char *buf, size_t buflen)
+ {
+ 	size_t len = os_strlen(buf);
+--- a/addon/wlan/hostap/src/utils/config.h
++++ b/addon/wlan/hostap/src/utils/config.h
+@@ -15,7 +15,10 @@
+ #define FILE	FIL
+ 
+ #define fclose	f_close
+-#define fgets	f_gets
++#define fgets	wpa_config_gets
++
++extern const char *wpa_config_text;
++char * wpa_config_gets(char *s, int size, FIL *f);
+ #endif
+ 
+ /**
+--- a/addon/wlan/hostap/wpa_supplicant/config_file.c
++++ b/addon/wlan/hostap/wpa_supplicant/config_file.c
+@@ -331,9 +331,14 @@
+ 	while (cred_tail && cred_tail->next)
+ 		cred_tail = cred_tail->next;
+ 
+-	wpa_printf(MSG_DEBUG, "Reading configuration file '%s'", name);
+ #ifdef __circle__
+-	res = f_open (f, name, FA_READ);
++	/*
++	 * A name with a line break in it is the configuration itself. This way
++	 * the password does not need a file of its own.
++	 */
++	os_memset(f, 0, sizeof(*f));
++	wpa_config_text = os_strchr(name, '\n') ? name : NULL;
++	res = wpa_config_text ? FR_OK : f_open (f, name, FA_READ);
+ 	if (res != FR_OK) {
+ #else
+ 	f = fopen(name, "r");
+@@ -406,6 +411,9 @@
+ 	}
+ 
+ 	fclose(f);
++#ifdef __circle__
++	wpa_config_text = NULL;
++#endif
+ 
+ 	config->ssid = head;
+ 	wpa_config_debug_dump_networks(config);
+--- a/addon/wlan/hostap/wpa_supplicant/main_circle.cpp
++++ b/addon/wlan/hostap/wpa_supplicant/main_circle.cpp
+@@ -20,6 +20,10 @@
+ 
+ #include "common.h"
+ #include "wpa_supplicant_i.h"
++#include "config.h"
++#include "bss.h"
++#include "common/ieee802_11_defs.h"
++#include "rsn_supp/wpa.h"
+ 
+ }
+ 
+@@ -34,6 +38,54 @@
+ 	return global->ifaces->wpa_state == WPA_COMPLETED;
+ }
+ 
++// What a status line wants to know: the state in words, and if it has a network, on which frequency (MHz) and how loud (dBm).
++// failures: how often in a row the network has refused the password. seen: there is a network with this name.
++// wpa2: 1, and one of this name has WPA2 with a password. -1: but with ciphers that we do not have. -2: but it requires protected management frames,
++// which we do not have either. wpa_supplicant passes over such a network and says nothing: see wpa_supplicant_ssid_bss_match()
++const char *wpa_supplicant_status (int *freq, int *level, int *failures, int *seen, int *wpa2)
++{
++	*freq = *level = *failures = *seen = *wpa2 = 0;
++	if (   global == NULL
++	    || global->ifaces == NULL)
++		return "OFF";
++
++	struct wpa_supplicant *wpa_s = global->ifaces;
++	if (wpa_s->current_bss != NULL)
++	{
++		*freq = wpa_s->current_bss->freq;
++		*level = wpa_s->current_bss->level;
++	}
++
++	if (   wpa_s->conf != NULL
++	    && wpa_s->conf->ssid != NULL)
++	{
++		struct wpa_ssid *ssid = wpa_s->conf->ssid;
++		*failures = ssid->auth_failures;
++
++		struct wpa_bss *bss;
++		dl_list_for_each (bss, &wpa_s->bss, struct wpa_bss, list)
++		{
++			if (   bss->ssid_len == ssid->ssid_len
++			    && os_memcmp (bss->ssid, ssid->ssid, bss->ssid_len) == 0)
++			{
++				*seen = 1;
++
++				struct wpa_ie_data data;
++				const u8 *rsn = wpa_bss_get_ie (bss, WLAN_EID_RSN);
++				if (   rsn != NULL
++				    && wpa_parse_wpa_ie (rsn, 2 + rsn[1], &data) == 0
++				    && (data.key_mgmt & WPA_KEY_MGMT_PSK)
++				    && *wpa2 != 1)
++					*wpa2 =   !(data.pairwise_cipher & ssid->pairwise_cipher)
++						|| !(data.group_cipher & ssid->group_cipher) ? -1
++						: data.capabilities & WPA_CAPABILITY_MFPR ? -2 : 1;
++			}
++		}
++	}
++
++	return wpa_supplicant_state_txt (wpa_s->wpa_state);
++}
++
+ int wpa_supplicant_main (const char *confname)
+ {
+ 	struct wpa_interface iface;
+--- a/addon/wlan/p9arch.cpp
++++ b/addon/wlan/p9arch.cpp
+@@ -4,6 +4,7 @@
+ #include <circle/machineinfo.h>
+ #include <circle/interrupt.h>
+ #include <circle/dmachannel.h>
++#include <circle/bcmpropertytags.h>
+ #include <circle/bcm2712.h>
+ #include <circle/memio.h>
+ #include <assert.h>
+@@ -208,6 +209,13 @@
+ 	return 0;
+ }
+ 
++void dmacancel (unsigned chan)
++{
++	delete s_pDMA;			// resets the channel, CDMAChannel::Cancel() only pauses it
++	s_pDMA = new CDMAChannel (DMA_CHANNEL_NORMAL);
++	assert (s_pDMA != 0);
++}
++
+ #endif
+ 
+ void cachedinvse (void *buf, size_t len)
+@@ -229,3 +237,14 @@
+ 
+ 	CTimer::Get ()->RegisterPeriodicHandler (PeriodicHandler);
+ }
++
++void wlanpower (int on)
++{
++#if RASPPI == 3 || RASPPI == 4
++	CBcmPropertyTags Tags;		// the chip's pin WL_ON belongs to the firmware
++	TPropertyTagGPIOState GPIOState;
++	GPIOState.nGPIO = EXP_GPIO_BASE + 1;
++	GPIOState.nState = on;
++	Tags.GetTag (PROPTAG_SET_SET_GPIO_STATE, &GPIOState, sizeof GPIOState, 8);
++#endif
++}
+--- a/addon/wlan/p9arch.h
++++ b/addon/wlan/p9arch.h
+@@ -43,6 +43,8 @@
+ void gpiopulloff (unsigned pin);
+ void gpiopullup (unsigned pin);
+ 
++void wlanpower (int on);
++
+ #if RASPPI >= 5
+ void gpioset (unsigned pin, unsigned val);
+ 
+@@ -72,6 +74,7 @@
+ #if RASPPI <= 4
+ void dmastart (unsigned chan, unsigned dev, unsigned dir, void *from, void *to, size_t len);
+ int dmawait (unsigned chan);
++void dmacancel (unsigned chan);
+ #define DmaChanEmmc	0		// unused
+ #define DmaDevEmmc	11
+ #define DmaM2D		0
+--- a/addon/wlan/p9proc.cpp
++++ b/addon/wlan/p9proc.cpp
+@@ -96,11 +96,10 @@
+ 
+ void qlock (QLock *qlock)
+ {
+-	do
++	while (qlock->locked)
+ 	{
+ 		CScheduler::Get ()->Yield ();
+ 	}
+-	while (qlock->locked);
+ 
+ 	qlock->locked = 1;
+ }
+@@ -109,8 +108,6 @@
+ {
+ 	assert (qlock->locked);
+ 	qlock->locked = 0;
+-
+-	CScheduler::Get ()->Yield ();
+ }
+ 
+ int canqlock (QLock *qlock)
+@@ -129,17 +126,21 @@
+ 
+ void sleep (Rendez *rendez, sleephandler_t *handler, void *param)
+ {
+-	do
++	while ((*handler) (param) == 0)
+ 	{
+ 		CScheduler::Get ()->Yield ();
+ 	}
+-	while ((*handler) (param) == 0);
++}
++
++void sched (void)
++{
++	CScheduler::Get ()->Yield ();
+ }
+ 
+ void tsleep (Rendez *rendez, sleephandler_t *handler, void *param, unsigned msecs)
+ {
+ 	unsigned start = m->ticks;
+-	do
++	while ((*handler) (param) == 0)
+ 	{
+ 		if (m->ticks-start > msecs*HZ/1000)
+ 		{
+@@ -148,7 +149,6 @@
+ 
+ 		CScheduler::Get ()->Yield ();
+ 	}
+-	while ((*handler) (param) == 0);
+ }
+ 
+ void wakeup (Rendez *rendez)
+@@ -212,7 +212,12 @@
+ 		(struct error_stack_t *) pTask->GetUserData (TASK_USER_DATA_ERROR_STACK);
+ 	if (errstack == 0)
+ 	{
+-		errstack = &up->errstack;
++		// not one for all: the others go on, while a task waits between waserror() and poperror()
++		errstack = new error_stack_t;
++		assert (errstack != 0);
++		errstack->stackptr = ERROR_STACK_SIZE;
++
++		pTask->SetUserData (errstack, TASK_USER_DATA_ERROR_STACK);
+ 	}
+ 
+ 	return errstack;
+--- a/addon/wlan/p9proc.h
++++ b/addon/wlan/p9proc.h
+@@ -34,6 +34,7 @@
+ 
+ typedef struct Rendez
+ {
++	char unused;		// an empty struct has size 0 in C, but 1 in C++: struct up_t was not the same for both
+ }
+ Rendez;
+ 
+@@ -43,6 +44,7 @@
+ void sleep (Rendez *rendez, sleephandler_t *handler, void *param);
+ void tsleep (Rendez *rendez, sleephandler_t *handler, void *param, unsigned msecs);
+ void wakeup (Rendez *rendez);
++void sched (void);			// lets the other tasks work
+ int return0 (void *param);
+ 
+ #define kproc	__p9kproc
+--- a/addon/wlan/p9util.cpp
++++ b/addon/wlan/p9util.cpp
+@@ -38,6 +38,11 @@
+ 	return Msg.GetLength ();
+ }
+ 
++void warning (const char *msg)
++{
++	CLogger::Get ()->Write (From, LogWarning, "%s", msg);
++}
++
+ int sprint (char *str, const char *fmt, ...)
+ {
+ 	va_list var;
+--- a/addon/wlan/p9util.h
++++ b/addon/wlan/p9util.h
+@@ -39,6 +39,7 @@
+ #define snprint	__p9snprint
+ #define seprint	__p9seprint
+ int print (const char *fmt, ...);
++void warning (const char *msg);			// for the user, not only for the developer
+ int sprint (char *str, const char *fmt, ...);
+ int snprint (char *str, size_t len, const char *fmt, ...);
+ char *seprint (char *str, char *end, const char *fmt, ...);

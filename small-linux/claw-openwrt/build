@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# claw-openwrt: the system of ../claw-linux on a real OpenWrt, for a Raspberry Pi 3 A+, from the network (#194)
+#
+#   ./build kernel     OpenWrt's kernel and drivers from its source, with kernel/config and kernel/more. Long, once
+#   ./build openwrt    OpenWrt's root: its finished packages, those of "packages"
+#   ./build root       .work/out/root.gz: OpenWrt, and in it the programs of ../claw-linux, after its "./build root"
+#   ./build card-upgrade --emulator [--name NAME] [--try SECONDS]        the system that upgrades the card, after TO=card ./build root
+#   ./build pack [--emulator] [--name NAME] [--sign] [--chip] [--root NAME] [--try SECONDS] [--words "..."]        as in ../claw-linux: what the server of net-boot-pi gives out
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd); work=$lab/.work; mkdir -p "$work"/{get,out,serve}
+linux=$lab/../claw-linux browser=$lab/../browser-linux base=$(realpath "${CLAW_LINUX_WORK:-$lab/../claw-linux/.work}")
+release=25.12.7 commit=9b2171e9c4934faed2e074f9075c26686b55b505
+url=https://downloads.openwrt.org/releases/$release/targets/bcm27xx/bcm2710 ib=openwrt-imagebuilder-$release-bcm27xx-bcm2710.Linux-x86_64.tar.zst
+names=(--dns "${DNS:-8.8.8.8}")                                 # for the two steps that download: on white the first name server of docker does not answer, and OpenWrt gives up before the second one
+box() { "$linux/build" tools-name 2> /dev/null; }
+in_box() { docker run --rm -i --network none --user "$(id -u):$(id -g)" --memory 2g --memory-swap 2g --tmpfs /tmp:exec,size=1500m -e VERSION="$(git -C "$lab" rev-parse --short HEAD)" -v "$lab:/lab:ro" -v "$work:/work" "$@"; }
+
+kernel() {
+  local src=${OPENWRT_SRC:-$work/src} tag; tag=claw-openwrt-kernel:$(sha256sum < "$lab/kernel/Dockerfile" | cut -c1-12)
+  [ -d "$src/.git" ] || git clone -q --depth 1 --branch "v$release" https://github.com/openwrt/openwrt.git "$src"
+  [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "$src is not OpenWrt $release" >&2; exit 1; }
+  docker image inspect "$tag" > /dev/null 2>&1 || docker build -q -t "$tag" --memory 2g - < "$lab/kernel/Dockerfile" > /dev/null
+  docker run --rm "${names[@]}" --user "$(id -u):$(id -g)" -e HOME=/tmp -e JOBS="${JOBS:-12}" --memory 14g --memory-swap 14g --cpus "${JOBS:-12}" -v "$lab/kernel:/lab:ro" -v "$src:/src" "$tag" bash /lab/make.sh
+  take "$src"
+}
+take() {                                                       # out of the source tree: the kernel, the tree of the board, the drivers of kernel/modules and what those need
+  local k; k=$(ls -d "$1"/build_dir/target-*/linux-bcm27xx_bcm2710/linux-6.12.*/ | head -1); mkdir -p "$work/kernel/modules"
+  cp "$k/arch/arm64/boot/Image" "$work/kernel/Image"; cp "$k/include/config/kernel.release" "$work/kernel/version"
+  cp "$k"/arch/arm64/boot/dts/broadcom/bcm2710-rpi-3-b-plus.dtb "$k"/arch/arm64/boot/dts/overlays/vc4-kms-v3d.dtbo "$work/kernel/"; cp "$k/.config" "$work/kernel/config"
+  python3 -B "$lab/kernel/take.py" "$k" "$lab/kernel/modules" "$work/kernel/modules"
+  echo "kernel: $(cat "$work/kernel/version"), $(stat -c %s "$work/kernel/Image") bytes, $(ls "$work/kernel/modules" | wc -l) drivers"
+}
+openwrt() {
+  local at=$work/ib
+  [ -f "$work/get/$ib" ] || { curl -fsSL -o "$work/get/$ib.part" "$url/$ib" && mv "$work/get/$ib.part" "$work/get/$ib"; }
+  echo "40363857897ed89b2b4985db2b8f325ddbd9026217e38e657d109aff4ecc4110  $work/get/$ib" | sha256sum -c --quiet
+  [ -f "$at/there" ] || { mkdir -p "$at"; tar --zstd -xf "$work/get/$ib" -C "$at" --strip-components=1; touch "$at/there"; }
+  "$lab/../rpi-vnc-openwrt/build" tools > /dev/null
+  docker run --rm "${names[@]}" --init --user "$(id -u):$(id -g)" --memory 3g --memory-swap 3g --cpus 3 -e HOME=/tmp -v "$at:/ib" -w /ib "$(cat "$lab/../rpi-vnc-openwrt/.work/tools-tag")" \
+    make image PROFILE=rpi-3 ROOTFS_PARTSIZE=300 PACKAGES="$(grep -v '^#' "$lab/packages" | tr '\n' ' ')" > "$work/openwrt.log" 2>&1 || { tail -n 20 "$work/openwrt.log"; exit 1; }
+  [ ! -d "$work/openwrt" ] || mv "$work/openwrt" "$(mktemp -d -p "$work" old.XXXX)/"
+  cp -a "$(ls -d "$at"/build_dir/target-*/root-bcm27xx)" "$work/openwrt"; echo "openwrt: $(du -sm "$work/openwrt" | cut -f1) MB"
+}
+root() {                                                       # CLAW_ROOT: another finished root of claw-linux, one with a false model for example
+  local from; from=$(realpath "${CLAW_ROOT:-$base/out/root.gz}"); [ -f "$from" ] || { echo "First: ../claw-linux/build root" >&2; exit 1; }
+  local orb; orb=$(realpath -m "${ORB_CHIP:-$lab/../openwrt-gpu/.work/orb-chip}"); [ -f "$orb" ] || { echo "First: ../openwrt-gpu/build claw, or ORB_CHIP=its .work/orb-chip" >&2; exit 1; }
+  local keys=/dev/null; [ -z "${SSH_KEYS:-}" ] || keys=$(realpath "$SSH_KEYS")          # public keys, one in a line: who has one of them can come in as root
+  in_box -v "$keys:/ssh-keys:ro" -e TO="${TO:-root}" -v "$from:/claw.gz:ro" -v "$orb:/orb-chip:ro" -v "$(realpath "$lab/../openwrt-gpu/src/orb.frag"):/orb.frag:ro" "$(box)" bash /lab/make-root.sh
+}
+pack() {                                                       # pack.py of ../browser-linux: it takes kernel8.img and the tree out of /work/get, and these are OpenWrt's
+  local more=() rest=() words="" chip="" root=root base p; p=$(mktemp -d -p "$work" pack.XXXX); mkdir "$p/card" "$p/get"          # a folder of its own: the parts of ./prove pack side by side
+  while [ $# != 0 ]; do case $1 in
+    --try) [[ ${2:-} =~ ^[0-9]+$ ]] && [ "$2" -ge 30 ] && [ "$2" -le 86400 ] || { echo "--try: 30 to 86400 seconds"; exit 1; }; words+=" claw.try=$2 watchdog.open_timeout=60"; shift 2 ;;          # the kernel itself feeds the watchdog for so long, until procd is there. Without a limit it would do so for ever
+    --root) root=$2; shift 2 ;;                                # another one of .work/out, made with TO=NAME ./build root
+    --chip) chip=1; shift ;;                                   # the driver of the graphics chip has the monitor, not the firmware. For the board: the emulator has no such chip
+    --words) words+=" $2"; shift 2 ;;
+    --sign) more=(-v "${NET_BOOT_KEYS:-$HOME/.config/net-boot-pi}:/keys:ro"); rest+=("$1"); shift ;;
+    *) rest+=("$1"); shift ;; esac; done
+  base=$(sed 's/ quiet/ loglevel=6/' "$linux/card/cmdline.txt"); [[ "$words" != *claw.try=* ]] || base="console=tty1 ${base/fbcon=map:1/fbcon=map:0}"          # on trial the kernel writes on the monitor until the recorder does
+  # -32: without it vc4 makes /dev/fb0 with 16 bits, and term, recorder and orb take 32 only. Seen on the real board, 30 December 2026; the emulator cannot show it (#194)
+  [ -z "$chip" ] || base="$(sed 's/ bcm2708_fb\.[a-z]*=[0-9]*//g' <<< "$base") video=HDMI-A-1:1280x720-32@60D"
+  echo "$base$words" > "$p/card/cmdline.txt"; gzip -1 -nc "$work/kernel/Image" > "$p/get/kernel8.img"
+  in_box -e P="${p##*/}" -v "$(realpath "$linux"):/linux:ro" "$(box)" sh -ec 'dtc -@ -I dts -O dtb -o /tmp/hat.dtbo /linux/hat/hat.dts; fdtoverlay -i /work/kernel/bcm2710-rpi-3-b-plus.dtb -o /work/$P/get/bcm2710-rpi-3-b-plus.dtb /tmp/hat.dtbo'
+  # As in ../claw-linux/build: no sound over HDMI, which would be a second sound card. 64 MB that the chip can use, not 256
+  [ -z "$chip" ] || in_box -e P="${p##*/}" "$(box)" sh -euc 'cd /work/$P/get; t=bcm2710-rpi-3-b-plus.dtb; fdtoverlay -i $t -o chip.dtb /work/kernel/vc4-kms-v3d.dtbo; fdtput -t x chip.dtb /reserved-memory/linux,cma size 4000000
+    fdtput -d chip.dtb /soc/hdmi@7e902000 dmas; [ "$(fdtget chip.dtb /soc/hdmi@7e902000 status)" = okay ]; [ "$(fdtget chip.dtb /soc/fb status)" = disabled ]; mv chip.dtb $t'
+  docker run --rm --network none --user "$(id -u):$(id -g)" --memory 2g --memory-swap 2g -v "$p:/lab:ro" -v "$p/get:/work/get:ro" -v "$work/out/$root.gz:/work/out/root.gz:ro" -v "$work/serve:/work/serve" -v "$(realpath "$browser"):/browser:ro" \
+    "${more[@]}" "$(box)" python3 -B /browser/tools/pack.py --name claw-openwrt "${rest[@]}"
+  rm -r "$p"
+}
+card_upgrade() {                                               # the system that writes a new loader on the card, with the root TO=card. As in ../claw-linux/build: for the emulator only (#91)
+  [ -f "$work/out/card.gz" ] || { echo "First: TO=card CLAW_ROOT=.../claw-linux/.work/out/card-root.gz ./build root" >&2; exit 1; }
+  [[ " $* " == *" --emulator "* ]] || { echo "Not for a real card. With --emulator it goes on" >&2; exit 1; }
+  local key; key=$(openssl pkey -in "${NET_BOOT_KEYS:-$HOME/.config/net-boot-pi}/key.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'); [ ${#key} = 64 ]
+  pack --root card --sign --name card-upgrade --words "claw.card=upgrade claw.key=$key" "$@"
+}
+case "${1:-}" in kernel|openwrt|root) "$1" ;; take|pack) c=$1; shift; "$c" "$@" ;; card-upgrade) shift; card_upgrade "$@" ;; *) sed -n '2,/^set/p' "$0" | grep '^#'; exit 1 ;; esac

@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Writes down what our Pis say, each line with its time: what comes out of the serial port, and what they send to the MQTT broker. For black, from the first day on the board on.
+
+  ./record [--serial DEVICE] [--broker HOST] [--into FOLDER]       until ctrl+c
+
+DEVICE   a USB adapter for 3.3 V: its ground at pin 6 of the Pi, its RX at pin 8. A name from /dev/serial/by-id stays the same when it comes out and in again. Without it: only the broker
+HOST     of the broker, this computer if nothing is said
+FOLDER   .work/record. It stays out of git: the lines of the serial port have addresses of the home network in them
+
+It only listens, to the Pi and to the broker. What somebody has said to a Pi (say, echo) is not written down."""
+import argparse, os, pathlib, re, select, sys, termios, threading, time, tty
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "tools"))
+import black
+
+TOPICS = ["log", "before", "started", "started/chip", "version", "online", "power", "answer", "install/state"]
+lock = threading.Lock()
+
+
+class Book:
+    def __init__(self, folder, name): self.name, self.f = name, open(folder / f"{name}.log", "a", encoding="utf-8")
+    def write(self, line):
+        line = re.sub(r"[\x00-\x08\x0a-\x1f\x7f]", lambda c: f"\\x{ord(c[0]):02x}", line)      # noise on the wire. A file with such bytes is no text for rg
+        t = time.time(); line = f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))}.{int(t * 1000) % 1000:03} {line}"
+        with lock: self.f.write(line + "\n"); self.f.flush(); print(f"{self.name}: {line}", flush=True)
+
+
+def plugged(device):                                    # a file number, or None: not there, or not ours
+    try: fd = os.open(device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError: return None
+    try:
+        tty.setraw(fd); a = termios.tcgetattr(fd); a[2] |= termios.CLOCAL | termios.CREAD; a[4] = a[5] = termios.B115200; termios.tcsetattr(fd, termios.TCSANOW, a); return fd
+    except (OSError, termios.error): os.close(fd); return None
+
+
+def serial(book, device):
+    fd, was, text, last = None, None, b"", 0
+    while True:
+        if fd is None:
+            fd = plugged(device)
+            if (fd is not None) != was: was = fd is not None; book.write(f"-- {device}: {'here' if was else 'not there'}")
+            if fd is None: time.sleep(.5); continue
+        try: come = os.read(fd, 4096) if select.select([fd], [], [], .5)[0] else None
+        except OSError: come = b""
+        if come: text += come; last = time.time()
+        *lines, text = text.split(b"\n")
+        if text and (come == b"" or time.time() - last > 1 or len(text) > 2000): lines.append(text + b" -- and no end of the line"); text = b""       # a crash stops in the middle
+        for l in lines: book.write(l.replace(b"\r", b"").decode(errors="replace"))
+        if come == b"": os.close(fd); fd = None; time.sleep(.5)
+
+
+def broker(book, host):
+    try:
+        for m in black.listen(host, [f"pi/+/{t}" for t in TOPICS], lambda why: book.write(f"-- the broker: {why}")):
+            if m: old, topic, text = m; book.write(f"{topic} {text.decode(errors='replace')}" + ("   (from before)" if old else ""))
+    except SystemExit as why: book.write(f"-- {why}")   # no mosquitto_sub. The serial port goes on
+
+
+def always(what, book, *more):                          # a recorder of which only one half is alive looks like a board that says nothing
+    while True:
+        try: return what(book, *more)
+        except Exception as e: book.write(f"-- the recorder: {e!r}. It goes on"); time.sleep(1)
+
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("--serial"); p.add_argument("--broker", default="127.0.0.1")
+p.add_argument("--into", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent / ".work/record"); a = p.parse_args(); a.into.mkdir(parents=True, exist_ok=True)
+if a.serial: threading.Thread(target=always, args=(serial, Book(a.into, "serial"), a.serial), daemon=True).start()
+threading.Thread(target=always, args=(broker, Book(a.into, "mqtt"), a.broker), daemon=True).start()
+print(f"writes into {a.into}", flush=True)
+try: threading.Event().wait()
+except KeyboardInterrupt: sys.exit(0)

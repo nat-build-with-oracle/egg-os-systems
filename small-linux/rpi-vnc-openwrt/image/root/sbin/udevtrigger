@@ -1,0 +1,7 @@
+#!/bin/sh
+# procd makes /dev from what the kernel tells about its devices, and asks for that with this program. The original asks for all of them,
+# 700 or so, one after the other. A screen needs these.
+for d in /sys/class/tty/tty /sys/class/tty/tty1 /sys/class/tty/console /sys/class/tty/ttyAMA* /sys/class/tty/ttyS0 /sys/class/mem/* /sys/class/misc/* \
+	/sys/class/watchdog/* /sys/class/graphics/fb0 /sys/class/input/* /sys/class/block/mmcblk* /sys/class/block/sd*; do
+	[ ! -e "$d/uevent" ] || echo add > "$d/uevent"
+done

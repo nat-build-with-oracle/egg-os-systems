@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""The image from ./build, in an emulated Raspberry Pi 4 Model B or 3 Model A+ (QEMU), with a USB microphone, a Wi-Fi access point and, for the
+Pi 4, a network cable.
+
+  run up [--board 3a+] [--hat 1|2]       new SD card, power on; ends when the orb is on the Pi's screen. A Pi 4, if --board does not say something
+                           else. With --hat a ReSpeaker 2-Mics HAT of this version sits on its pins
+                           With --usb 0bda:8156 the USB device of this computer that lsusb lists so belongs to the Pi until "run rm"
+  run new [--board 3a+] [--hat 1|2]      new SD card, but no power yet: time for "set"
+  run view                 a link to its page: the Pi's screen, keyboard and mouse, and your own microphone for it
+  run ps                   what runs
+  run sh COMMAND ...       in the Pi's own shell, through its serial port. "run sh help" lists what there is
+  run ssh [COMMAND ...]    the same shell over the network, with OpenSSH's client: a computer in the room logs in with a key of its own
+  run log [WORD]           all that came out of the serial port
+  run shot [FILE.png]      the Pi's screen, taken from QEMU's own display
+  run say FILE.wav         the microphone hears this. 16 bits, 48000, 24000 or 16000 Hz. Without a USB microphone the HAT hears it
+  run tone HZ [SECONDS [LOUD]]       or this; LOUD from 0 to 1 (0.5)
+  run unplug | plug mic | keyboard | tablet | mouse | lan | stick      at the start the first three are there. For the 3 A+: lan, a USB network adapter, and stick, Wi-Fi
+  run hat press | lights   the button of the HAT, and what its three lights show
+  run cable out | in       pull the network cable of the Pi 4, or of the adapter "lan" in a 3 A+, or put it back
+  run air NAME [VALUE]     the access point: up, hidden, ssid, passphrase, channel, signal, neighbours. Or to read: state, firmware, refused ...
+  run power off | on       pull the plug; the card keeps what it has
+  run set "fps = 30" ...   change flow.txt on the card while the power is off, as a person does
+  run speech NAME ...      while the power is off: each phrase also goes to these engines of tools/speech/start.sh, which has to run on this
+                           computer with --listen unix:$PWD/.work/speech.sock
+  run get FILE [TO]        a file from the card
+  run type TEXT            on the USB keyboard;   run press ctrl-shift   several keys at once;   run hold KEY | release KEY
+  run point X Y            with the tablet, from 0 to 1;   run click left | middle | right | up | down
+  run rm                   stop everything, throw the card away
+
+It needs docker and Python on Linux. Ports are open on this computer only; "run view" adds the page to your tailnet (tailscale serve, https),
+and "run rm" takes it away again. RPI_FLOW_NAME=rpi-flow-other RPI_FLOW_VIEW=6410 ./run ... is another Pi beside the first one, and with
+RPI_FLOW_BOARD=3a+ it is a 3 A+ without --board.
+"""
+import json, math, os, pathlib, re, shutil, socket, struct, subprocess, sys, time, wave
+
+LAB = pathlib.Path(__file__).resolve().parent
+WORK = pathlib.Path(os.environ.get("RPI_FLOW_WORK", LAB / ".work")).resolve()
+NAME = os.environ.get("RPI_FLOW_NAME") or "rpi-flow-baremetal"
+if not re.fullmatch(r"rpi-flow-[a-z0-9-]+", NAME):
+    sys.exit("RPI_FLOW_NAME begins with rpi-flow-")             # it becomes the name of a folder that "rm" deletes
+RUN, IMAGE = WORK / "runs" / NAME, WORK / "out/rpi-flow-baremetal.img"
+VIEW = int((RUN / "view").read_text() if (RUN / "view").exists() else os.environ.get("RPI_FLOW_VIEW", 6400))        # in the tailnet: VIEW + 1
+ME = f"{os.getuid()}:{os.getgid()}"
+USB = {"mic": ("usb-gomic", "1.4"), "keyboard": ("usb-kbd", "1.1"), "tablet": ("usb-tablet", "1.2"), "mouse": ("usb-mouse", "1.3"), "lan": ("usb-net", "1.3"), "stick": ("usb-rt3070", "1.3")}
+AIR, HAT = "/machine/soc/peripherals/wlan", "/machine/peripheral/hat"
+BOARDS = {"4": {"usb": "xhci.0", "room": "10.0.2.2"}, "3a+": {"usb": "usb-bus.0", "room": "10.0.3.2"}}         # room: this side of its first network
+BOARD = (RUN / "board").read_text() if (RUN / "board").exists() else os.environ.get("RPI_FLOW_BOARD") or "4"
+PROMPT = "flow> "
+KEY = "ssh-key"                                          # in RUN: the one that may log in
+
+
+def sh(*cmd, check=True, **kw):
+    r = subprocess.run([str(c) for c in cmd], text=True, capture_output=True, **kw)
+    if check and r.returncode:
+        sys.exit(f"failed: {' '.join(map(str, cmd))}\n{r.stdout}{r.stderr}".rstrip())
+    return r
+
+
+def inside(*cmd, user=ME, detach=False, check=True):
+    return sh("docker", "exec", *(["-d"] if detach else []), "-u", user, NAME, *cmd, check=check)
+
+
+def running():
+    return sh("docker", "inspect", "-f", "{{.State.Running}}", NAME, check=False).stdout.strip() == "true"
+
+
+def powered():
+    return running() and inside("pgrep", "-x", "qemu-system-aar", check=False).returncode == 0
+
+
+def serial():
+    f = RUN / "serial.log"
+    return re.sub(rb"\x1b\[K|\r", b"", f.read_bytes()).decode(errors="replace") if f.exists() else ""
+
+
+def connect(name, seconds=5):
+    os.chdir(RUN)                                       # a socket's path has at most 107 characters
+    end = time.time() + seconds
+    while True:                                         # QEMU has just started: it may not listen yet
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.connect(name)
+            return s
+        except (FileNotFoundError, ConnectionRefusedError):
+            s.close()
+            if time.time() > end:                       # on a busy computer it may need longer until it listens
+                if time.time() > end + 30 or not powered():
+                    sys.exit("the Pi is on, but does not answer" if powered() else "the Pi is off")
+            time.sleep(0.1)
+
+
+def qmp(command, check=True, **arguments):
+    with connect("qmp.sock") as s:
+        s.settimeout(10)
+        f = s.makefile("rw")
+        f.readline()
+        for c in ({"execute": "qmp_capabilities"}, {"execute": command, "arguments": arguments}):
+            f.write(json.dumps(c) + "\n")
+            f.flush()
+            while not {"return", "error"} & set(answer := json.loads(f.readline())):
+                pass
+            if "error" in answer:
+                if not check:
+                    return None
+                sys.exit(f"QEMU: {answer['error']['desc']}")
+    return answer["return"]
+
+
+def ask(command, seconds=30):                           # who has this line open must read it: QEMU stands still as a whole when some hundred characters wait
+    """What the shell of the Pi answers. Its log may come in between: those lines begin with the time. To "log" they are the answer."""
+    with connect("serial.sock") as s:
+        s.settimeout(seconds)
+        s.sendall(b"\x15" + command.encode() + b"\n")
+        got = b""
+        while True:
+            try:
+                piece = s.recv(65536)
+            except TimeoutError:
+                sys.exit(f"the Pi does not answer: {got.decode(errors='replace')}")
+            if not piece:
+                sys.exit("the Pi went off")
+            got += piece
+            text = re.sub(rb"[^\n]*\r\x1b\[K", b"", got).decode(errors="replace").replace("\r", "")
+            _, asked, answer = text.partition(PROMPT + command + "\n")
+            if asked and answer.endswith(PROMPT) and (answer == PROMPT or answer[:-len(PROMPT)].endswith("\n")):
+                lines = answer[:-len(PROMPT)].splitlines(True)
+                return "".join(l for l in lines if command == "log" or not re.match(r"\[ *\d+\.\d\] |flow> $", l))
+
+
+def ssh_command(address, *command, key=KEY, options=()):
+    """For the room. Nothing of the user's own ssh is in there. This Pi and its key are only as old as RUN."""
+    return ["ssh", "-F", "none", "-i", f"/pi/{key}", "-o", "IdentitiesOnly=yes", "-o", "UserKnownHostsFile=/pi/known_hosts", "-o", "StrictHostKeyChecking=accept-new",
+            *options, address, *command]
+
+
+def ssh(*command):
+    s = state()
+    address = next((s[n]["address"] for n in ("ethernet", "wifi") if s[n]["up"] and s[n]["address"]), None)
+    if not address:
+        sys.exit("the Pi has no address")
+    sys.stdout.flush()
+    tty = ["-t"] if sys.stdin.isatty() and sys.stdout.isatty() else []
+    os.execvp("docker", ["docker", "exec", "-i", *tty, "-u", ME, NAME, *ssh_command(address, *command, options=("-o", "LogLevel=ERROR"))])
+
+
+def state():
+    return json.loads(ask("state"))
+
+
+def wait_for(found, seconds, what):
+    end = time.time() + seconds
+    while time.time() < end:
+        if r := found():
+            return r
+        if not powered():
+            sys.exit(f"the Pi went off while waiting for {what}; see {RUN}/serial.log and qemu.log")
+        time.sleep(0.1)
+    sys.exit(f"no {what} after {seconds} s; see: run log")
+
+
+def power_on():
+    if powered():
+        sys.exit("the Pi is on already")
+    start = time.time()
+    inside("/lab/tools/power-on.sh", BOARD, *json.loads((RUN / "options").read_text()), detach=True)
+    while not powered():                                # it takes the files off the card first
+        if time.time() - start > 20:
+            sys.exit(f"QEMU did not start; see {RUN}/qemu.log")
+        time.sleep(0.02)
+    return start
+
+
+def power_off():
+    qmp("quit")
+    while powered():                                    # it answers first, and ends a moment later
+        time.sleep(0.02)
+
+
+def real_usb(name):
+    """The file of a USB device of this computer, for example 0bda:8156. QEMU takes it from its
+    driver here. After "run rm" it may need a push to work here again: write 1 into its bConfigurationValue in /sys, or pull it out and in"""
+    for d in pathlib.Path("/sys/bus/usb/devices").iterdir():
+        if (d / "idVendor").exists() and ":".join((d / f).read_text().strip() for f in ("idVendor", "idProduct")) == name.lower():
+            return "/dev/bus/usb/{:03}/{:03}".format(*(int((d / f).read_text()) for f in ("busnum", "devnum")))
+    sys.exit(f"there is no USB device {name} here; see: lsusb")
+
+
+def new(*options):
+    global BOARD
+    board, more, given = os.environ.get("RPI_FLOW_BOARD") or "4", [], {}
+    while len(options) > 1 and options[0] in ("--board", "--hat", "--usb"):
+        what, value, *options = options
+        if what == "--board":
+            board = value
+        elif what == "--usb":
+            given[value] = real_usb(value)
+        else:
+            more += ["-chardev", "socket,id=hat,path=hat.sock,server=on,wait=off", "-device", f"respeaker-2mic,id=hat,version={value},chardev=hat"]
+    if board not in BOARDS:
+        sys.exit(f"there is no board {board!r} here, only {' and '.join(BOARDS)}")
+    for i, name in enumerate(given):
+        vendor, product = name.split(":")
+        more += ["-device", f"usb-host,id=real{i},vendorid=0x{vendor},productid=0x{product},bus={BOARDS[board]['usb']},port=1.{5 + i}"]
+    if not IMAGE.exists():
+        sys.exit("there is no image yet; run ./build first")
+    if running():
+        sys.exit("it runs already; see: run ps, or run rm")
+    shutil.rmtree(RUN, ignore_errors=True)
+    RUN.parent.mkdir(parents=True, exist_ok=True)
+    RUN.mkdir(mode=0o700)                               # flow.txt may have a password in it
+    (RUN / "view").write_text(str(VIEW))
+    (RUN / "options").write_text(json.dumps([*more, *options]))
+    (RUN / "board").write_text(BOARD := board)
+    tools = os.environ.get("RPI_FLOW_TOOLS") or (WORK / "tools-tag").read_text().strip()
+    # On a busy computer it comes before work that can wait. With docker's usual share of 1024 it lost a tenth of the sound
+    r = sh("docker", "run", "-d", "--rm", "--init", "--name", NAME, "--memory", "2500m", "--memory-swap", "2500m", "--cpus", min(6, os.cpu_count()),
+           "--cpu-shares", os.environ.get("RPI_FLOW_SHARES", "8192"), "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun", "-p", f"127.0.0.1:{VIEW}:6080",
+           *(a for node in given.values() for a in ("--device", node)), "-v", f"{LAB}:/lab:ro", "-v", f"{RUN}:/pi", tools, "/lab/tools/room.sh", os.getuid(), check=False)
+    if r.returncode:                                    # the port may be taken: leave nothing behind that says it is ours
+        shutil.rmtree(RUN)
+        sys.exit(f"the test container did not start; another port: RPI_FLOW_VIEW=6410 ./run ...\n{r.stderr.strip()}")
+    for _ in range(50):
+        if inside("test", "-e", "/tmp/room", check=False).returncode == 0:
+            break
+        time.sleep(0.1)
+    else:
+        sys.exit("the test networks did not start:\n" + sh("docker", "logs", NAME, check=False).stderr)
+    for node in given.values():
+        inside("chown", ME, node, user="0")             # only in the container: here it stays root's
+    sh("cp", "--sparse=always", IMAGE, RUN / "card.img")
+    inside("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "run", "-f", f"/pi/{KEY}")
+    settings("wifi_name = flow-lab", "wifi_password = starry-night", "wifi_country = TH", f"ssh_key = {(RUN / f'{KEY}.pub').read_text().strip()}")
+
+
+def up(*options):
+    new(*options)
+    start = power_on()
+    print("power on; for a link to watch it: run view", flush=True)
+    wait_for(lambda: PROMPT in serial(), 60, "shell")
+    while state()["screen"]["frames"] < 1:
+        time.sleep(0.1)
+    took = time.time() - start
+    while not (fps := state()["screen"]["fps"]):        # it knows that after a second
+        time.sleep(0.2)
+    print(f"the orb moves {took:.1f} s after power-on, {fps} pictures a second")
+
+
+def settings(*changes):
+    if powered():
+        sys.exit("the card is in the Pi; first: run power off")
+    inside("mcopy", "-n", "-o", "-i", "/pi/card.img@@4M", "::flow.txt", "/pi/flow.txt")
+    text = (RUN / "flow.txt").read_bytes().decode()
+    for c in changes:
+        name = c.split("=")[0].strip()
+        text, n = re.subn(rf"(?m)^{re.escape(name)} *=[^\r\n]*", lambda _: c, text)
+        text += "" if n else c + "\r\n"
+    (RUN / "flow.txt").write_bytes(text.encode())
+    inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/flow.txt", "::flow.txt")
+
+
+def speech(*names):
+    """The engines listen at a socket and not at a port, so nobody else can send them anything. In the room it becomes port 6414."""
+    room = BOARDS[BOARD]["room"]
+    if not (LAB / ".work/speech.sock").is_socket():
+        sys.exit("first, in another terminal: tools/speech/start.sh gpu=MODEL --listen unix:$PWD/.work/speech.sock")
+    settings("\r\n".join(f"send_to = {n} http://{room}:6414" for n in names))
+    engines = " ".join(f"{n}=unix:/lab/.work/speech.sock#{n}" for n in names)
+    inside("sh", "-c", f"exec python3 -B /lab/tools/speech/server.py {engines} --listen {room}:6414 > /pi/speech.log 2>&1", detach=True)
+
+
+def get(file, to=None):
+    inside("mcopy", "-n", "-o", "-i", "/pi/card.img@@4M", f"::{file}", "/pi/from-card")
+    to = pathlib.Path(START, to or pathlib.Path(file).name)
+    shutil.copyfile(RUN / "from-card", to)
+    print(to)
+
+
+def picture(name):
+    """What the monitor shows, as RUN/name, .png or .ppm. QEMU reads it from the memory of the Pi, so that one has to stand still meanwhile."""
+    qmp("stop")
+    try:
+        qmp("screendump", filename=name, format=name.rpartition(".")[2])
+    finally:
+        qmp("cont")
+
+
+def shot(file):
+    picture("shown.png")
+    shutil.copy(RUN / "shown.png", pathlib.Path(START, file))
+    print(pathlib.Path(START, file))
+
+
+def plug(name, **more):
+    if name == "mic":
+        more["chardev"] = "mic"
+    if name == "lan":                                   # the network of a cable. A Pi 4 has it at its own port
+        qmp("netdev_add", check=False, type="tap", id="lan", ifname="tap0", script="no", downscript="no")
+        more = {"netdev": "lan", "mac": "00:00:5e:00:53:0a", **more}
+    if name == "stick":                                 # Wi-Fi. Its access point stands where the cable of a 3 A+ would lead
+        if BOARD != "3a+":
+            sys.exit("the emulated Wi-Fi stick needs --board 3a+: a Pi 4 has its cable in that place")
+        qmp("netdev_add", check=False, type="tap", id="stick-air", ifname="tap0", script="no", downscript="no")
+        more = {"netdev": "stick-air", "mac": "00:00:5e:00:53:03", **more}
+    qmp("device_add", **{"driver": USB[name][0], "id": name, "bus": BOARDS[BOARD]["usb"], "port": USB[name][1], **more})
+
+
+def card_out(): qmp("eject", device="sd0", force=True)
+
+
+def card_in(): qmp("blockdev-change-medium", device="sd0", filename="/pi/card.img", format="raw")
+
+
+def plugged(name): return any(d["name"] == name for d in qmp("qom-list", path="/machine/peripheral"))
+
+
+def play(samples, to=None):
+    """16 bits, left and right, 48000 Hz. The emulated microphone takes them as fast as the Pi listens."""
+    to = to or ("hat" if plugged("hat") and not plugged("mic") else "mic")
+    if to == "hat":                                     # its microphones are quiet. Its sound chip makes up for that: 41 dB in version 1, 28 in 2
+        part, n = {1: 0.0089, 2: 0.0398}[qmp("qom-get", path=HAT, property="version")], len(samples) // 2
+        samples = struct.pack(f"<{n}h", *(round(v * part) for v in struct.unpack(f"<{n}h", samples)))
+    with connect(f"{to}.sock") as s:
+        s.settimeout(len(samples) / 4 / 48000 * 2 + 10)
+        try:
+            s.sendall(samples)
+        except TimeoutError:
+            sys.exit("nothing on the Pi listens to this microphone; see: run sh mic")
+        # QEMU hangs up when it has read all of it. If we left before that, it would forget the rest, and a Pi on a busy computer may still have
+        # seconds to hear. So wait as long as it listens at all.
+        s.shutdown(socket.SHUT_WR)
+        s.settimeout(3)
+        before, count = None, {"mic": "frames", "hat": "delivered"}[to]
+        while plugged(to) and (now := qmp("qom-get", check=False, path=f"/machine/peripheral/{to}", property=count)) != before:
+            before = now
+            try:
+                s.recv(1)
+                break
+            except TimeoutError:
+                pass
+
+
+def say(file):
+    with wave.open(str(pathlib.Path(START, file))) as w:
+        times = {48000: 1, 24000: 2, 16000: 3}.get(w.getframerate())
+        if w.getsampwidth() != 2 or not times or w.getnchannels() > 2:
+            sys.exit("wanted: 16 bits, 48000, 24000 or 16000 Hz, one or two channels")
+        data = w.readframes(w.getnframes())
+        if w.getnchannels() == 1:
+            data = b"".join(data[i:i + 2] * 2 for i in range(0, len(data), 2))
+    if times > 1:                                       # straight lines between the samples
+        s = list(struct.iter_unpack("<hh", data))
+        data = b"".join(struct.pack("<hh", *((a * (times - i) + b * i) // times for a, b in zip(now, then)))
+                        for now, then in zip(s, s[1:] + s[-1:]) for i in range(times))
+    play(data)
+
+
+def tone(hz, seconds=3, loud=0.5):
+    hz, seconds, loud = float(hz), float(seconds), float(loud)
+    values = (round(32767 * loud * math.sin(2 * math.pi * hz * i / 48000)) for i in range(int(48000 * seconds)))
+    play(b"".join(struct.pack("<hh", v, v) for v in values))
+
+
+def press(keys):
+    qmp("send-key", keys=[{"type": "qcode", "data": k} for k in keys])
+
+
+def hold(key, down):
+    qmp("input-send-event", events=[{"type": "key", "data": {"key": {"type": "qcode", "data": key}, "down": down}}])
+
+
+def type_text(text):
+    names = {" ": "spc", "\n": "ret", ".": "dot", ",": "comma", "-": "minus", "/": "slash", "=": "equal", ";": "semicolon", "`": "grave_accent"}
+    for ch in text.replace("\\n", "\n"):
+        press((["shift"] if ch.isupper() else []) + [names.get(ch, ch.lower())])
+        time.sleep(0.15)
+
+
+def point(x, y):
+    qmp("input-send-event", events=[{"type": "abs", "data": {"axis": a, "value": round(float(v) * 0x7fff)}} for a, v in (("x", x), ("y", y))])
+
+
+def click(button):
+    for down in (True, False):
+        qmp("input-send-event", events=[{"type": "btn", "data": {"button": {"up": "wheel-up", "down": "wheel-down"}.get(button, button), "down": down}}])
+        time.sleep(0.1)
+
+
+def hat(what):
+    if not plugged("hat"):
+        sys.exit("there is no HAT; start the Pi with: run up --hat 2")
+    if what == "lights":
+        return print(qmp("qom-get", path=HAT, property="lights"))
+    for down in (True, False):
+        qmp("qom-set", path=HAT, property="button", value=down)
+        time.sleep(0.2)
+
+
+def air(name, value=None):
+    if value is None:
+        return print(qmp("qom-get", path=AIR, property=name))
+    qmp("qom-set", path=AIR, property=name, value=value in ("on", "true", "yes") if name in ("up", "hidden") else int(value) if name in ("channel", "signal") else value)
+
+
+# ---- the page in the tailnet
+
+def tailscale(*what):
+    """Some setups let only root change what is served."""
+    if not shutil.which("tailscale"):
+        return subprocess.CompletedProcess(what, 1, "", "there is no tailscale here")
+    r = sh("tailscale", *what, check=False)
+    root = sh("sudo", "-n", "tailscale", *what, check=False) if r.returncode and shutil.which("sudo") else r
+    return r if root.returncode and root.stderr.startswith("sudo:") else root
+
+
+def served():
+    """What the tailnet gets from this computer, like {"6401/": "http://127.0.0.1:6400"}"""
+    web = (json.loads(tailscale("serve", "status", "--json").stdout or "{}") or {}).get("Web") or {}
+    return {at.rpartition(":")[2] + path: h.get("Proxy") for at, w in web.items() for path, h in w["Handlers"].items()}
+
+
+def view():
+    target = f"http://127.0.0.1:{VIEW}"
+    if not running() or not RUN.exists():               # there may be somebody else's page on this port
+        sys.exit("no Pi that was started from here runs; first: run up")
+    me = json.loads(tailscale("status", "--json").stdout or "{}")
+    if me.get("BackendState") != "Running" or not me.get("CertDomains"):
+        return print(f"no tailnet with HTTPS here. For this computer only: {target}/")
+    if served().get(f"{VIEW + 1}/", target) != target:
+        sys.exit(f"port {VIEW + 1} serves something else already; start the Pi with another one: RPI_FLOW_VIEW=6410 ./run ...")
+    r = tailscale("serve", "--bg", f"--https={VIEW + 1}", target)
+    if r.returncode:
+        sys.exit(f"no tailnet link: {r.stderr.strip()}")
+    print(f"https://{me['Self']['DNSName'].rstrip('.')}:{VIEW + 1}/")
+
+
+def unserve():
+    """Takes our link back, and nobody else's."""
+    if served().get(f"{VIEW + 1}/") == f"http://127.0.0.1:{VIEW}":
+        tailscale("serve", f"--https={VIEW + 1}", "--set-path=/", "off")
+
+
+def ps():
+    if not running():
+        return print("nothing runs")
+    print(f"container {NAME}; Pi {'on' if powered() else 'off'}; page on 127.0.0.1:{VIEW}")
+    if powered():
+        print(ask("ps"), ask("net"), sep="", end="")
+
+
+def rm():
+    if running():
+        sh("docker", "stop", "-t", "2", NAME)
+        while sh("docker", "inspect", NAME, check=False).returncode == 0:
+            time.sleep(0.1)
+    if RUN.exists():                                    # if not, a page on our port belongs to somebody else
+        unserve()
+        shutil.rmtree(RUN)
+
+
+def main(args):
+    what, rest = (args[0] if args else ""), args[1:]
+    if what == "up": up(*rest)
+    elif what == "new": new(*rest)
+    elif what == "ps": ps()
+    elif what == "view": view()
+    elif what == "sh" and rest: print(ask(" ".join(rest), 3700), end="")
+    elif what == "ssh": ssh(*rest)
+    elif what == "log": print("\n".join(l for l in serial().splitlines() if not rest or rest[0].lower() in l.lower()))
+    elif what == "shot": shot(rest[0] if rest else "shown.png")
+    elif what == "say" and len(rest) == 1: say(rest[0])
+    elif what == "tone" and rest: tone(*rest)
+    elif what == "unplug" and rest and rest[0] in USB: qmp("device_del", id=rest[0])
+    elif what == "plug" and rest and rest[0] in USB: plug(rest[0])
+    elif what == "hat" and rest in (["press"], ["lights"]): hat(rest[0])
+    elif what == "cable" and rest in (["out"], ["in"]):
+        if BOARD != "4" and not plugged("lan"):
+            sys.exit("this board has no socket for a network cable: first ./run plug lan")
+        qmp("set_link", name="cable" if BOARD == "4" else "lan", up=rest == ["in"])
+    elif what == "air" and 1 <= len(rest) <= 2: air(*rest)
+    elif what == "power" and rest == ["off"]: power_off()
+    elif what == "power" and rest == ["on"]: power_on()
+    elif what == "set" and rest: settings(*rest)
+    elif what == "speech" and rest and all(re.fullmatch(r"[A-Za-z0-9_-]{1,15}", n) for n in rest): speech(*rest)
+    elif what == "get" and rest: get(*rest)
+    elif what == "type" and rest: type_text(" ".join(rest))
+    elif what == "press" and rest: press(rest[0].split("-"))
+    elif what in ("hold", "release") and len(rest) == 1: hold(rest[0], what == "hold")
+    elif what == "point" and len(rest) == 2: point(*rest)
+    elif what == "click" and rest and rest[0] in ("left", "middle", "right", "up", "down"): click(rest[0])
+    elif what == "rm": rm()
+    else: sys.exit(__doc__)
+
+
+START = os.getcwd()
+if __name__ == "__main__":
+    main(sys.argv[1:])

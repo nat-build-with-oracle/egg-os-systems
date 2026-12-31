@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""The shelf of apps on black. Each one is signed beforehand, and one of them has the place: that is what a Pi gets from the server of net-boot-pi at its next start.
+
+  ./shelf put FOLDER [--as NAME]                puts a copy of a finished, signed system on the shelf. It says in its image who it is. --as: under another name than its own, beside one that is proven
+  ./shelf put FOLDER --says "NAME VERSION"      the same for one that does not say who it is, and does not report either: only a hand can bring it
+  ./shelf list                                  what is there, which one has the place, and which one ran last
+  ./shelf place NAME                            gives it the place, by hand
+  ./shelf keep [--broker HOST]                  until ctrl+c: pi/ID/cmd/install with the name of an app gives it the place and restarts that Pi. If it does not report, the one that ran last gets the place back
+
+SHELF=FOLDER             that of the server; .work/serve if nothing is said
+PLACE=egg                what "system" says in boot.txt on the card. One place for all Pis with that card
+
+It never sees the key: whoever has it signs each app beforehand, for this place: ../net-boot-pi/build pack file IMAGE --name egg --watchdog on
+An order is a name on this shelf. It carries no address, no file and no path, and a retained one does not count."""
+import fcntl, functools, hashlib, json, os, pathlib, re, shutil, sys, time
+sys.dont_write_bytecode = True
+LAB = pathlib.Path(__file__).resolve().parent; sys.path.insert(0, str(LAB / "tools"))
+import black
+
+FOLDER, PLACE = pathlib.Path(os.environ.get("SHELF") or pathlib.Path(os.environ.get("HATCHER_WORK") or LAB / ".work") / "serve").resolve(), os.environ.get("PLACE", "egg")
+APPS, SHELF, RAN, TRIAL = FOLDER / ".apps", FOLDER / ".shelf", FOLDER / ".ran", FOLDER / ".trial"       # the server gives out nothing whose name begins with a dot
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,23}")
+REPORT, STAY = 90, 20                                   # s: from the order until the app reports, and one more for each quarter of a megabyte; then it has to stay
+
+
+def point(link, app):                                   # at once: a Pi that asks in this moment gets the one or the other
+    new = link.with_name(f"{link.name}.new"); new.unlink(missing_ok=True); new.symlink_to(os.path.relpath(app, link.parent)); new.replace(link)
+
+
+def alone():                                            # two that wait for orders in one folder would each restart the Pi. The lock goes with the process, however that ends. None: there is one already
+    FOLDER.mkdir(parents=True, exist_ok=True); f = open(FOLDER / ".lock", "w")
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); return f
+    except BlockingIOError: return None
+
+
+def sha(app): return hashlib.sha256((app / "plan").read_bytes()).hexdigest()[:16]
+def at(link): return link.resolve() if (link / "plan").is_file() else None
+def says(app): f = app / "says" if app else None; return f.read_text() if f and f.is_file() else ""
+def names(): return sorted(p.name for p in SHELF.iterdir() if at(p)) if SHELF.is_dir() else []
+def name(app): return next((n for n in names() if at(SHELF / n) == app), says(app).partition(" ")[0] or app.name) if app else "nothing"
+def reports(app): return says(app) != "" and inside(app) == says(app)          # who does not say in the image who it is does not say it over MQTT either: it would run well, lose the place all the same, and obey no order to go
+
+
+@functools.lru_cache(None)                              # what lies in .apps never changes
+def inside(app): m = re.search(rb"@\(#\)app ([ -~]+)\0", (app / "kernel").read_bytes()); return m[1].decode() if m else ""
+
+
+def settle():                                           # a folder in the place, as ./build pack has made it, becomes an app like the others, and the place a link to it
+    place = FOLDER / PLACE
+    if not at(place) or place.is_symlink(): return
+    APPS.mkdir(parents=True, exist_ok=True); app = APPS / sha(place)
+    if app.exists(): place.rename(APPS / f"{app.name}-{int(time.time())}")          # signed the same, so it is the same, and that one has its name already. Nothing is thrown away
+    else: (place / "says").write_text(inside(place)); place.rename(app)
+    point(place, app)
+
+
+def put(folder, who=None, called=None):
+    if not (folder / "plan").is_file(): sys.exit(f"there is no plan in {folder}")
+    plan = (folder / "plan").read_text(); pieces = re.findall(r"(?m)^(kernel|tree|root) (\d+) ([0-9a-f]{64})$", plan)
+    if f"\nsystem {PLACE}\n" not in plan: sys.exit(f"this plan is not for the place \"{PLACE}\", so the loader would refuse it. ./build pack has --name {PLACE}")
+    if "\nsignature " not in plan: sys.exit("this plan is not signed")
+    for piece, size, right in pieces:
+        with open(folder / piece, "rb") as f: good = hashlib.file_digest(f, "sha256").hexdigest() == right
+        if not good or (folder / piece).stat().st_size != int(size): sys.exit(f"the {piece} is not the one that was signed")
+    who = who or inside(folder); own = who.partition(" ")[0]; called = called or own
+    if not NAME.fullmatch(own) or not NAME.fullmatch(called): sys.exit("this app does not say who it is: --says \"NAME VERSION\", with small letters, digits and - in the name")
+    for d in (APPS, SHELF): d.mkdir(parents=True, exist_ok=True)
+    app, new = APPS / sha(folder), APPS / ".new"
+    if not app.exists():
+        if new.exists(): shutil.rmtree(new)             # half a copy, from somebody who was stopped
+        new.mkdir(); [shutil.copyfile(folder / f, new / f) for f in ("plan", *(p[0] for p in pieces))]; new.rename(app)
+    (app / "says").write_text(who); point(SHELF / called, app); print(f"on the shelf: {'' if called == own else called + ' = '}{who}; " + ", ".join(f"{p} {size} bytes, SHA-256 {right}" for p, size, right in pieces))
+
+
+def show():
+    place, ran = at(FOLDER / PLACE), at(RAN)
+    if place and (APPS / sha(place)).is_dir(): place = APPS / sha(place)       # a folder as ./build pack has made it, but the same app
+    for n in names(): app = at(SHELF / n); print(f"{('' if says(app).startswith(n + ' ') else n + ' = ') + says(app):52}", ", ".join(w for w, x in (("has the place", place), ("ran last", ran), ("only by hand", None if reports(app) else app)) if x == app))
+    if not place: print(f"nothing has the place: there is no {FOLDER / PLACE}")
+    elif place not in [at(SHELF / n) for n in names()]: print(f"{says(place) or 'an app without a name':44} has the place, and is not on the shelf")
+
+
+class Keeper:
+    def __init__(self, host):
+        self.host, self.here, self.version, self.home, self.untold = host, {}, {}, None, {}
+        self.trial = json.loads(TRIAL.read_text()) if TRIAL.is_file() else None         # we were stopped in the middle of one
+        if self.trial: self.trial.update(until=max(self.trial["until"], time.time() + 30), stopped=True); self.say(f"goes on with {self.trial['says']}")
+        elif not at(RAN) and at(FOLDER / PLACE): point(RAN, at(FOLDER / PLACE))
+
+    def say(self, what): print(time.strftime("%H:%M:%S"), what, flush=True)
+    def state(self, pi, what, retained=True):
+        self.say(f"pi/{pi}: {what}")
+        if not retained: return black.tell(self.host, f"pi/{pi}/install/state", what)
+        self.untold[pi] = what; self.tell()
+        if self.untold: self.say("the broker did not take that. Once more, until it does")
+
+    def tell(self):                                     # what stays there has to be the last word: if the broker or this computer is too busy, it is said again
+        for pi, what in list(self.untold.items()):
+            if black.tell(self.host, f"pi/{pi}/install/state", what, True): del self.untold[pi]
+
+    def keep(self):
+        self.say(f"{PLACE} has {name(at(FOLDER / PLACE))}. On the shelf: {', '.join(names()) or 'nothing'}")
+        for m in black.listen(self.host, ["pi/+/cmd/install", "pi/+/version", "pi/+/online"], lambda why: self.say(f"the broker: {why}")):
+            if m: old, topic, text = m; _, pi, what = topic.split("/", 2); self.heard(pi, what, text.decode(errors="replace"), old)
+            if self.trial and time.time() > self.trial["until"]: self.decide()
+            self.tell()
+
+    def heard(self, pi, what, text, old):
+        t = self.trial if self.trial and self.trial["pi"] == pi else None
+        if what == "cmd/install": return self.install(pi, text, old)
+        if what == "online":
+            self.here[pi] = text == "1"
+            if t and t["reported"] and text == "0" and not old: self.back("started, and did not stay")
+        if what == "version":
+            self.version[pi] = text
+            if (h := self.home) and h["pi"] == pi and not old:         # on its way back, and it may have missed the order to restart
+                if text != h["says"] and time.time() < h["until"]: return black.tell(self.host, f"pi/{pi}/cmd/reboot", "install")
+                self.home = None
+            if t and t.pop("stopped", False) and text != t["says"]: self.begin(pi, APPS / t["app"], t["called"])          # nobody knows whether it got the order to restart
+            elif t and t["reported"] and not old: self.back("started, and did not stay")
+            elif t and text == t["says"] and (not old or text != t["was"]): t.update(reported=True, until=time.time() + STAY); self.write()
+            elif not self.trial and text and text == says(at(FOLDER / PLACE)): point(RAN, at(FOLDER / PLACE))
+
+    def install(self, pi, wanted, old):
+        if not wanted: return                           # somebody has cleared a retained order. The broker passes that on like a new one, and the Pi says that it does not count
+        wanted = wanted.strip(); app, place = at(SHELF / wanted) if NAME.fullmatch(wanted) else None, at(FOLDER / PLACE)
+        no = "the order was retained" if old else f"{self.trial['called']} is not finished yet" if self.trial else f"there is no such app. There are: {', '.join(n for n in names() if reports(at(SHELF / n)))}" if not app else f"{wanted} does not report, so only a hand can bring it" if not reports(app) else f"a hand has brought {name(place)}, which obeys no order" if place and not reports(place) else "that Pi is not here" if not self.here.get(pi) else None
+        if no: self.state(pi, f"refused: {no}", retained=False); return time.sleep(.2)          # or anybody could wipe out what became of the last real one
+        self.begin(pi, app, wanted)
+
+    def begin(self, pi, app, called):
+        self.home = None; self.trial = dict(pi=pi, app=app.name, called=called, says=says(app), was=self.version.get(pi, ""), until=time.time() + REPORT + (app / "kernel").stat().st_size / 250_000, reported=False); self.write()
+        point(FOLDER / PLACE, app); self.state(pi, f"{called}: has the place, the Pi restarts"); black.tell(self.host, f"pi/{pi}/cmd/reboot", "install")
+
+    def write(self): new = TRIAL.with_name(".trial.new"); new.write_text(json.dumps(self.trial)); new.replace(TRIAL)
+
+    def decide(self):
+        if not self.trial["reported"]: return self.back("did not report in time")
+        pi, app, called = self.trial["pi"], APPS / self.trial["app"], self.trial["called"]; point(RAN, app); self.trial = None; TRIAL.unlink(); self.state(pi, f"{called}: runs, {says(app).partition(' ')[2]}")
+
+    def back(self, why):
+        pi, called, home = self.trial["pi"], self.trial["called"], at(RAN)
+        if not home: self.trial = None; TRIAL.unlink(); return self.state(pi, f"{called}: {why}. There is none from before, so it keeps the place")
+        point(FOLDER / PLACE, home); self.trial = None; TRIAL.unlink(); self.home = dict(pi=pi, says=says(home), until=time.time() + 180) if says(home) else None
+        self.state(pi, f"{called}: {why}. {name(home)} has the place again"); black.tell(self.host, f"pi/{pi}/cmd/reboot", "install")
+
+
+what, rest = (sys.argv[1:2] or [""])[0], sys.argv[2:]; more = dict(zip(rest[1::2], rest[2::2]))
+if what == "put" and len(rest) % 2 and set(more) <= {"--says", "--as"}: put(pathlib.Path(rest[0]).resolve(), more.get("--says"), more.get("--as"))
+elif what == "list" and not rest: show()
+elif what == "place" and len(rest) == 1 and TRIAL.is_file() and not alone(): sys.exit("an order is not finished yet, and ./shelf keep has the place in its hands. Try again in two minutes")
+elif what == "place" and len(rest) == 1 and rest[0] in names(): settle(); TRIAL.unlink(missing_ok=True); point(FOLDER / PLACE, at(SHELF / rest[0])); show()     # a hand counts for more than an order from before
+elif what == "place" and len(rest) == 1: sys.exit(f"there is no such app. There are: {', '.join(names())}")
+elif what == "keep" and len(rest) in (0, 2) and rest[:1] in ([], ["--broker"]):
+    lock = alone() or sys.exit("there is one that waits for orders in this folder already"); settle()
+    try: Keeper((rest[1:] or ["127.0.0.1"])[0]).keep()
+    except KeyboardInterrupt: pass
+else: sys.exit(__doc__)

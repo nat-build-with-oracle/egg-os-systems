@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# toywasm's lib/ as its own cmake builds a release: clang, -O3, all files as one piece. Without its WASI, command line and threads
+set -euo pipefail
+source=$SOURCES/toywasm/lib
+rm -f ./*.a
+headers=$(dirname "$($CC -print-file-name=libc.a)")/../include
+files="bitmap cell context decode endian escape exec exec_insn_subr expr expr_parser host_instance import_object insn instance leb128 list load_context mem module options report restart timeutil type util validation vec"
+always="USE_SEPARATE_EXECUTE PROCESS_INSN_WITH_SWITCH USE_TAILCALL USE_SHORT_ENUMS SORT_EXPORTS USE_JUMP_BINARY_SEARCH USE_LOCALS_CACHE USE_SEPARATE_LOCALS ENABLE_HEAP_TRACKING ENABLE_HEAP_TRACKING_PEAK
+  ENABLE_WASM_EXTENDED_CONST ENABLE_WASM_MULTI_MEMORY ENABLE_WASM_TAILCALL ENABLE_WASM_CUSTOM_PAGE_SIZES ENABLE_WASM_NAME_SECTION ENABLE_WRITER"
+small="USE_SMALL_CELLS USE_RESULTTYPE_CELLIDX USE_LOCALTYPE_CELLIDX USE_LOCALS_FAST_PATH ENABLE_WASM_EXCEPTION_HANDLING"
+
+way() {                                                        # way NAME "WHAT IT IS" OPTION ...
+  local name=$1 what=$2 f
+  shift 2
+  mkdir -p "$name"
+  { printf '#pragma once\n#define TOYWASM_JUMP_CACHE2_SIZE 4\n#define TOYWASM_EXCEPTION_MAX_CELLS 4\n'; printf '#define TOYWASM_%s\n' $always "$@"; } > "$name/toywasm_config.h"
+  local cc="clang --target=aarch64-none-elf ${FLAGS/cortex-a53/cortex-a53+nocrypto} -O3 -DNDEBUG -fomit-frame-pointer -fshort-enums -Xclang -fmerge-functions -mllvm -mergefunc-use-aliases
+    -D_GNU_SOURCE= -D_POSIX_TIMERS -D_POSIX_MONOTONIC_CLOCK -isystem $headers -include stdint.h -I$name -I$source"
+  for f in $files; do $cc -std=c11 -Wno-return-type -flto=full -c "$source/$f.c" -o "$name/$f.bc" & done
+  $cc -std=gnu11 -Wall -Wextra -Wno-unused-parameter -DWAY="\"$what\"" -I"$LAB" -flto=full -c "$HERE/adapter.c" -o "$name/adapter.bc" &
+  wait
+  $cc -c -x c /dev/null $(for f in $files adapter; do echo -Xclang -mlink-bitcode-file -Xclang "$name/$f.bc"; done) -o "$name/$name.o"
+  rm -f "$name.a"
+  $AR rcs "$name.a" "$name/$name.o"
+}
+
+way toywasm "small cells" $small ENABLE_WASM_SIMD
+way toywasm-fixed "cells of 128 bits" ENABLE_WASM_SIMD
+way toywasm-fixed-nosimd "cells of 64 bits, no vectors"

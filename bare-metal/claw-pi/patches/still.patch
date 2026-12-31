@@ -1,0 +1,78 @@
+Core 0 stands still: who says so, and where (src/still.cpp). Over terminal.patch, live.patch and door.patch.
+
+diff -ruN a/src/pi/cores.cpp b/src/pi/cores.cpp
+--- a/src/pi/cores.cpp	2026-12-29 11:36:02.948806903 +0700
++++ b/src/pi/cores.cpp	2026-12-29 11:36:02.949806908 +0700
+@@ -1,6 +1,7 @@
+ // The picture. Core 1 leads: it listens, decides how everything looks, hands out the work and shows the page. Cores 2 and 3 help, but as
+ // long as there is a phrase to write down, core 3 does that.
+ #include "pi.h"
++#include "still.h"
+ #include "claw.h"
+ #include "bars.h"
+ #include "live.h"
+@@ -396,6 +397,7 @@
+             turn_look();
+         }
+         if (live_after()) CMultiCoreSupport::SendIPI(WRITER, IPI_USER);
++        if (still_draw(page) && claw) claw_orb(large, -1, NULL);
+         uint64_t end = clock_us();
+         __atomic_store_n(&needed, false, __ATOMIC_RELEASE);    // pause() calls core 3, if there is a phrase
+         const float took = (float)(end - start) / 1000;
+@@ -531,3 +533,5 @@
+     }
+     asm volatile("dsb sy");
+ }
++
++#include "still.cpp"
+diff -ruN a/src/pi/main.cpp b/src/pi/main.cpp
+--- a/src/pi/main.cpp	2026-12-29 11:36:02.948806903 +0700
++++ b/src/pi/main.cpp	2026-12-29 11:36:02.949806908 +0700
+@@ -1,6 +1,9 @@
+ // The start on the bare Pi: the parts of Circle that everything else needs, the card with the settings, and then the picture first,
+ // everything else after it.
+ #include "pi.h"
++#include "still.h"
++
++const char *still_version(void) { return VERSION; }
+ #include "live.h"
+ #if RASPPI >= 4
+ #include <circle/bcm2711int.h>
+@@ -232,6 +235,7 @@
+ #endif
+ 
+     loops_start();
++    still_start();
+     let_others(100);                                           // the serial port says all of this. If the Pi hangs where it asks the monitor, these are the last lines
+     if (screen_open(settings.width, settings.height)) {
+         shell_start(NULL);
+diff -ruN a/src/pi/shell.cpp b/src/pi/shell.cpp
+--- a/src/pi/shell.cpp	2026-12-29 11:36:02.948806903 +0700
++++ b/src/pi/shell.cpp	2026-12-29 11:36:02.950806913 +0700
+@@ -314,6 +314,18 @@
+     *(volatile int *)0xDEAD00000000 = 1;                       // there is no such memory
+ }
+ 
++[[gnu::noinline]] static void stand_still(uint64_t until) { while (clock_us() < until) asm volatile("nop"); }
++
++static void stand(Shell *s, char **w)
++{
++    int seconds;
++    if (!number_read(w[1], 1, 60, &seconds)) return s->print("stand SECONDS [deaf], for example: stand 8\n");
++    const bool deaf = !strcmp(w[2], "deaf");
++    if (deaf) asm volatile("msr daifset, #3");                 // no interrupt either
++    stand_still(clock_us() + (uint64_t)seconds * 1000000);
++    if (deaf) asm volatile("msr daifclr, #3");
++}
++
+ static double ms(const struct spent &s) { return s.n ? (double)s.us / s.n / 1000 : 0; }
+ 
+ static void show_times(Shell *s, char **w)
+@@ -403,6 +415,7 @@
+     { "reboot", "", "starts again", again },
+     { "layer", "[off]", "tries whether the display hardware enlarges a small picture over ours, for a minute", gpu_layer },
+     { "gpu", "", "tries whether the 3D part of a Raspberry Pi 3 draws for us, and how fast", gpu_probe },
++    { "stand", "SECONDS [deaf]", "core 0 does nothing else for so long, to see what the monitor says then. deaf: without interrupts", stand },
+     { "crash", "", "breaks the system, to see what it looks like. Only the power switch helps after that, or the watchdog after \"try\"", crash },
+     { "loops", "[auto|old|new|deep]", "which loops suit this processor, and how fast each one was at the start", loops },
+     { "bench", "flow|ears FILE", "the same work again and again, to compare versions", bench },

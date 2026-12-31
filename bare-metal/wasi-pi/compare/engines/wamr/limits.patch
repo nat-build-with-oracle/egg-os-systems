@@ -1,0 +1,290 @@
+Limits. The counter of instructions gets 64 bits in place of 31, the start function has it too, and what is left goes back, so that it holds for all calls
+together. The field is there without the check as well: a loop with it and one without then fit into one library. And the flag by which the thread manager
+stops a program is looked at without the thread manager, if the loop gets compiled with WASM_ENABLE_STOP.
+--- a/core/iwasm/common/wasm_exec_env.c
++++ b/core/iwasm/common/wasm_exec_env.c
+@@ -26,6 +26,9 @@
+ #endif
+ #endif
+ 
++int64 wasm_exec_env_instructions = -1;
++WASMExecEnv *wasm_exec_env_latest;
++
+ WASMExecEnv *
+ wasm_exec_env_create_internal(struct WASMModuleInstanceCommon *module_inst,
+                               uint32 stack_size)
+@@ -85,9 +88,8 @@
+     wasm_runtime_dump_exec_env_mem_consumption(exec_env);
+ #endif
+ 
+-#if WASM_ENABLE_INSTRUCTION_METERING != 0
+-    exec_env->instructions_to_execute = -1;
+-#endif
++    exec_env->instructions_to_execute = wasm_exec_env_instructions;
++    wasm_exec_env_latest = exec_env;
+ 
+     return exec_env;
+ 
+@@ -117,6 +119,8 @@
+ void
+ wasm_exec_env_destroy_internal(WASMExecEnv *exec_env)
+ {
++    if (wasm_exec_env_latest == exec_env)
++        wasm_exec_env_latest = NULL;
+ #ifdef OS_ENABLE_HW_BOUND_CHECK
+     os_munmap(exec_env->exce_check_guard_page, os_getpagesize());
+ #endif
+--- a/core/iwasm/common/wasm_exec_env.h
++++ b/core/iwasm/common/wasm_exec_env.h
+@@ -87,10 +87,8 @@
+         uint8 *bottom;
+     } wasm_stack;
+ 
+-#if WASM_ENABLE_INSTRUCTION_METERING != 0
+-    /* instructions to execute */
+-    int instructions_to_execute;
+-#endif
++    /* instructions that may still be executed, or -1: no limit */
++    int64 instructions_to_execute;
+ 
+ #if WASM_ENABLE_FAST_JIT != 0
+     /**
+@@ -184,6 +182,11 @@
+ #define RECORD_STACK_USAGE(e, p) (void)0
+ #endif
+ 
++/* what a new one begins with: also that of the start function */
++extern int64 wasm_exec_env_instructions;
++/* the one that runs, or NULL: to set WASM_SUSPEND_FLAG_TERMINATE in it */
++extern WASMExecEnv *wasm_exec_env_latest;
++
+ WASMExecEnv *
+ wasm_exec_env_create_internal(struct WASMModuleInstanceCommon *module_inst,
+                               uint32 stack_size);
+--- a/core/iwasm/interpreter/wasm_interp_classic.c
++++ b/core/iwasm/interpreter/wasm_interp_classic.c
+@@ -1554,8 +1554,14 @@
+     }                                                             \
+     else if (instructions_left > 0)                               \
+         instructions_left--;
++#define LEAVE()                                                 \
++    do {                                                        \
++        exec_env->instructions_to_execute = instructions_left;  \
++        return;                                                 \
++    } while (0)
+ #else
+ #define CHECK_INSTRUCTION_LIMIT() (void)0
++#define LEAVE() return
+ #endif
+ 
+ static void
+@@ -1603,7 +1609,7 @@
+     uint32 cache_index, type_index, param_cell_num, cell_num;
+ 
+ #if WASM_ENABLE_INSTRUCTION_METERING != 0
+-    int instructions_left = -1;
++    int64 instructions_left = -1;
+     if (exec_env) {
+         instructions_left = exec_env->instructions_to_execute;
+     }
+@@ -6849,7 +6855,7 @@
+ 
+         if (!prev_frame->ip) {
+             /* Called from native. */
+-            return;
++            LEAVE();
+         }
+ 
+         RECOVER_CONTEXT(prev_frame);
+@@ -6887,7 +6893,7 @@
+         }
+ #endif
+         SYNC_ALL_TO_FRAME();
+-        return;
++        LEAVE();
+ 
+ #if WASM_ENABLE_LABELS_AS_VALUES == 0
+     }
+--- a/core/iwasm/interpreter/wasm_interp_fast.c
++++ b/core/iwasm/interpreter/wasm_interp_fast.c
+@@ -98,8 +98,14 @@
+     else if (instructions_left > 0)                               \
+         instructions_left--;
+ 
++#define LEAVE()                                                 \
++    do {                                                        \
++        exec_env->instructions_to_execute = instructions_left;  \
++        return;                                                 \
++    } while (0)
+ #else
+ #define CHECK_INSTRUCTION_LIMIT() (void)0
++#define LEAVE() return
+ #endif
+ 
+ static inline uint32
+@@ -1378,7 +1384,7 @@
+ }
+ #endif
+ 
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+ #define CHECK_SUSPEND_FLAGS()                               \
+     do {                                                    \
+         WASM_SUSPEND_FLAGS_LOCK(exec_env->wait_lock);       \
+@@ -1540,7 +1546,7 @@
+     uint8 opcode = 0, local_type, *global_addr;
+ 
+ #if WASM_ENABLE_INSTRUCTION_METERING != 0
+-    int instructions_left = -1;
++    int64 instructions_left = -1;
+     if (exec_env) {
+         instructions_left = exec_env->instructions_to_execute;
+     }
+@@ -1639,7 +1645,7 @@
+ 
+             HANDLE_OP(WASM_OP_BR)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+             recover_br_info:
+@@ -1649,7 +1655,7 @@
+ 
+             HANDLE_OP(WASM_OP_BR_IF)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 cond = frame_lp[GET_OFFSET()];
+@@ -1666,7 +1672,7 @@
+             {
+                 uint32 arity, br_item_size;
+ 
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 count = read_uint32(frame_ip);
+@@ -1759,7 +1765,7 @@
+ #if WASM_ENABLE_TAIL_CALL != 0
+                 GET_OPCODE();
+ #endif
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+ 
+@@ -2041,7 +2047,7 @@
+ #if WASM_ENABLE_GC != 0
+             HANDLE_OP(WASM_OP_CALL_REF)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 func_obj = POP_REF();
+@@ -2056,7 +2062,7 @@
+             }
+             HANDLE_OP(WASM_OP_RETURN_CALL_REF)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 func_obj = POP_REF();
+@@ -2090,7 +2096,7 @@
+             }
+             HANDLE_OP(WASM_OP_BR_ON_NULL)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 opnd_off = GET_OFFSET();
+@@ -2106,7 +2112,7 @@
+             }
+             HANDLE_OP(WASM_OP_BR_ON_NON_NULL)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 opnd_off = GET_OFFSET();
+@@ -2707,7 +2713,7 @@
+                         uint8 castflags;
+                         uint16 opnd_off_br;
+ 
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                         CHECK_SUSPEND_FLAGS();
+ #endif
+                         castflags = *frame_ip++;
+@@ -5551,7 +5557,7 @@
+                         if (ret == (uint32)-1)
+                             goto got_exception;
+ 
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                         CHECK_SUSPEND_FLAGS();
+ #endif
+ 
+@@ -5575,7 +5581,7 @@
+                         if (ret == (uint32)-1)
+                             goto got_exception;
+ 
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                         CHECK_SUSPEND_FLAGS();
+ #endif
+ 
+@@ -7432,7 +7438,7 @@
+ 
+             HANDLE_OP(WASM_OP_CALL)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 fidx = read_uint32(frame_ip);
+@@ -7449,7 +7455,7 @@
+ #if WASM_ENABLE_TAIL_CALL != 0
+             HANDLE_OP(WASM_OP_RETURN_CALL)
+             {
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+                 CHECK_SUSPEND_FLAGS();
+ #endif
+                 fidx = read_uint32(frame_ip);
+@@ -7776,7 +7782,7 @@
+ 
+             wasm_exec_env_set_cur_frame(exec_env, (WASMRuntimeFrame *)frame);
+         }
+-#if WASM_ENABLE_THREAD_MGR != 0
++#if WASM_ENABLE_THREAD_MGR != 0 || WASM_ENABLE_STOP != 0
+         CHECK_SUSPEND_FLAGS();
+ #endif
+         HANDLE_OP_END();
+@@ -7787,9 +7793,10 @@
+         FREE_FRAME(exec_env, frame);
+         wasm_exec_env_set_cur_frame(exec_env, (WASMRuntimeFrame *)prev_frame);
+ 
+-        if (!prev_frame->ip)
++        if (!prev_frame->ip) {
+             /* Called from native. */
+-            return;
++            LEAVE();
++        }
+ 
+         RECOVER_CONTEXT(prev_frame);
+ #if WASM_ENABLE_GC != 0
+@@ -7815,7 +7822,7 @@
+ 
+     got_exception:
+         SYNC_ALL_TO_FRAME();
+-        return;
++        LEAVE();
+ 
+ #if WASM_ENABLE_LABELS_AS_VALUES == 0
+     }

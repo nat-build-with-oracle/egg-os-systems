@@ -1,0 +1,10 @@
+#!/bin/sh
+# In the place of the orb: first the one that the chip draws. If it cannot, or does not go on, the one on the cores, as ever
+export PATH=/bin
+if [ -e /etc/chip.there ]; then
+  for d in dev proc sys run; do [ -e /openwrt/$d/. ] && mount --bind /$d /openwrt/$d; done
+  chroot /openwrt /usr/bin/orb-chip "$@"; rc=$?
+  for d in dev proc sys run; do umount /openwrt/$d; done
+  echo "<5>claw: CHIP: the orb of the chip has ended with $rc, now the one on the cores" > /dev/kmsg
+fi
+exec /usr/bin/orb-cores "$@"

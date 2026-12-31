@@ -1,0 +1,7 @@
+#!/bin/sh
+# In the place of the orb: first the one that the chip draws. If it cannot, or does not go on, the one on the cores, as ever
+if [ -e /etc/chip.there ]; then
+  /usr/bin/orb-chip "$@"; rc=$?
+  echo "<5>claw: CHIP: the orb of the chip has ended with $rc, now the one on the cores" > /dev/kmsg
+fi
+exec /usr/bin/orb-cores "$@"

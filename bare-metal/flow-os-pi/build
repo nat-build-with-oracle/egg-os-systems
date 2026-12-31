@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# rpi-flow-baremetal: from the sources to the image for an SD card. One command, no hand steps.
+#
+#   ./build            tools + circle + kernel + card + net small (each step is skipped when its result is already there)
+#   ./build tools      the docker image with the compiler and QEMU in it; QEMU gets compiled, once
+#   ./build circle     Circle, the C++ library for programs without an operating system, with our corrections (patches/)
+#   ./build kernel     our system: .work/out/kernel8-rpi4.img for the Pi 4, kernel8.img for the Pi 3 A+
+#   ./build card       .work/out/rpi-flow-baremetal.img
+#   ./build net        .work/out/flow-net.img: our system for the Pi 3 A+ and all of its card in one file, for a boot loader that gets it over the network
+#   ./build net small  .work/out/flow-net-small.img: the same without speech to text, 2 MB and not 65
+#                      Lines in .work/net.txt go into the flow.txt of both, for example ssh_key = ...
+#   ./build test       the tests of src/core and of the network code, on this computer
+#   ./build shell      a shell in the tool box
+#   ./build clean      forget the built system and image, keep the rest
+#
+# RPI_FLOW_BOARDS=3 or =4: only for this board. A card needs both.
+# HAT_LIMIT=-6.5: twice the voltage for a loudspeaker at the HAT, 1.9 V at most. Only -12.5 (normal) and -6.5 are taken. README.md says what it risks.
+# Everything lands in .work/ next to this script. Nothing is installed on the host; it needs docker, git and patch, and an x86-64 processor.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${RPI_FLOW_WORK:-$lab/.work}
+
+circle_url=https://github.com/rsta2/circle
+circle_commit=20bc3101116de089a9a6deb6d5d909725cbf26be         # 51.1.1
+boards=${RPI_FLOW_BOARDS:-4 3}
+circle_options="-p /opt/arm/bin/aarch64-none-elf- --multicore --kernel-max-size 16 -d NO_CALIBRATE_DELAY -d NO_BUSY_WAIT -d MAX_TASKS=64$(printf ' -d EXCLUDE_USB_%s' \
+  STORAGE GAMEPAD PRINTER BLUETOOTH MIDI SERIAL TOUCHSCREEN)"      # drivers for things that nobody plugs into this
+case "${HAT_LIMIT:--12.5}" in
+  -12.5) ;;
+  -6.5) circle_options+=" -d LINE_OUT_STEPS=13" ;;
+  *) echo "HAT_LIMIT is -12.5 or -6.5, and nothing louder: README.md" >&2; exit 2 ;;
+esac
+hostap_url=https://github.com/rsta2/hostap                     # the submodule addon/wlan/hostap of that commit
+hostap_commit=966cab4a3bc958e7ff304a46d91a6172a1bfecaf
+
+# What a thing is made of decides its name, so a change of any of it makes a new one.
+# RPI_FLOW_TOOLS=NAME: this tool box and no other, for example while someone still works on its emulated devices.
+name() { sha256sum | cut -c1-12; }
+tag_of() { echo "rpi-flow-tools:$(cd "$1" && { cat Dockerfile qemu.patch; find qemu -type f | LC_ALL=C sort | xargs sha256sum; } | name)"; }
+tools_tag=${RPI_FLOW_TOOLS:-$(tag_of "$lab/tools")}
+circle_for() { echo "circle-$1-$({ echo "$circle_commit $circle_options $hostap_commit"; cat "$lab"/patches/*.patch; } | name)"; }
+circle=$(circle_for 4)                                         # the tests on this computer take that one
+
+# Heavy work takes turns with that of others on this computer, if they have agreed on a lock: HEAVY_LOCK=FILE
+heavy() { if [ -n "${HEAVY_LOCK:-}" ]; then flock "$HEAVY_LOCK" "$@"; else "$@"; fi; }
+
+# It is made from a copy: a file that changes while it waits or builds would make it something else than its name says.
+# BUILD_SLICE=NAME.slice: it stays within the limits of this systemd slice (docker build has none of its own).
+tools() {
+  if ! docker image inspect "$tools_tag" > /dev/null 2>&1; then
+    [ -z "${RPI_FLOW_TOOLS:-}" ] || { echo "there is no tool box $tools_tag"; exit 1; }
+    copy=$(mktemp -d -p "$work" tools.XXXXXX)
+    cp "$lab"/tools/{Dockerfile,qemu.patch} "$copy"
+    cp -r "$lab/tools/qemu" "$copy"
+    tools_tag=$(tag_of "$copy")
+    heavy docker build -t "$tools_tag" ${BUILD_SLICE:+--cgroup-parent "$BUILD_SLICE"} "$copy"
+    rm -r "$copy"
+  fi
+  echo "$tools_tag" > "$work/tools-tag"
+}
+
+# Runs a command in the tool box, as the calling user, with the lab at /lab and .work at /work.
+in_tools() {
+  [ "$(cat "$work/tools-tag" 2> /dev/null)" = "$tools_tag" ] || tools
+  ${run:-} docker run --rm -i --user "$(id -u):$(id -g)" --memory 3g --memory-swap 3g --cpus "$(($(nproc) < 8 ? $(nproc) : 8))" \
+    -v "$lab:/lab:ro" -v "$work:/work" -e CIRCLE="/work/$circle" "$tools_tag" "$@"
+}
+
+fetch() {                                                      # fetch FOLDER URL COMMIT
+  [ ! -d "$1/.git" ] || return 0
+  git init -q "$1"
+  git -C "$1" fetch -q --depth 1 "$2" "$3"
+  git -C "$1" checkout -q "$3"
+}
+
+circle() {                                                     # circle BOARD
+  circle=$(circle_for "$1")
+  [ ! -f "$work/$circle/ready" ] || return 0
+  fetch "$work/$circle" "$circle_url" "$circle_commit"
+  fetch "$work/$circle/addon/wlan/hostap" "$hostap_url" "$hostap_commit"
+  if [ ! -f "$work/$circle/patched" ]; then
+    for p in "$lab"/patches/*.patch; do patch -s -d "$work/$circle" -p1 < "$p"; done
+    touch "$work/$circle/patched"
+  fi
+  # shellcheck disable=SC2086
+  run=heavy in_tools bash -c 'cd "$CIRCLE" && ./configure -f "$@" > /dev/null && { ./makeall --nosample -j8 \
+      && make -C addon/SDCard -j8 && make -C addon/fatfs -j8 && cd addon/wlan && ./makeall --nosample -j8; } > "$CIRCLE/make.log" 2>&1 \
+      || { tail -30 "$CIRCLE/make.log"; exit 1; }' - -r "$1" $circle_options
+  touch "$work/$circle/ready"
+}
+
+kernel() {
+  for board in $boards; do
+    circle "$board"
+    mkdir -p "$work/kernel/$board" "$work/out"
+    in_tools bash -o pipefail -c 'cd "/work/kernel/$1" && make -s -j8 -f /lab/src/pi/Makefile LAB=/lab CIRCLEHOME="$CIRCLE" MADE_WITH="$CIRCLE $2" | { grep -v "^  [A-Z]" || :; }' - "$board" "$tools_tag"
+    [ "$board" != 3 ] || in_tools /lab/tools/a53.py /work/kernel/3/kernel8.elf
+    in_tools bash -c '/lab/tools/one-name.py /opt/arm/bin/aarch64-none-elf-nm "$1"/*.o' - "/work/kernel/$board"                    # two classes with one name: the linker would keep one of them
+    for new in "$work/kernel/$board"/kernel8*.img; do
+      cmp -s "$new" "$work/out/${new##*/}" || cp "$new" "$work/out/"
+    done
+  done
+}
+
+# With the models, the memory that Circle keeps free for a program has to be larger: the card is in there, too
+net() {
+  local folder=net${1:+-$1}
+  [ "$folder" = net-small ] || circle_options=${circle_options/--kernel-max-size 16/--kernel-max-size 96}
+  circle 3
+  mkdir -p "$work/$folder" "$work/out"
+  in_tools /lab/tools/make-net-card.sh "$folder"
+  in_tools bash -o pipefail -c 'cd "/work/$1" && make -s -j8 -f /lab/src/pi/Makefile LAB=/lab CIRCLEHOME="$CIRCLE" MADE_WITH="$CIRCLE $2" EXTRA=along | { grep -v "^  [A-Z]" || :; }' - "$folder" "$tools_tag"
+  in_tools /lab/tools/a53.py "/work/$folder/kernel8.elf"
+  in_tools bash -c '/lab/tools/one-name.py /opt/arm/bin/aarch64-none-elf-nm "$1"/*.o' - "/work/$folder"
+  cp "$work/$folder/kernel8.img" "$work/out/flow-$folder.img"
+}
+
+# A Pi that runs keeps the card it was started with
+card() { in_tools /lab/tools/make-card.sh; }
+
+mkdir -p "$work"
+case "${1:-all}" in
+  tools) tools ;;
+  circle) for board in $boards; do circle "$board"; done ;;
+  kernel) kernel ;;
+  card) card ;;
+  net) case "${2:-}" in "" | small) net "${2:-}" ;; *) sed -n '2,18p' "$0"; exit 2 ;; esac ;;
+  test) shift; circle 4; in_tools /lab/test/all.sh "$@" ;;
+  shell) shift; in_tools "${@:-bash}" ;;
+  clean)
+    for d in "$work"/{kernel,net,net-small,out}; do
+      [ ! -d "$d" ] || rm -r "$d"
+    done ;;
+  all)
+    tools; kernel; card
+    case " $boards " in *" 3 "*) net small ;; esac ;;
+  *) sed -n '2,18p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,456 @@
+USB and the network of the Raspberry Pi 3 Model A+. Its USB controller is a DWC2, with a driver of its own in Circle.
+
+- What a device still had to do when it goes away is taken from the controller at once, and only what this device had to do: an interrupt
+  that came later would lead to memory that is somebody else's by then.
+- A transfer that never ends gives up after 3 seconds, or at once when the device was pulled out.
+- The other tasks go on while a device is being started: no busy waiting.
+- A device that is pulled out and put in again before anybody looks is noticed.
+- Up to three disturbed answers in a row do not count: this controller does not repeat them on its own.
+- The question for an address goes out when the Wi-Fi is there, not before it.
+- At most 512 frames wait for the network device, and 64 frames of the kind that wpa_supplicant reads.
+
+diff --git a/include/circle/usb/dwhcidevice.h b/include/circle/usb/dwhcidevice.h
+index 33b15c7..42b7621 100644
+--- a/include/circle/usb/dwhcidevice.h
++++ b/include/circle/usb/dwhcidevice.h
+@@ -65,7 +65,11 @@ private:
+ 	friend class CDWHCIRootPort;
+ 
+ 	void BeginRecoveryBackoff (void);
+-	void AbortActiveChannels (void);
++	void AbortRequest (CUSBRequest *pURB);		// it is not completed, and belongs to the caller again
++	void ReleaseChannel (unsigned nChannel);
++
++	// The device was gone since the root port has been enabled, even if one is there now
++	boolean HasDisconnected (void);
+ 
+ 	void ResetRecoveryState (void)			// called on genuine unplug
+ 	{
+@@ -165,6 +169,7 @@ private:
+ 
+ 	CDWHCIRootPort m_RootPort;
+ 	volatile boolean m_bRootPortEnabled;
++	volatile boolean m_bDisconnected;		// see HasDisconnected()
+ 
+ 	unsigned m_nRecoveryAttempts;		// number of retries so far
+ 	unsigned m_nRecoveryRetryAtTicks;	// tick count (HZ units) at which the next retry is allowed
+diff --git a/include/circle/usb/dwhcixactqueue.h b/include/circle/usb/dwhcixactqueue.h
+index 9cdd35e..420c9ff 100644
+--- a/include/circle/usb/dwhcixactqueue.h
++++ b/include/circle/usb/dwhcixactqueue.h
+@@ -43,6 +43,9 @@ public:
+ 	// remove entries for device
+ 	void FlushDevice (CUSBDevice *pUSBDevice);
+ 
++	// remove the entry for this request, which is not deleted
++	void Remove (CUSBRequest *pURB);
++
+ 	// enqueue transaction to be processed at usFrameNumber
+ 	void Enqueue (CDWHCITransferStageData *pStageData, u16 usFrameNumber);
+ 
+diff --git a/include/circle/usb/usbhiddevice.h b/include/circle/usb/usbhiddevice.h
+index 2c68215..35ca32d 100644
+--- a/include/circle/usb/usbhiddevice.h
++++ b/include/circle/usb/usbhiddevice.h
+@@ -68,6 +68,10 @@ private:
+ 	CUSBEndpoint *m_pEndpointOut;		// interrupt out EP (optional)
+ 
+ 	u8 *m_pReportBuffer;
++
++#if RASPPI <= 3
++	unsigned m_nErrors;			// in a row
++#endif
+ };
+ 
+ #endif
+diff --git a/lib/net/dhcpclient.cpp b/lib/net/dhcpclient.cpp
+index 3bf0bb0..d81630d 100644
+--- a/lib/net/dhcpclient.cpp
++++ b/lib/net/dhcpclient.cpp
+@@ -139,6 +139,12 @@ void CDHCPClient::Run (void)
+ 	while (1)
+ 	{
+ 	InitState:
++		// nobody hears us before the Wi-Fi is there
++		while (!m_pNetSubSystem->GetNetDeviceLayer ()->IsRunning ())
++		{
++			CScheduler::Get ()->MsSleep (100);
++		}
++
+ 		switch (SelectAndRequest ())
+ 		{
+ 		case DHCPStatusSuccess:
+diff --git a/lib/net/linklayer.cpp b/lib/net/linklayer.cpp
+index 07af119..cd34f57 100644
+--- a/lib/net/linklayer.cpp
++++ b/lib/net/linklayer.cpp
+@@ -134,7 +134,8 @@ void CLinkLayer::Process (void)
+ 
+ 		default:
+ 			if (   m_nRawProtocolType != 0		// somebody reads them
+-			    && pHeader->nProtocolType == m_nRawProtocolType)
++			    && pHeader->nProtocolType == m_nRawProtocolType
++			    && m_RawRxQueue.GetNumEntries () < 64)	// anybody nearby can send them
+ 			{
+ 				pNetBuffer->SetPrivateData (pHeader->MACSender, MAC_ADDRESS_SIZE);
+ 
+diff --git a/lib/net/netdevlayer.cpp b/lib/net/netdevlayer.cpp
+index f954af7..59564a7 100644
+--- a/lib/net/netdevlayer.cpp
++++ b/lib/net/netdevlayer.cpp
+@@ -29,6 +29,7 @@
+ const char FromNetDev[] = "netdev";
+ 
+ #define MAX_RX_FRAMES	256
++#define MAX_TX_FRAMES	512		// waiting for the device
+ 
+ CNetDeviceLayer::CNetDeviceLayer (CNetConfig *pNetConfig, TNetDeviceType DeviceType)
+ :	m_DeviceType (DeviceType),
+@@ -180,6 +181,13 @@ const CMACAddress *CNetDeviceLayer::GetMACAddress (void) const
+ 
+ void CNetDeviceLayer::Send (CNetBuffer *pNetBuffer)
+ {
++	if (m_TxQueue.GetNumEntries () >= MAX_TX_FRAMES)	// the device does not take them any more
++	{
++		delete pNetBuffer;
++
++		return;
++	}
++
+ 	m_TxQueue.Enqueue (pNetBuffer);
+ }
+ 
+diff --git a/lib/usb/dwhcidevice.cpp b/lib/usb/dwhcidevice.cpp
+index 66033b4..8b412d8 100644
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -83,6 +83,7 @@ CDWHCIDevice::CDWHCIDevice (CInterruptSystem *pInterruptSystem, CTimer *pTimer,
+ 	m_WaitBlockSpinLock (TASK_LEVEL),
+ 	m_RootPort (this),
+ 	m_bRootPortEnabled (FALSE),
++	m_bDisconnected (FALSE),
+ 	m_nRecoveryAttempts (0),
+ 	m_nRecoveryRetryAtTicks (0),
+ 	m_bRecoveryGiveUp (FALSE),
+@@ -240,10 +241,7 @@ void CDWHCIDevice::ReScanDevices (void)
+ 		}
+ 		else
+ 		{
+-			LOGTRACE ("No device connected to root port (attempt %u)",
+-				  m_nRecoveryAttempts + 1);
+-
+-			BeginRecoveryBackoff ();		// also back off on this failure path
++			// Nothing is plugged in: the port tells when that changes
+ 		}
+ 	}
+ 	else
+@@ -384,45 +382,92 @@ boolean CDWHCIDevice::SubmitAsyncRequest (CUSBRequest *pURB, unsigned nTimeoutMs
+ 	return bOK;
+ }
+ 
++// Afterwards nothing leads to this device or its buffers any more. Its requests are not completed, but deleted.
++// (An interrupt, which tells that a channel has halted, would come after the device is gone.)
+ void CDWHCIDevice::CancelDeviceTransactions (CUSBDevice *pUSBDevice)
+ {
++	EnterCritical (IRQ_LEVEL);
++
+ #ifdef USE_USB_SOF_INTR
+ 	m_TransactionQueue.FlushDevice (pUSBDevice);
+ #endif
+-	AbortActiveChannels ();
++
++	for (unsigned nChannel = 0; nChannel < m_nChannels; nChannel++)
++	{
++		CDWHCITransferStageData *pStageData = m_pStageData[nChannel];
++		if (   pStageData != 0
++		    && pStageData->GetDevice () == pUSBDevice)
++		{
++			CUSBRequest *pURB = pStageData->GetURB ();
++			ReleaseChannel (nChannel);
++			delete pURB;
++		}
++	}
++
++	LeaveCritical ();
+ }
+ 
+-void CDWHCIDevice::AbortActiveChannels (void)
++void CDWHCIDevice::AbortRequest (CUSBRequest *pURB)
+ {
+-	// Force-disable any channel which is still actively transferring for a
+-	// device that is being removed. Once !m_bRootPortEnabled (already set by
+-	// DisableRootPort() before this is called), the resulting HALTED channel
+-	// interrupt will be picked up by the existing cleanup path at the top of
+-	// ChannelInterruptHandler(), which completes the URB with USBErrorAborted
+-	// and frees the channel. Without this, a blocking control transfer that
+-	// was in flight when the device disappeared would spin forever in
+-	// TransferStage()'s "while (m_bWaiting[nWaitBlock])" loop, since no
+-	// further interrupt would ever arrive for that channel.
++	EnterCritical (IRQ_LEVEL);
++
++#ifdef USE_USB_SOF_INTR
++	m_TransactionQueue.Remove (pURB);
++#endif
++
+ 	for (unsigned nChannel = 0; nChannel < m_nChannels; nChannel++)
+ 	{
+-		if (m_pStageData[nChannel] == 0)
++		if (   m_pStageData[nChannel] != 0
++		    && m_pStageData[nChannel]->GetURB () == pURB)
+ 		{
+-			continue;
++			ReleaseChannel (nChannel);
+ 		}
++	}
+ 
+-		CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
+-		Character.Read ();
+-		if (Character.IsSet (DWHCI_HOST_CHAN_CHARACTER_ENABLE))
+-		{
+-			Character.And (~DWHCI_HOST_CHAN_CHARACTER_ENABLE);
+-			Character.Or (DWHCI_HOST_CHAN_CHARACTER_DISABLE);
+-			Character.Write ();
++	LeaveCritical ();
++}
++
++void CDWHCIDevice::ReleaseChannel (unsigned nChannel)
++{
++	DisableChannelInterrupt (nChannel);
++
++	CDWHCIRegister ChanInterruptMask (DWHCI_HOST_CHAN_INT_MASK (nChannel), 0);
++	ChanInterruptMask.Write ();
++
++	CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
++	Character.Read ();
++	if (Character.IsSet (DWHCI_HOST_CHAN_CHARACTER_ENABLE))
++	{
++		Character.And (~DWHCI_HOST_CHAN_CHARACTER_ENABLE);
++		Character.Or (DWHCI_HOST_CHAN_CHARACTER_DISABLE);
++		Character.Write ();
+ 
+-			CDWHCIRegister ChanInterruptMask (DWHCI_HOST_CHAN_INT_MASK (nChannel));
+-			ChanInterruptMask.Set (DWHCI_HOST_CHAN_INT_HALTED);
+-			ChanInterruptMask.Write ();
++		// it ends with the current (micro-)frame at the latest
++		for (unsigned i = 0;
++		     i < 200 && (Character.Read () & DWHCI_HOST_CHAN_CHARACTER_ENABLE);
++		     i++)
++		{
++			m_pTimer->usDelay (10);
+ 		}
+ 	}
++
++	CDWHCIRegister ChanInterrupt (DWHCI_HOST_CHAN_INT (nChannel));
++	ChanInterrupt.SetAll ();
++	ChanInterrupt.Write ();
++
++	delete m_pStageData[nChannel];
++	m_pStageData[nChannel] = 0;
++
++	FreeChannel (nChannel);
++}
++
++boolean CDWHCIDevice::HasDisconnected (void)
++{
++	// When another device came before the interrupt was handled, only the port tells: it has to be enabled again
++	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
++	return    m_bDisconnected
++	       || (   m_bRootPortEnabled
++		   && !(HostPort.Read () & DWHCI_HOST_PORT_ENABLE));
+ }
+ 
+ boolean CDWHCIDevice::DeviceConnected (void)
+@@ -634,14 +679,16 @@ boolean CDWHCIDevice::EnableRootPort (void)
+ 		return FALSE;
+ 	}
+ 	
+-	m_pTimer->MsDelay (100);	// see USB 2.0 spec
++	m_bDisconnected = FALSE;	// see HasDisconnected()
++
++	MsDelay (100);			// see USB 2.0 spec
+ 
+ 	HostPort.Read ();
+ 	HostPort.And (~DWHCI_HOST_PORT_DEFAULT_MASK);
+ 	HostPort.Or (DWHCI_HOST_PORT_RESET);
+ 	HostPort.Write ();
+ 	
+-	m_pTimer->MsDelay (50);		// see USB 2.0 spec (tDRSTR)
++	MsDelay (50);			// see USB 2.0 spec (tDRSTR)
+ 
+ 	HostPort.Read ();
+ 	HostPort.And (~DWHCI_HOST_PORT_DEFAULT_MASK);
+@@ -649,7 +696,7 @@ boolean CDWHCIDevice::EnableRootPort (void)
+ 	HostPort.Write ();
+ 
+ 	// normally 10ms, seems to be too short for some devices
+-	m_pTimer->MsDelay (20);		// see USB 2.0 spec (tRSTRCY)
++	MsDelay (20);			// see USB 2.0 spec (tRSTRCY)
+ 
+ 	if (CKernelOptions::Get ()->GetUSBFullSpeed ())
+ 	{
+@@ -697,7 +744,7 @@ boolean CDWHCIDevice::Reset (void)
+ 		return FALSE;
+ 	}
+ 	
+-	m_pTimer->MsDelay (100);
++	MsDelay (100);
+ 
+ 	return TRUE;
+ }
+@@ -826,11 +873,24 @@ boolean CDWHCIDevice::TransferStage (CUSBRequest *pURB, boolean bIn, boolean bSt
+ 		return FALSE;
+ 	}
+ 
++	// When a device is pulled out, its channel may never tell that the transfer is over
++	unsigned nStartTicks = m_pTimer->GetTicks ();
++	unsigned nMaxTicks = MSEC2HZ (nTimeoutMs != USB_TIMEOUT_NONE ? nTimeoutMs + 3000 : 3000);
+ 	while (m_bWaiting[nWaitBlock])
+ 	{
+ #ifdef NO_BUSY_WAIT
+ 		CScheduler::Get ()->Yield ();
+ #endif
++
++		if (   m_bWaiting[nWaitBlock]
++		    && m_pTimer->GetTicks () - nStartTicks >= (m_bDisconnected ? MSEC2HZ (200) : nMaxTicks))
++		{
++			AbortRequest (pURB);
++
++			m_bWaiting[nWaitBlock] = FALSE;
++			pURB->SetStatus (0);
++			pURB->SetUSBError (USBErrorTimeout);
++		}
+ 	}
+ 
+ 	FreeWaitBlock (nWaitBlock);
+@@ -1579,6 +1639,11 @@ void CDWHCIDevice::InterruptHandler (void)
+ 
+ 			if (HostPort.Get () & DWHCI_HOST_PORT_CONNECT_CHANGED)
+ 			{
++				if (!(HostPort.Get () & DWHCI_HOST_PORT_CONNECT))
++				{
++					m_bDisconnected = TRUE;
++				}
++
+ #ifndef USE_USB_FIQ
+ 				PortStatusChanged (&m_RootPort);
+ #else
+@@ -1597,6 +1662,8 @@ void CDWHCIDevice::InterruptHandler (void)
+ 		{
+ 			//LOGDBG ("Disconnect interrupt");
+ 
++			m_bDisconnected = TRUE;
++
+ #ifndef USE_USB_FIQ
+ 			PortStatusChanged (&m_RootPort);
+ #else
+@@ -1805,8 +1872,7 @@ boolean CDWHCIDevice::WaitForBit (CDWHCIRegister *pRegister,
+ 
+ 	while ((pRegister->Read () & nMask) ? !bWaitUntilSet : bWaitUntilSet)
+ 	{
+-		assert (m_pTimer != 0);
+-		m_pTimer->MsDelay (1);
++		MsDelay (1);
+ 
+ 		if (--nMsTimeout == 0)
+ 		{
+diff --git a/lib/usb/dwhcirootport.cpp b/lib/usb/dwhcirootport.cpp
+index a8e9cc1..f2dd05a 100644
+--- a/lib/usb/dwhcirootport.cpp
++++ b/lib/usb/dwhcirootport.cpp
+@@ -126,6 +126,13 @@ void CDWHCIRootPort::HandlePortStatusChange (void)
+ {
+ 	assert (m_pHost != 0);
+ 
++	// It may have been pulled out and put in again, or another one in its place, before anybody looked
++	if (   m_pDevice != 0
++	    && m_pHost->HasDisconnected ())
++	{
++		RemoveDevice ();
++	}
++
+ 	if (m_pHost->DeviceConnected ())
+ 	{
+ 		if (m_pDevice == 0)
+@@ -135,9 +142,6 @@ void CDWHCIRootPort::HandlePortStatusChange (void)
+ 	}
+ 	else
+ 	{
+-		if (m_pDevice != 0)
+-		{
+-			RemoveDevice ();
+-		}
++		m_pHost->ResetRecoveryState ();		// the next one gets all its tries
+ 	}
+ }
+diff --git a/lib/usb/dwhcixactqueue.cpp b/lib/usb/dwhcixactqueue.cpp
+index ab2b37e..84d1330 100644
+--- a/lib/usb/dwhcixactqueue.cpp
++++ b/lib/usb/dwhcixactqueue.cpp
+@@ -136,6 +136,29 @@ void CDWHCITransactionQueue::FlushDevice (CUSBDevice *pUSBDevice)
+ 	m_SpinLock.Release ();
+ }
+ 
++void CDWHCITransactionQueue::Remove (CUSBRequest *pURB)
++{
++	m_SpinLock.Acquire ();
++
++	for (TPtrListElement *pElement = m_List.GetFirst (); pElement != 0; pElement = m_List.GetNext (pElement))
++	{
++		TQueueEntry *pEntry = (TQueueEntry *) m_List.GetPtr (pElement);
++		assert (pEntry != 0);
++
++		if (pEntry->pStageData->GetURB () == pURB)
++		{
++			m_List.Remove (pElement);
++
++			delete pEntry->pStageData;
++			delete pEntry;
++
++			break;
++		}
++	}
++
++	m_SpinLock.Release ();
++}
++
+ void CDWHCITransactionQueue::Enqueue (CDWHCITransferStageData *pStageData, u16 usFrameNumber)
+ {
+ 	assert (pStageData != 0);
+diff --git a/lib/usb/usbhiddevice.cpp b/lib/usb/usbhiddevice.cpp
+index b55eb02..a582750 100644
+--- a/lib/usb/usbhiddevice.cpp
++++ b/lib/usb/usbhiddevice.cpp
+@@ -32,6 +32,9 @@ CUSBHIDDevice::CUSBHIDDevice (CUSBFunction *pFunction, unsigned nMaxReportSize)
+ 	m_pReportEndpoint (0),
+ 	m_pEndpointOut (0),
+ 	m_pReportBuffer (0)
++#if RASPPI <= 3
++	, m_nErrors (0)
++#endif
+ {
+ 	if (m_nMaxReportSize > 0)
+ 	{
+@@ -244,6 +247,9 @@ void CUSBHIDDevice::CompletionRoutine (CUSBRequest *pURB)
+ 	if (pURB->GetStatus () != 0)
+ 	{
+ 		Works ();
++#if RASPPI <= 3
++		m_nErrors = 0;
++#endif
+ 
+ 		ReportHandler (m_pReportBuffer, pURB->GetResultLength ());
+ 	}
+@@ -253,6 +259,13 @@ void CUSBHIDDevice::CompletionRoutine (CUSBRequest *pURB)
+ 		{
+ 			ReportHandler (0, 0);
+ 		}
++#if RASPPI <= 3
++		else if (   pURB->GetUSBError () == USBErrorTransaction
++			 && m_nErrors < 3)
++		{
++			m_nErrors++;		// a disturbance on the cable: this controller does not repeat it on its own
++		}
++#endif
+ 		else if (pURB->GetUSBError () != USBErrorFrameOverrun)
+ 		{
+ 			ReportHandler (0, 0);

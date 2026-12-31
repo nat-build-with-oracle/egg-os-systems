@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""The card from ./build in an emulated Raspberry Pi 3 A+ (QEMU, 512 MB), with a network of its own and a way to the internet.
+
+  run up [--net-boot] [--wifi stick|own|both] [--size 1280x720] [--port PORT]     a new card with a token, power on, adapter and cable in. PORT: of this computer, for agents
+                                       --net-boot: with the card of net-boot-pi, which gets the system from a server
+                                       --wifi: no cable; a USB stick (RT3070) or the Pi's own chip, in a network called "cat lab"
+  run dhcp on | off     internet on | off     cable in | out     plug | unplug     button down | up     power on | off
+  run shot [FILE.png]   the monitor
+  run log               what came out of the serial port
+  run sh COMMAND ...    in the shell on its serial port
+  run token             the token of this Pi
+  run rm                stop it, throw the card away
+
+It needs docker and Python on Linux. BROWSER_LINUX_NAME=browser-linux-other ./run ... is another Pi beside the first one."""
+import hashlib, json, os, pathlib, re, secrets, shutil, socket, subprocess, sys, time
+
+LAB = pathlib.Path(__file__).resolve().parent
+WORK = pathlib.Path(os.environ.get("BROWSER_LINUX_WORK", LAB / ".work")).resolve()
+NET_BOOT = LAB.parent.parent / "bare-metal/net-boot-pi"
+NAME = os.environ.get("BROWSER_LINUX_NAME", "browser-linux")
+if not re.fullmatch(r"browser-[a-z0-9-]+", NAME): sys.exit("BROWSER_LINUX_NAME begins with browser-")
+RUN = WORK / "runs" / NAME
+ME = f"{os.getuid()}:{os.getgid()}"
+PI = "10.0.5.15"
+
+
+def sh(*cmd, check=True, **more):
+    r = subprocess.run([str(c) for c in cmd], text=True, capture_output=True, **more)
+    if check and r.returncode: sys.exit(f"failed: {' '.join(map(str, cmd))}\n{r.stdout}{r.stderr}".rstrip())
+    return r
+
+
+def inside(*cmd, user=ME, detach=False, check=True, **more): return sh("docker", "exec", "-i", *(["-d"] if detach else []), "-u", user, NAME, *cmd, check=check, **more)
+def running(): return sh("docker", "inspect", "-f", "{{.State.Running}}", NAME, check=False).stdout.strip() == "true"
+def powered(): return running() and inside("pgrep", "-x", "qemu-system-aar", check=False).returncode == 0
+def serial(): return (RUN / "serial.log").read_bytes().replace(b"\r", b"").decode(errors="replace") if (RUN / "serial.log").exists() else ""
+def token(): return (RUN / "token").read_text()
+
+
+def connect(name, seconds=20):
+    os.chdir(RUN)                                       # a socket's path has at most 107 characters
+    end = time.time() + seconds
+    while True:
+        s = socket.socket(socket.AF_UNIX)
+        try: s.connect(name); return s
+        except OSError:
+            s.close()
+            if time.time() > end: sys.exit(f"the Pi is off: {(RUN / 'qemu.log').read_text()[-800:]}")
+            time.sleep(.05)
+
+
+def qmp(command, **arguments):
+    with connect("qmp.sock") as s:
+        s.settimeout(20); f = s.makefile("rw"); f.readline()
+        for c in ({"execute": "qmp_capabilities"}, {"execute": command, "arguments": arguments}):
+            f.write(json.dumps(c) + "\n"); f.flush()
+            while not {"return", "error"} & set(answer := json.loads(f.readline())): pass
+            if "error" in answer: sys.exit(f"QEMU: {answer['error']['desc']}")
+    return answer["return"]
+
+
+def shell(command, seconds=30):
+    """A command in the shell of the Pi; what it says. As in ../rpi-vnc-openwrt/tools/serial.py: in one piece, as our program's log goes to the same port"""
+    seen, n, end = "", time.time_ns() % 10**8, time.time() + seconds
+    with connect("serial.sock") as s:
+        s.settimeout(.2)
+        def read():
+            nonlocal seen
+            try: seen += s.recv(65536).decode(errors="replace").replace("\r", "")
+            except TimeoutError: pass
+            if time.time() > end: raise TimeoutError(f"the shell does not answer: {seen[-200:]!r}")
+        while not re.search(r"[#$] $", seen):           # the first Enter opens the shell
+            s.sendall(b"\n")
+            for _ in range(3): read()
+        s.sendall(f'x=$({command} 2>&1); echo "BEG""IN{n}\n$x\nEN""D{n}"\n'.encode())
+        while not (found := re.search(rf"BEGIN{n}\n(.*)\nEND{n}\n", seen, re.S)): read()
+    return found[1]
+
+
+def new(port=0, net_boot=False, secret=None, air="", lines=(), system="browser-linux"):
+    if running(): sys.exit("it runs already: ./run rm")
+    if RUN.exists(): shutil.rmtree(RUN)
+    RUN.mkdir(parents=True)
+    tools = sh(LAB / "build", "tools-name").stdout.strip()
+    sh("docker", "run", "-d", "--rm", "--init", "--name", NAME, "--memory", "1500m", "--memory-swap", "1500m", "--cpus", "4", "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun",
+       "--sysctl", "net.ipv4.ip_forward=1", "--sysctl", "net.ipv4.conf.all.route_localnet=1", "--dns", "1.1.1.1", *(["-p", f"127.0.0.1:{port}:9222"] if port else []),
+       "-v", f"{LAB}:/lab:ro", "-v", f"{NET_BOOT}:/net-boot:ro", "-v", f"{WORK}:/work:ro", "-v", f"{RUN}:/pi", tools, "/lab/tools/room.sh", os.getuid())
+    while inside("test", "-e", "/tmp/room", check=False).returncode:
+        if not running(): sys.exit("the room did not open")
+        time.sleep(.1)
+    (RUN / "token").touch(0o600); (RUN / "token").write_text(secrets.token_hex(24) if secret is None else secret)
+    card = "/work/out/browser-linux.img"
+    if air: (RUN / "air").write_text(air); lines = lines or ("wifi=cat lab", "wifi_password=warm paws")
+    if net_boot:
+        shutil.copy(NET_BOOT / ".work/out/net-boot-pi.img", RUN / "loader.img"); card = "/pi/loader.img"
+        text = inside("mcopy", "-n", "-i", "/pi/loader.img@@4M", "::boot.txt", "-").stdout
+        text = re.sub(r"(?m)^server *=.*$", "server = 10.0.5.2", re.sub(r"(?m)^system *=.*$", f"system = {system}", text))
+        if air: text = re.sub(r"(?m)^wifi_name *=.*$", "wifi_name = cat lab", re.sub(r"(?m)^wifi_password *=.*$", "wifi_password = warm paws", text))
+        inside("mcopy", "-o", "-i", "/pi/loader.img@@4M", "-", "::boot.txt", input=text)
+        inside("sh", "-c", "exec python3 -IB /net-boot/tools/server.py /work/serve --listen 10.0.5.2 >> /pi/server.log 2>&1", detach=True)
+    if secret == "" or net_boot:                        # that card has no browser.txt: the token's SHA-256 comes with the system, the Wi-Fi from boot.txt
+        shutil.copy(RUN / "loader.img" if net_boot else WORK / "out/browser-linux.img", RUN / "card.img"); net_boot and os.truncate(RUN / "card.img", 512 << 20)
+    else: inside("python3", "-B", "/lab/tools/mine.py", card, "/pi/card.img", *lines, input=token())
+    dhcp(True)
+
+
+def dhcp(on):
+    if on: inside("dnsmasq", "--interface=br0", "--bind-interfaces", "--except-interface=lo", "--user=root", "--dhcp-leasefile=/tmp/leases", "--no-hosts", "--no-resolv", "--server=1.1.1.1", "--server=8.8.8.8",
+                  "--dhcp-range=10.0.5.15,10.0.5.16,2m", "--dhcp-sequential-ip", "--dhcp-authoritative", "--log-facility=/tmp/dnsmasq.log", user="0")
+    else: inside("pkill", "-x", "dnsmasq", user="0")
+
+
+def internet(on): inside("iptables", "-D" if on else "-I", "FORWARD", "-i", "br0", "-j", "DROP", user="0")
+
+
+def power(on, size="1280x720"):
+    if not on:
+        qmp("quit")
+        while powered(): time.sleep(.05)
+        return
+    if powered(): sys.exit("it is on already")
+    inside("/lab/tools/power-on.sh", *size.split("x"), detach=True)
+    qmp("query-status")
+    air = (RUN / "air").read_text() if (RUN / "air").exists() else ""
+    if air != "both": qmp("netdev_add", type="tap", id="second", ifname="tap1", script="no", downscript="no")
+    if air != "own": qmp("netdev_add", type="tap", id="lan", ifname="tap0", script="no", downscript="no")
+
+
+def plug(line="lan"): qmp("device_add", driver="usb-net", id="adapter", netdev=line, bus="usb-bus.0", port="1", mac="00:00:5e:00:53:0a")
+def plug_stick(): qmp("device_add", driver="usb-rt3070", id="adapter", netdev="lan", bus="usb-bus.0", port="1", mac="00:00:5e:00:53:03", ssid="cat lab", passphrase="warm paws")
+def button(down): qmp("qom-set", path="/machine/peripheral/hat", property="button", value=down)
+def unplug(): qmp("device_del", id="adapter")
+def cable(there): qmp("set_link", name="lan", up=there)
+
+
+def picture(name="shown.png"):
+    qmp("stop")
+    try: qmp("screendump", filename=name, format=name.rpartition(".")[2])
+    finally: qmp("cont")
+    return RUN / name
+
+
+def rm():
+    if running():
+        sh("docker", "stop", "-t", "1", NAME)
+        while sh("docker", "inspect", NAME, check=False).returncode == 0: time.sleep(.1)
+    if RUN.exists(): shutil.rmtree(RUN)
+
+
+def main(args):
+    what, rest = (args[0] if args else ""), args[1:]
+    if what == "up":
+        size, port, net_boot, air = "1280x720", 0, False, ""
+        while rest:
+            o = rest.pop(0)
+            if o == "--net-boot": net_boot = True
+            elif o == "--wifi" and rest and rest[0] in ("stick", "own", "both"): air = rest.pop(0)
+            elif o == "--size": size = rest.pop(0)
+            elif o == "--port": port = int(rest.pop(0))
+            else: sys.exit(__doc__)
+        secret = secrets.token_hex(24)
+        if net_boot: print(sh(LAB / "build", "pack", "--emulator", "--token-sha256", hashlib.sha256(secret.encode()).hexdigest()).stdout, end="")
+        new(port, net_boot, secret, air); power(True, size)
+        if air != "own": (plug_stick if air else plug)()
+    elif what == "dhcp" and rest in (["on"], ["off"]): dhcp(rest == ["on"])
+    elif what == "internet" and rest in (["on"], ["off"]): internet(rest == ["on"])
+    elif what == "plug": (plug_stick if (RUN / "air").exists() else plug)()
+    elif what == "unplug": unplug()
+    elif what == "button" and rest in (["down"], ["up"]): button(rest == ["down"])
+    elif what == "cable" and rest in (["in"], ["out"]): cable(rest == ["in"])
+    elif what == "power" and rest in (["on"], ["off"]): power(rest == ["on"])
+    elif what == "shot": to = pathlib.Path(START, rest[0] if rest else "shown.png"); shutil.copy(picture(), to); print(to)
+    elif what == "log": print(serial(), end="")
+    elif what == "sh" and rest: print(shell(" ".join(rest)))
+    elif what == "token": print(token())
+    elif what == "rm": rm()
+    else: sys.exit(__doc__)
+
+
+START = os.getcwd()
+if __name__ == "__main__": main(sys.argv[1:])

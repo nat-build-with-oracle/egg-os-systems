@@ -1,0 +1,62 @@
+Another Wi-Fi chip, for example a stick at the USB socket, can take the place of the one on the board: wpa_supplicant and the net subsystem ask a CBcm4343Device
+for everything, and a class made from that answers in its own way.
+
+USB on a Raspberry Pi 3: a request for data from a bulk endpoint may wait until there is some. Its length was 0 then.
+
+--- a/addon/wlan/bcm4343.h
++++ b/addon/wlan/bcm4343.h
+@@ -53,29 +53,29 @@
+ 
+ 	boolean SetMulticastFilter (const u8 Groups[][MAC_ADDRESS_SIZE]);
+ 
+-public:
++public:		// virtual: another WLAN device can take its place
+ 	/// \param pHandler Pointer to event handler (0 for unregister)
+ 	/// \param pContext Pointer to be handed over to the handler
+-	void RegisterEventHandler (TBcm4343EventHandler *pHandler, void *pContext);
++	virtual void RegisterEventHandler (TBcm4343EventHandler *pHandler, void *pContext);
+ 
+ 	/// \param pHandler Pointer to event handler (0 for unregister)
+-	void RegisterConnectedProvider (TBcm4343ConnectedProvider *pHandler);
++	virtual void RegisterConnectedProvider (TBcm4343ConnectedProvider *pHandler);
+ 
+ 	/// \param pFormat Device specific control command (0-terminated)
+ 	/// \return Operation successful?
+-	boolean Control (const char *pFormat, ...);
++	virtual boolean Control (const char *pFormat, ...);
+ 
+ 	/// \brief Poll for a received scan result message
+ 	/// \param pBuffer Message will be placed here, buffer must have size FRAME_BUFFER_SIZE
+ 	/// \param pResultLength Pointer to variable, which receives the valid message length
+ 	/// \return TRUE if a message is returned in buffer, FALSE if nothing has been received
+-	boolean ReceiveScanResult (void *pBuffer, unsigned *pResultLength);
++	virtual boolean ReceiveScanResult (void *pBuffer, unsigned *pResultLength);
+ 
+-	const CMACAddress *GetBSSID (void);
++	virtual const CMACAddress *GetBSSID (void);
+ 
+ 	/// \param pSSID SSID of open network to be joined
+ 	/// \return Operation successful?
+-	boolean JoinOpenNet (const char *pSSID);
++	virtual boolean JoinOpenNet (const char *pSSID);
+ 
+ 	/// \param pSSID SSID of open network to be created
+ 	/// \param nChannel 802.11 channel of open network to be created
+--- a/lib/usb/dwhcixferstagedata.cpp
++++ b/lib/usb/dwhcixferstagedata.cpp
+@@ -202,6 +202,15 @@
+ 	}
+ #endif
+ 
++	// The controller repeats a bulk or control transaction after a NAK by itself. The bit may stay in the register until the
++	// transfer is complete, and says nothing then. Otherwise the data that has come would count as none.
++	if (   (nStatus & DWHCI_HOST_CHAN_INT_XFER_COMPLETE)
++	    && !m_bSplitTransaction
++	    && !IsPeriodic ())
++	{
++		nStatus &= ~DWHCI_HOST_CHAN_INT_NAK;
++	}
++
+ 	m_nTransactionStatus = nStatus;
+ 
+ 	if (  nStatus

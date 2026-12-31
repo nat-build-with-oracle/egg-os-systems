@@ -1,0 +1,26 @@
+#!/bin/sh
+# The driver of the graphics chip, then what it draws. Each line goes into the log of the kernel: from there the recorder takes it to the memory, the network and the serial port.
+# Mesa, its libraries and glow lie packed in /chip.sq. They run in /openwrt and find nothing else
+export PATH=/bin
+say() { echo "<5>claw: $*" > /dev/kmsg; }
+for m in $(cat /etc/glow.modules); do say "driver $m"; why=$(insmod "/lib/modules/$m.ko" 2>&1) || say "driver $m: $why"; done
+# Its parts wait for other drivers, for ever if need be, and say nothing. The kernel has a list of who waits, and for whom
+waits() { mount -t debugfs debug /sys/kernel/debug 2> /dev/null; tr '\t' ' ' < /sys/kernel/debug/devices_deferred | while read -r l; do say "GLOW: waits: $l"; done; }
+mount -t squashfs -o ro,loop /chip.sq /openwrt 2> /dev/null || say "GLOW: the packed part does not open"
+for d in dev proc sys; do mount --bind /$d /openwrt/$d; done
+n=0; until [ -e /dev/dri/card0 ]; do [ $n -lt 30 ] || { waits; say "GLOW: no graphics chip after 30 s"; exit 1; }; n=$((n + 1)); sleep 1; done
+say "GLOW: the graphics chip is there: $(ls /dev/dri | tr '\n' ' ')"
+draw() { chroot /openwrt /usr/bin/glow "$@" 2>&1 | while read -r l; do say "GLOW: $l"; done; }
+draw cube 10
+# Two layers: the orb, made larger on its way to the monitor, and words over it. First 360 lines as before, made larger by the chip. Then the largest one that was quick enough, until the end
+draw /usr/share/orb.frag 51 360
+best=270
+for lines in 270 360 432 480 540; do                           # 51 s: silent, a voice, flames, both, grey, ten seconds each. Quick enough is only what is so in every line of them
+    say "GLOW: now $lines lines"
+    draw /usr/share/orb.frag 51 $lines /usr/share/words.raw
+    dmesg | sed -n "/GLOW: now $lines lines/,\$p" | grep 'GLOW: glow: .* a second' > /run/quick
+    [ "$(grep -c . /run/quick)" -ge 9 ] && ! grep -qv ' \(59\.[5-9]\|60\.[0-9]\) a second' /run/quick && best=$lines
+done
+say "GLOW: it stays with $best lines"
+say "GLOW: memory: $(grep -E 'MemAvailable|CmaFree' /proc/meminfo | tr '\n' ' ')"
+draw /usr/share/orb.frag 0 $best /usr/share/words.raw

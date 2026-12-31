@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Hatcher OS: a Raspberry Pi 3 A+ without Linux that gets an address over the LAN cable, connects to an MQTT broker, and says what happens. ../net-boot-pi brings it over the network.
+#
+#   ./build            tools + circle + system: .work/out/hatcher-os.img and chick.img
+#   ./build tools      the tool box (docker): that of ../net-boot-pi, with a small patch of QEMU
+#   ./build circle     Circle, made by ../net-boot-pi with its patches
+#   ./build system     .work/out/hatcher-os.img, the kernel, and the second app, chick.img
+#   ./build lab        for ./prove, never for a board: hatcher-os-lab.img can be told to hang or to crash (cmd/lab-hang, lab-crash, lab-stuck), deaf.img never finds the broker, falls.img
+#                      crashes a few seconds after it has reported
+#   ./build loader     the card of net-boot-pi, for the emulator
+#   ./build test       what reads other people's bytes, on this computer: MQTT, the black box, a fuzzer, the recorder with a serial adapter that is none, and the shelf without a Pi
+#   ./build line ADDRESS [NAME]           where a crash was (PC 0x...), in the image that was built last. NAME: hatcher-os, or hatcher-os-lab
+#   ./build shell [COMMAND ...]           in the tool box
+#
+# Everything lands in .work/, and nothing is changed in the folders of the neighbours. It needs docker, git and patch.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${HATCHER_WORK:-$lab/.work}
+netboot=$lab/../net-boot-pi flow=$lab/../flow-os-pi
+export NET_BOOT_WORK=$work NET_BOOT_KEYS=$work/keys             # its own keys, for the emulator. Those of a real card are somewhere else
+mkdir -p "$work/out"
+
+name() { sha256sum | cut -c1-12; }
+flow_name=$(cd "$flow/tools" && { cat Dockerfile qemu.patch; find qemu -type f | LC_ALL=C sort | xargs sha256sum; } | name)
+base=net-boot-tools:$({ echo "rpi-flow-tools:$flow_name"; cat "$netboot/tools/Dockerfile"; } | name)       # as ../net-boot-pi/build names it
+emulator=rpi-flow-board:$flow_name
+tools_tag=hatcher-os-tools:$({ echo "$base $emulator"; cat "$lab"/tools/{Dockerfile,chip.patch}; } | name)
+
+tools() {
+  docker image inspect "$tools_tag" > /dev/null 2>&1 && return
+  if [ -n "${WHITE_RUN:-}" ] && [[ " ${WHITE_MAKE:-} " != *" $tools_tag "* ]]; then docker build -t "$tools_tag" "$lab/tools" || exit $?; fi        # ../../tools/white/docker brings it from the asking computer
+  [ "$("$netboot/build" tools-name)" = "$base" ] || { echo "net-boot-pi names its tool box in another way now: mend \"base\" in $0" >&2; exit 1; }
+  docker image inspect "$emulator" > /dev/null 2>&1 || docker build -t "$emulator" --target board --memory 3g --memory-swap 3g "$flow/tools"
+  docker build -t "$tools_tag" --memory 3g --memory-swap 3g --build-arg BASE="$base" --build-arg EMULATOR="$emulator" "$lab/tools"
+}
+
+in_tools() {                                                   # as the calling user, without a network and without swap
+  tools >&2
+  docker run --rm -i --network none --user "$(id -u):$(id -g)" --memory 3g --memory-swap 3g --cpus 8 \
+    -v "$lab:/lab:ro" -v "$work:/work" -v "$flow:/flow:ro" -v "$netboot:/netboot:ro" -e SECONDS_FUZZ "$tools_tag" "$@"
+}
+
+circle() { tools; "$netboot/build" circle; }
+
+image() {                                                      # NAME APP LAB: a folder of its own for each, so that nothing of one gets into the other
+  circle
+  mkdir -p "$work/make/$1"
+  local home; home=$("$netboot/build" shell printenv CIRCLE < /dev/null)
+  in_tools bash -c 'cd "/work/make/$2" && make -s -j8 -f /lab/src/Makefile LAB_DIR=/lab NETBOOT=/netboot CIRCLEHOME="$1" APP="$3" LAB="$4" > make.log 2>&1 || { cat make.log; exit 1; }
+    grep -i warning make.log; /flow/tools/a53.py kernel8.elf && cp kernel8.img "/work/out/$2.img" && cd /work/out && ls -l "$2.img" && sha256sum "$2.img"' - "$home" "$@"
+}
+
+line() {                                                       # ADDRESS [NAME]: of a crash. Only the image that was built last has its names here
+  in_tools bash -c 'cd "/work/make/$2" && "$(echo /opt/arm/bin/*-addr2line)" -Cfpie kernel8.elf "$1"' - "$1" "${2:-hatcher-os}"
+}
+
+case "${1:-all}" in
+  all|system) image hatcher-os hatcher-os 0; image chick chick 0 ;;
+  lab) image hatcher-os-lab hatcher-os 1; image deaf chick 2; image falls chick 3 ;;
+  tools|circle) "$1" ;;
+  tools-name) tools >&2; echo "$tools_tag" ;;
+  loader) tools; "$netboot/build" all ;;
+  test) in_tools /lab/test/run.sh ;;
+  line) line "${@:2}" ;;
+  shell) shift; in_tools "${@:-bash}" ;;
+  *) sed -n '2,17p' "$0"; exit 2 ;;
+esac

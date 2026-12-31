@@ -1,0 +1,99 @@
+Counts how late the start of a microframe is seen (#160): split transfers of slow devices behind a fast hub need each one in time.
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -1277,6 +1277,14 @@
+ 	ChanInterruptMask.Set (pStageData->GetStatusMask ());
+ 	ChanInterruptMask.Write ();
+ 	
++	if (pStageData->IsPeriodic () && pStageData->IsSplit ())
++	{
++		extern volatile unsigned usb_split[8];
++		CDWHCIRegister Now (DWHCI_HOST_FRM_NUM);
++		unsigned nLeft = DWHCI_HOST_FRM_NUM_REMAINING (Now.Read ());
++		if (!usb_split[7] || nLeft < usb_split[7])
++			usb_split[7] = nLeft;
++	}
+ 	Character.Or (DWHCI_HOST_CHAN_CHARACTER_ENABLE);
+ 	Character.And (~DWHCI_HOST_CHAN_CHARACTER_DISABLE);
+ 	Character.Write ();
+@@ -1625,6 +1633,9 @@
+ 
+ #ifdef USE_USB_SOF_INTR
+ 
++volatile unsigned usb_frames[4];		// seen, of these late (one or more skipped), all that were skipped, the longest gap
++volatile unsigned usb_split[8];			// polls of slow devices behind a fast hub: begun, data, nothing new (NAK), not ready (NYET), ACK, else, given up; the least time left at a start
++
+ void CDWHCIDevice::SOFInterruptHandler (void)
+ {
+ 	if (m_bShutdown)
+@@ -1635,6 +1646,17 @@
+ 	CDWHCIRegister FrameNumber (DWHCI_HOST_FRM_NUM);
+ 	u16 usFrameNumber = DWHCI_HOST_FRM_NUM_NUMBER (FrameNumber.Read ());
+ 
++	static u16 usLastFrame;
++	unsigned nGap = (usFrameNumber - usLastFrame) & DWHCI_MAX_FRAME_NUMBER;
++	usLastFrame = usFrameNumber;
++	if (usb_frames[0]++ && nGap > 1)
++	{
++		usb_frames[1]++;
++		usb_frames[2] += nGap - 1;
++		if (nGap > usb_frames[3])
++			usb_frames[3] = nGap;
++	}
++
+ 	CDWHCITransferStageData *pStageData;
+ 	while ((pStageData = m_TransactionQueue.Dequeue (usFrameNumber)) != 0)
+ 	{
+--- a/lib/usb/dwhciframeschedper.cpp
++++ b/lib/usb/dwhciframeschedper.cpp
+@@ -114,8 +114,31 @@
+ 	return bResult;
+ }
+ 
++extern volatile unsigned usb_split[8];
++volatile unsigned usb_when[5][8];		// in microframes: 0 the start was answered so late, 1 an answer came so long after the start, 2 a "not ready" came so
++						// long after it, 3 in which microframe of the frame a poll began that got an answer, 4 the same for one given up
++
+ void CDWHCIFrameSchedulerPeriodic::TransactionComplete (u32 nStatus)
+ {
++	CDWHCIRegister Now (DWHCI_HOST_FRM_NUM);
++	unsigned nNow = DWHCI_HOST_FRM_NUM_NUMBER (Now.Read ());
++	if (m_nState == StateStartSplit)
++		m_usStarted = m_usNextFrame;
++	unsigned nSince = (nNow - m_usStarted) & DWHCI_MAX_FRAME_NUMBER;
++	if (nSince > 7)
++		nSince = 7;
++	boolean bAnswer = !!(nStatus & (DWHCI_HOST_CHAN_INT_XFER_COMPLETE | DWHCI_HOST_CHAN_INT_NAK));
++	usb_when[m_nState == StateStartSplit ? 0 : bAnswer ? 1 : 2][nSince]++;
++	if (m_nState != StateStartSplit && bAnswer)
++		usb_when[3][m_usStarted & 7]++;
++
++	if (m_nState == StateStartSplit)				usb_split[0]++;
++	else if (nStatus & DWHCI_HOST_CHAN_INT_XFER_COMPLETE)	usb_split[1]++;
++	else if (nStatus & DWHCI_HOST_CHAN_INT_NYET)		usb_split[3]++;
++	else if (nStatus & DWHCI_HOST_CHAN_INT_NAK)		usb_split[2]++;
++	else if (nStatus & DWHCI_HOST_CHAN_INT_ACK)		usb_split[4]++;
++	else							usb_split[5]++;
++
+ 	switch (m_nState)
+ 	{
+ 	case StateStartSplit:
+@@ -134,6 +157,8 @@
+ 			if (m_nTries-- == 0)
+ 			{
+ 				m_nState = StateCompleteSplitFailed;
++				usb_split[6]++;
++				usb_when[4][m_usStarted & 7]++;
+ 
+ #ifndef USE_USB_SOF_INTR
+ 				m_pTimer->usDelay (8 * uFRAME);
+--- a/include/circle/usb/dwhciframeschedper.h
++++ b/include/circle/usb/dwhciframeschedper.h
+@@ -56,6 +56,7 @@
+ 	u16 m_usFrameOffset;
+ #endif
+ 	u16 m_usNextFrame;
++	u16	m_usStarted;			// the microframe of the start split
+ 
+ 	DECLARE_CLASS_ALLOCATOR
+ };

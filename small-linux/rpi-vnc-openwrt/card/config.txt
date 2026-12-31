@@ -1,0 +1,45 @@
+# How this Raspberry Pi starts. What people change is in vnc.txt.
+# https://www.raspberrypi.com/documentation/computers/config_txt.html
+
+# The same Linux for a Raspberry Pi 4 Model B and for the models of the Raspberry Pi 3. Each takes its own device tree (*.dtb).
+arm_64bit=1
+kernel=kernel8.img
+
+# All of the monitor, and a picture even if the monitor is switched on after the Pi
+disable_overscan=1
+hdmi_force_hotplug=1
+# Is that picture small or coarse? A monitor that is off may not tell its size. Switch it on before the Pi, or fix the size here by
+# taking away the "#" of two lines, for 1920x1080 at 60 Hz. Only if the monitor can show that: with a wrong size it stays black.
+# A television:
+#hdmi_group=1
+#hdmi_mode=16
+# A computer monitor:
+#hdmi_group=2
+#hdmi_mode=82
+
+# The largest picture that this Pi draws. On a larger monitor the firmware enlarges it.
+max_framebuffer_width=1920
+max_framebuffer_height=1080
+
+# One monitor, and 32 bits for each pixel; 8 of them would make it transparent, and are not used
+max_framebuffers=1
+framebuffer_depth=32
+framebuffer_ignore_alpha=1
+
+# A monitor at HDMI, or at DVI with an adapter, and the first official Touch Display (800x480) need nothing here.
+# The newer Raspberry Pi Touch Display 2 (5 or 7 inch, 720x1280) does: take away the "#" of these two lines. It is the only screen then.
+#dtoverlay=vc4-kms-v3d,nohdmi,cma-64
+#display_auto_detect=1
+
+# No rainbow before our own picture, no waiting, and the full speed of the board
+disable_splash=1
+boot_delay=0
+arm_boost=1
+
+# The log, and a shell for whoever looks for a fault, on a serial cable at GPIO 14 and 15 (115200 8N1). Bluetooth is off: it would take
+# the better one of the two serial ports.
+enable_uart=1
+dtoverlay=disable-bt
+
+# The firmware tells there what it does, too. Takes longer.
+#uart_2ndstage=1

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# In the tool box of browser-linux, with the internet: the new browser on an emulated Cortex-A53 beside the released one for x64, the same pages.
+# try X64-PROGRAM ARM-PROGRAM
+set -uo pipefail
+x64=$1 arm=$2; export HOME=/tmp QEMU_CPU=cortex-a53 QEMU_LD_PREFIX=/tmp/root; bad=0
+mkdir -p /tmp/root/lib; cp -L /opt/arm64/usr/lib/aarch64-linux-gnu/*.so* /tmp/root/lib/ 2> /dev/null; ln -s lib /tmp/root/lib64
+aarch64-linux-gnu-gcc -shared -fPIC -O1 -o /tmp/board.so "$(dirname "$0")/as-on-the-board.c"
+echo "processor: $QEMU_CPU, $("$arm" version)"
+one() {
+  local url=$1 d; d=$(mktemp -d); cd "$d"
+  "$x64" text "$url" > x64 &
+  QEMU_SET_ENV="LD_PRELOAD=/tmp/board.so,SAY_HWCAP=1" "$arm" text --timeout 60000 "$url" > board 2> board.err &
+  local begin; begin=$(date +%s%N); "$arm" text --timeout 60000 "$url" > arm 2> arm.err; local ms=$((($(date +%s%N) - begin) / 1000000)); wait
+  if [ -s x64 ] && cmp -s x64 arm && cmp -s x64 board && grep -q "told 88[37]" board.err; then
+    echo "ok   $url: $(wc -c < arm) bytes of text, the same from x64, from the emulated A53 ($ms ms), and there without its cryptography ($(grep -c 'told 88[37]' board.err) questions about it)"
+  else echo "BAD  $url"; wc -c x64 arm board; tail -n 3 arm.err board.err; diff x64 board | head -5; return 1; fi
+}
+jobs=()
+for url in https://example.com/ https://www.iana.org/help/example-domains https://en.wikipedia.org/wiki/Egg https://www.rfc-editor.org/rfc/rfc2606.html; do one "$url" & jobs+=($!); done
+for j in "${jobs[@]}"; do wait "$j" || bad=1; done
+exit $bad

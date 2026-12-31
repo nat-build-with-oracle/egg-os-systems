@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# WAMR 2.4.6 as its own CMakeLists.txt for iwasm builds a release, without its WASI and its libc: those come from us. What is different, and why:
+#   HW_BOUND_CHECK off      there is no signal from an MMU here. Bounds of the memory and the stack are checked by the code itself
+#   SHRUNK_MEMORY off       it would cut a memory that does not grow at the end of what the linker has used, against the specification
+set -euo pipefail
+rm -f ./*.a
+for old in core objects; do [ ! -d $old ] || rm -r $old; done   # copies, and what was made of them
+mkdir -p objects core/shared/platform core/iwasm/compilation
+cp "$SOURCES"/wamr/core/{config,version}.h core/
+cp -r "$SOURCES"/wamr/core/shared/{mem-alloc,utils} core/shared/
+cp -r "$SOURCES/wamr/core/shared/platform/include" core/shared/platform/
+cp -r "$SOURCES"/wamr/core/iwasm/{include,common,interpreter,aot} core/iwasm/
+cp "$SOURCES"/wamr/core/iwasm/compilation/*.h core/iwasm/compilation/
+git apply "$HERE"/*.patch
+
+common="-DNDEBUG -DBUILD_TARGET_AARCH64 -DBUILD_TARGET=\"AARCH64\" -DBH_MALLOC=wasm_runtime_malloc -DBH_FREE=wasm_runtime_free \
+  -DWASM_DISABLE_HW_BOUND_CHECK=1 -DWASM_DISABLE_STACK_HW_BOUND_CHECK=1 -DWASM_DISABLE_WAKEUP_BLOCKING_OP=1 -DWASM_ENABLE_SHRUNK_MEMORY=0 -DWASM_UINT32_IS_ATOMIC=1 \
+  -DWASM_ENABLE_BULK_MEMORY=1 -DWASM_ENABLE_REF_TYPES=1 -DWASM_ENABLE_SIMD=1"
+include="-Icore/iwasm/include -Icore/iwasm/common -Icore/iwasm/interpreter -Icore/iwasm/aot -Icore/shared/platform/include -Icore/shared/mem-alloc -Icore/shared/utils -I$HERE/platform -I/work/compare/engines/wamr/simde"
+files="core/iwasm/common/wasm_blocking_op.c core/iwasm/common/wasm_c_api.c core/iwasm/common/wasm_exec_env.c core/iwasm/common/wasm_loader_common.c core/iwasm/common/wasm_memory.c
+  core/iwasm/common/wasm_native.c core/iwasm/common/wasm_runtime_common.c core/iwasm/common/arch/invokeNative_aarch64_simd.s
+  core/shared/mem-alloc/mem_alloc.c core/shared/mem-alloc/ems/ems_alloc.c core/shared/mem-alloc/ems/ems_hmu.c core/shared/mem-alloc/ems/ems_kfc.c
+  core/shared/utils/bh_assert.c core/shared/utils/bh_bitmap.c core/shared/utils/bh_common.c core/shared/utils/bh_hashmap.c core/shared/utils/bh_leb128.c
+  core/shared/utils/bh_list.c core/shared/utils/bh_log.c core/shared/utils/bh_vector.c $HERE/platform/platform.c"
+interpreter="core/iwasm/interpreter/wasm_loader.c core/iwasm/interpreter/wasm_runtime.c"
+compiled="core/iwasm/aot/aot_intrinsic.c core/iwasm/aot/aot_loader.c core/iwasm/aot/aot_runtime.c core/iwasm/aot/arch/aot_reloc_aarch64.c"
+fast="-DWASM_ENABLE_INTERP=1 -DWASM_ENABLE_FAST_INTERP=1 -DWASM_ENABLE_SIMDE=1"
+classic="-DWASM_ENABLE_INTERP=1 -DWASM_ENABLE_FAST_INTERP=0"
+aot="-DWASM_ENABLE_AOT=1 -DWASM_ENABLE_QUICK_AOT_ENTRY=1 -DWASM_ENABLE_AOT_INTRINSICS=1"
+
+jobs=()
+job() { "$@" & jobs+=($!); }
+done_all() { local j; for j in "${jobs[@]}"; do wait "$j"; done; jobs=(); }
+library() {                                                    # library NAME SETTINGS FILES
+  local f
+  mkdir "objects/$1"
+  for f in $3; do job $CC $FLAGS -O3 $common $2 -std=gnu99 $include -c "$f" -o "objects/$1/$(basename "${f%.*}").o"; done
+}
+adapter() {                                                    # adapter NAME "WHAT IT IS" SETTINGS
+  job $CC $FLAGS -O2 $common $3 -DWAY="\"$2\"" -std=gnu11 -Wall -Wextra -Wno-unused-parameter $include -I"$LAB" -c "$HERE/adapter.c" -o "objects/$1/adapter.o"
+}
+loops() {                                                      # the same loop as in a release and with a limit, under other names: see adapter.c. loops NAME SETTINGS FILE LIMIT
+  local name limit=
+  for name in plain limited; do
+    job $CC $FLAGS -O3 $common $2 $limit -Dwasm_interp_call_wasm=${name}_call -Dwasm_interp_get_handle_table=${name}_table -std=gnu99 $include -c "core/iwasm/interpreter/$3" -o "objects/$1/$name.o"
+    limit=$4
+  done
+}
+
+# ---- the ways
+library wamr-fast "$fast" "$files $interpreter"
+adapter wamr-fast "fast interpreter" "$fast"
+loops wamr-fast "$fast" wasm_interp_fast.c -DWASM_ENABLE_INSTRUCTION_METERING=1
+library wamr-classic "$classic" "$files $interpreter"
+adapter wamr-classic "classic interpreter" "$classic"
+loops wamr-classic "$classic" wasm_interp_classic.c -DWASM_ENABLE_INSTRUCTION_METERING=1
+library wamr-aot "$aot" "$files $compiled"
+adapter wamr-aot "compiled beforehand" "$aot"
+done_all
+cp -r objects/wamr-fast objects/wamr-fast-stop                 # the same library. Only the loop with a limit is another one
+adapter wamr-fast-stop "fast interpreter, stopped by a clock" "$fast -DCLOCK"
+loops wamr-fast-stop "$fast" wasm_interp_fast.c -DWASM_ENABLE_STOP=1
+job $CC $FLAGS -c "$HERE/clock.S" -o objects/wamr-fast-stop/clock.o
+done_all
+for w in objects/*/; do $AR rcs "$(basename "$w").a" "$w"*.o; done
+python3 -B "$HERE/aot.py" aot

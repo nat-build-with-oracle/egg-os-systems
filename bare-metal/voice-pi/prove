@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""What the README claims about voice-pi, in emulated Raspberry Pis 3 A+, with made sounds. In the emulator only: nothing here says what a real board and a real microphone do.
+
+  ./prove               all parts, four at a time. Builds first what is new
+  ./prove hat1 wire     these parts: hat1 hat2 wire cable gone mqtt
+
+What each Pi and each receiver said, and pictures of the monitor: .work/prove/"""
+import array, concurrent.futures, os, pathlib, re, shutil, subprocess, sys, time, wave
+sys.dont_write_bytecode = True
+LAB = pathlib.Path(__file__).resolve().parent; sys.path.insert(0, str(LAB / "tools"))
+import calculated, pi as ours
+from calculated import hat
+
+OUT = ours.WORK / "prove"
+PARTS = ["hat1", "hat2", "wire", "cable", "gone", "mqtt"]
+
+
+def one(part, key):
+    pi = ours.load(part); bad = shots = 0; version = 1 if part == "hat1" else 2
+
+    def tell(good, what):
+        nonlocal bad; bad += not good; print("ok  " if good else "BAD ", f"{part}: {what}", flush=True)
+    def shot():
+        nonlocal shots; shots += 1; name = f"{part}-{shots}.png"; shutil.copy(pi.picture(), OUT / name); return name
+    def until(f, seconds=60):
+        end = time.time() + seconds
+        while time.time() < end:
+            if r := f(): return r
+            time.sleep(.02)
+        return None
+    def said(words, seconds=60, times=1): return until(lambda: pi.serial().count(words) >= times, seconds)
+    def black(): return (pi.RUN / "receive.py.log").read_text()
+    def kept(): return sorted((pi.RUN / "kept").glob("*.wav"), key=lambda f: int(f.stem.rpartition("-")[2]))
+    def wire(): return [(float(t), kind, int(port), int(n)) for t, kind, port, n in (x.split() for x in (pi.RUN / "wire.py.log").read_text().split("\n")[:-1])]
+    def rest(): silence = pi.look("silence"); until(lambda: pi.look("silence") - silence > 72000)          # 1.5 s: the filter of version 1 still remembers what was before
+    def phrase(seconds, seed, let_go=True):
+        """holds the button and plays a made sound -> that sound"""
+        rest(); sent = hat.sound(version, seconds, seed); n, up = pi.serial().count("button: down"), pi.serial().count("button: up")
+        pi.button(True); said("button: down", 10, n + 1); time.sleep(.3); pi.play(sent); time.sleep(.1)
+        if let_go: pi.button(False); said("button: up", 10, up + 1)
+        return sent
+    def same(sent, n):
+        """is the n-th phrase on black what went into the microphones?"""
+        if not until(lambda: len(kept()) >= n, 40): return "it is not there"
+        time.sleep(.2)
+        with wave.open(str(kept()[n - 1])) as w: return calculated.compare(version, sent, array.array("h", w.readframes(w.getnframes())))
+    def whole(sent, n, what): wrong = same(sent, n); tell(not wrong, f"{what}: {wrong or f'{len(sent) // 12} samples on black are the calculated ones, bit for bit'}")
+
+    far = ours.broker(pi) if part in ("wire", "mqtt") else None          # the others have no broker: the sound does not need one
+    try:
+        pi.rm(); pi.on(key, version, before=far.start if far else lambda: None); pi.background("wire.py", user="0")
+        tell(said("hat: listens", 90) and said("net: has an address", 60), "loaded by net-boot-pi over the cable, the HAT is found and listens: " + (re.findall(r"hat: (ReS.*)", pi.serial()) or ["no"])[0])
+        if part in ("hat1", "hat2"):
+            shot(); sent = phrase(3, 1, False); held = shot(); pi.button(False); whole(sent, 1, f"3 s of noise ({held})")
+            tell(said("its text came after", 20), f"the text is back ({shot()})")
+            whole(phrase(12, 2), 2, "12 s of noise")
+            rest(); pi.button(True); time.sleep(33); tell(said("phrase 3, 480000 samples, 0 lost", 10), "held for 33 s: it ends by itself after 30 s, and all of them are sent"); pi.button(False)
+            until(lambda: "phrase 3: 480000 samples" in black(), 20); pi.button(True); time.sleep(.05); pi.button(False); tell(said("too short for a phrase", 5), "a touch of the button is no phrase")
+            whole(phrase(1, 4), 4, "1 s of noise after that")
+            tell("MISSING" not in black() and black().count("all of it") == 4, "the receiver misses nothing, 4 phrases of 4")
+            tell(pi.serial().count("net-boot-pi v") == 1 == pi.serial().count("voice-pi v"), "the watchdog has not brought the loader back")
+        elif part == "wire":
+            time.sleep(2); begin = time.time(); pi.play(hat.sound(version, 8, 3)); time.sleep(4); quiet = [x for x in wire() if x[0] > begin]
+            tell(not [x for x in quiet if x[1] == "tcp" and x[2] != 1883] and sum(x[3] for x in quiet) < 2000, f"12 s with the button up and 8 s of noise at the microphones: nothing to the receiver, {len(quiet)} packets with {sum(x[3] for x in quiet)} bytes, {sorted({x[1:3] for x in quiet})}")
+            tell(not kept(), "nothing on black"); mark = time.time(); rest(); n = pi.serial().count("button: down"); pi.button(True); said("button: down", 10, n + 1); time.sleep(3)
+            tell(not [x for x in wire() if x[0] > mark and x[1] == "tcp" and x[2] != 1883], "held for 3 s: still nothing, the phrase goes out when the button is let go"); pi.button(False)
+            tell(said("its text came after", 20), "let go: it goes out"); out = [x for x in wire() if x[0] > mark and x[1] == "tcp" and x[2] != 1883]
+            tell(sum(x[3] for x in out) > 90000 and {x[2] for x in out} == {6415}, f"{sum(x[3] for x in out)} bytes, all to the port of the receiver"); time.sleep(3); after = time.time(); pi.play(hat.sound(version, 5, 4)); time.sleep(3)
+            tell(not [x for x in wire() if x[0] > after and x[1] == "tcp" and x[2] != 1883], "with the button up again: nothing to the receiver")
+        elif part == "mqtt":
+            tell(until(lambda: far.kept().get("state") == "ready", 20), "on the broker, and ready"); k = far.kept()
+            tell(k.get("version", "").startswith("voice-pi v") and "ReSpeaker" in k.get("hat", "") and k.get("online") == "1" and set(k) == {"version", "hat", "state", "phrases", "online", "address"}, f"for whoever comes later: {sorted(k)}")
+            whole(phrase(3, 30), 1, "3 s of noise beside it"); tell(until(lambda: far.said("phrase"), 20) and re.fullmatch(r"number 1 samples \d+ lost 0 text yes ms \d+", far.said("phrase")[0]), f"the phrase: {far.said('phrase')} ({shot()})")
+            until(lambda: far.said("state")[-1] == "ready", 10); s = far.said("state"); tell(s[-4:] == ["ready", "listens", "sends", "ready"], f"the states one after the other: {s}")
+            all_ = "".join(x[2] for x in far.heard); tell(all_.isascii() and len(all_) < 2000, f"{len(all_)} letters in {len(far.heard)} messages, and nothing of the text that came back")
+            far.stop(); whole(phrase(2, 31), 2, "the broker is gone, the next phrase"); far.start(); tell(until(lambda: far.kept().get("phrases", "").startswith("with a text 2 "), 30), "the broker is back: it has the counters again")
+            me, v = "pi/00530a", (LAB / "VERSION").read_text().strip(); far.say(f"{me}/cmd/other", "now"); far.say(f"{me}/say", "hello"); time.sleep(2); tell("order" not in pi.serial() and not far.said("answer"), "other orders do nothing, and are not answered")
+            tell(b"@(#)app voice-pi " + v.encode() + b"\0" in (ours.WORK / "out/voice-pi.img").read_bytes() and far.kept().get("version") == f"voice-pi {v}", "who it is stands in the image as it says it over MQTT, for the shelf of hatcher-os")
+            pi.cable(False); said("the cable is out", 10); time.sleep(2); far.say(f"{me}/cmd/reboot", "now", "-r"); pi.cable(True)
+            tell(until(lambda: "reboot: refused, because it is retained" in far.said("answer"), 30) and "order: restart" not in pi.serial(), "a retained order to restart, found at a new connection: refused"); far.do("mosquitto_pub", "-h", "127.0.0.1", "-t", f"{me}/cmd/reboot", "-n", "-r"); time.sleep(3)
+            tell("order: restart" not in pi.serial(), "the empty message that takes it away from the broker is no order")
+            rest(); pi.button(True); said("button: down", 10, pi.serial().count("button: down") + 1); far.say(f"{me}/cmd/reboot", "install"); time.sleep(2); held = "] restart\n" not in pi.serial(); pi.button(False)
+            tell(said("voice-pi v", 60, 2) and held and len(until(lambda: len(kept()) >= 3 and kept(), 10) or []) == 3, "the order comes while the button is held: the phrase is finished and arrives, then the loader brings the app anew")
+            tell(until(lambda: far.kept().get("state") == "ready" and far.kept().get("online") == "1", 30) and "0" in far.said("online"), "it says that it goes, and is back and ready"); sent = phrase(2, 32); got = until(lambda: len(list((pi.RUN / "kept").glob("*.wav"))) >= 4, 20); tell(got and "started anew" in black(), "and speaks to the receiver as before")
+        elif part == "cable":
+            pi.inside("tc", "qdisc", "add", "dev", "tap0", "ingress", user="0"); pi.inside(*"tc filter add dev tap0 parent ffff: matchall action police rate 2mbit burst 20k drop".split(), user="0")
+            sent = phrase(20, 5); begun = until(lambda: sum(x[3] for x in wire() if x[2] == 6415) > 100000, 20); pi.cable(False)
+            tell(begun and not kept() and said("the cable came out. Once more", 15), f"the cable comes out in the middle of a phrase ({shot()})"); time.sleep(3); pi.cable(True)
+            whole(sent, 1, "in again, the same phrase"); tell(said("its text came after", 30) and "MISSING" not in black() and black().count("all of it") == 1, "the receiver counts one phrase, and nothing is missing")
+        elif part == "gone":
+            pi.receiver(False); sounds = [phrase(2, 10 + i) for i in range(3)]; tell(said("black does not answer", 20), f"the receiver is gone, the Pi says so ({shot()})")
+            rest(); pi.button(True); full = said("three phrases wait already", 10); time.sleep(.5); tell(full, f"a fourth phrase is not taken, and it says so ({shot()})"); pi.button(False); pi.receiver()
+            for i, s in enumerate(sounds): whole(s, i + 1, f"the receiver is back, phrase {i + 1}")
+            tell(said("its text came after", 30, 3) and "MISSING" not in black(), "all three have their text, none is missing")
+            pi.receiver(False); phrase(2, 20); tell(said("has no text", 90), f"gone for longer than a minute: the phrase is thrown away ({shot()})"); pi.receiver(); sent = phrase(2, 21)
+            whole(sent, 4, "and back: the next one"); tell("first that I hear of this start is phrase 5" in black(), "a receiver that has begun anew says from which number on it counts")
+    except BaseException as e: tell(False, f"it stopped: {e!r}")
+    finally:
+        for f in ("serial.log", "server.log", "qemu.log", "receive.py.log", "wire.py.log", "mqtt.log"):
+            if (pi.RUN / f).exists(): shutil.copy(pi.RUN / f, OUT / f"{part}-{f}")
+        if far: far.stop()
+        pi.rm()
+    return bad
+
+
+def main(parts):
+    print(time.strftime("begins at %H:%M:%S"), flush=True)
+    if parts[:1] == ["one"]: sys.exit(bool(one(*parts[1:])))
+    if unknown := set(parts) - set(PARTS): sys.exit(f"no such part: {unknown}\n{__doc__}")
+    for what in ("system", "loader"): subprocess.run([LAB / "build", what], check=True, stdin=subprocess.DEVNULL)       # each makes only what is new
+    if OUT.exists(): shutil.rmtree(OUT)
+    OUT.mkdir(parents=True); key = ours.pack(); begin = time.time()
+    with concurrent.futures.ThreadPoolExecutor(4) as four: bad = sum(four.map(lambda p: subprocess.run([sys.executable, __file__, "one", p, key]).returncode != 0, parts or PARTS))      # white is for everybody
+    if bad: print("before looking for a fault in the code: was the disk busy then?  LC_ALL=C sar -u -s HH:MM:SS")
+    print(f"{'all ok' if not bad else f'{bad} parts BAD'}, in the emulator, {time.time() - begin:.0f} s; see {OUT}"); sys.exit(bool(bad))
+
+
+main(sys.argv[1:])

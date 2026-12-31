@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Cat Lab OS for a web browser: ./build makes .work/web-out/viewer/, a folder for any plain web server.
+#
+#   ./build                 what is already there is not downloaded again
+#   ./build serve [PORT]    and then shows it on this computer (6492)
+#
+# It needs curl, python3 with Pillow (as tools/make-art.py) and an x86 Linux with 64 bits. Nothing is installed: the compiler lands in .work/.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+lab=$(cd "$here/../.." && pwd)
+work=$lab/.work/viewer
+out=$lab/.work/web-out/viewer
+mkdir -p "$work/download" "$work/obj" "$out"
+
+# Emscripten 7.0.5, as emsdk would fetch it
+emscripten=https://storage.googleapis.com/webassembly/emscripten-releases-builds/linux/0c579737e35d4ae5609d3984dbda51ac113f7dff/wasm-binaries.tar.xz
+emscripten_sum=7f9040402eddaa48a673ba1d4268a83b3271222fe6534d7d579f8607e715ebd0
+# The same zlib as on the Pi, see tools/Dockerfile
+zlib=https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+zlib_sum=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+
+fetch() {                                                      # FOLDER URL CHECKSUM: unpacked into .work/viewer/FOLDER
+  [ ! -e "$work/$1" ] || return 0
+  local file=$work/download/$1.tar
+  [ -f "$file" ] || curl -sSfL -o "$file" "$2"
+  echo "$3  $file" | sha256sum -c --quiet
+  mkdir -p "$work/$1.new"
+  tar xf "$file" -C "$work/$1.new" --strip-components=1
+  mv "$work/$1.new" "$work/$1"
+}
+fetch emscripten "$emscripten" "$emscripten_sum"
+fetch zlib "$zlib" "$zlib_sum"
+
+export EM_CONFIG=$work/emscripten.config BINARYEN_CORES=${BINARYEN_CORES:-2}
+cat > "$EM_CONFIG" <<CONFIG
+LLVM_ROOT = '$work/emscripten/bin'
+BINARYEN_ROOT = '$work/emscripten'
+NODE_JS = '$(command -v node)'
+CONFIG
+emcc=$work/emscripten/emscripten/emcc
+
+cd "$work/obj"
+for i in cable look connect; do
+  [ "$i.art" -nt "$lab/src/art/$i.jpg" ] || python3 "$lab/tools/make-art.py" "$lab/src/art/$i.jpg" "$i.art"
+done
+
+# 64 bits while it is compiled, as on the Pi: src/core counts on it. At the end Binaryen makes ordinary WebAssembly of it, for every browser
+flags=(-O3 -sMEMORY64=2 -Wno-experimental -Wall -Wextra -Wno-unused-parameter -I "$here" -I "$lab/src/pi" -I "$work/zlib")
+objs=()
+compile() {                                                    # OPTIONS... FILE
+  local o; o=$(basename "${@: -1}").o
+  "$emcc" "${flags[@]}" -c -o "$o" "$@"
+  objs+=("$o")
+}
+for f in "$lab"/src/core/*.c; do compile -std=gnu11 "$f"; done
+for f in adler32 inffast inflate inftrees zutil; do compile -DNO_GZIP -w "$work/zlib/$f.c"; done
+compile -std=gnu++20 -fno-exceptions -fno-rtti "$lab/src/pi/view.cpp"
+compile -std=gnu++20 -fno-exceptions -fno-rtti "$here/pi.cpp"
+"$emcc" -sMEMORY64=2 -c -I . -o art.o "$here/art.s"
+
+# The tasks take turns with Asyncify, which works in every browser. It would make each function slower that MIGHT wait; zlib never does.
+# The memory has one size from the start: 133 MB of it are for the largest remote screen, as on the Pi.
+"${emcc%cc}++" -O3 -fno-exceptions "${objs[@]}" art.o -o "$out/viewer.js" --no-entry \
+  -sMEMORY64=2 -sASYNCIFY -sASYNCIFY_REMOVE=inflate,inflateInit_,inflateEnd \
+  -sINITIAL_MEMORY=256MB -sALLOW_MEMORY_GROWTH=0 -sSTACK_SIZE=256KB -sENVIRONMENT=web -sFILESYSTEM=0 \
+  -sMODULARIZE -sEXPORT_ES6 -sEXPORT_NAME=viewer -sEXPORTED_RUNTIME_METHODS=HEAPU8
+cp "$here"/{index.html,style.css,cat.png,icon.png,page.js,board.js,demo.js} "$out/"
+# The card of the page is the real one, but its desktop stays: a visitor wants to try it
+sed 's/^desktop = no$/desktop = yes/' "$lab/card/vnc.txt" > "$out/vnc.txt"
+grep -qx 'desktop = yes' "$out/vnc.txt"
+
+# The licences of everything that is in viewer.js and viewer.wasm. The mark at the start tells browsers that it is UTF-8
+part() { printf '\n\n======== %s ========\n\n' "$1"; cat; }
+comment() { sed -n '/^\/\/ Copyright/,/^[^/]/{s/^\/\/ \?//p}' "$1"; }                      # the licence at the top of a source
+libs=$work/emscripten/emscripten/system/lib
+{
+  printf '\xef\xbb\xbf'
+  cat "$here/licences.txt"
+  echo "Made from commit $(git -C "$lab" rev-parse HEAD)$(git -C "$lab" diff --quiet HEAD -- src tools card web/viewer || echo ', with changes')."
+  part 'GNU General Public License, version 3' < "$lab/LICENSE"
+  part 'Inter' < <(comment "$lab/src/core/shapes.c")
+  part 'xkeyboard-config' < <(comment "$lab/src/core/keymaps.c")
+  part 'zlib' < "$work/zlib/LICENSE"
+  part 'Emscripten' < "$work/emscripten/emscripten/LICENSE"
+  part 'musl' < "$libs/libc/musl/COPYRIGHT"
+  part 'libc++' < "$libs/libcxx/LICENSE.TXT"
+  part 'libc++abi' < "$libs/libcxxabi/LICENSE.TXT"
+} > "$out/licences.txt"
+ls -l "$out"
+if [ "${1:-}" = serve ]; then
+  echo "http://127.0.0.1:${2:-6492}/"
+  exec python3 -I -m http.server -b 127.0.0.1 -d "$out" "${2:-6492}"
+fi

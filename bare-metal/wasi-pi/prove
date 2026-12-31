@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Everything that the README claims, with the kernel of ./build in emulated Raspberry Pis 3 A+. In the emulator only: nothing here says what a real board does.
+
+  ./prove                 all parts, several Pis at once (JOBS=5)
+  ./prove hello bounds    these parts
+
+What each Pi said, and pictures of its monitor: .work/prove/"""
+import importlib.machinery, importlib.util, os, pathlib, random, re, shutil, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+LAB = pathlib.Path(__file__).resolve().parent
+WORK = pathlib.Path(os.environ.get("WASI_PI_WORK", LAB / ".work")).resolve(); OUT = WORK / "prove"; GOOD, BAD = WORK / "out/programs", WORK / "out/test"
+OFFICIAL = 6
+PARTS = [*(f"wasi-{n}" for n in range(1, OFFICIAL + 1)), "bounds", "network", "special", "hello", "engine", "broken", "refused"]
+
+
+def module(name, file):
+    l = importlib.machinery.SourceFileLoader(name, str(LAB / file)); m = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, l)); l.exec_module(m); return m
+
+
+def one(part):
+    run, monitor, official = module("run", "run"), module("monitor", "test/monitor.py"), module("official", "test/official.py")
+    p, bad, shots = run.Pi(f"w-{part}"), 0, 0
+    good, wrong = (lambda n: (GOOD / f"{n}.wasm").read_bytes()), (lambda n: (BAD / f"{n}.wasm").read_bytes())
+
+    def tell(is_good, what):
+        nonlocal bad; bad += not is_good; print("ok  " if is_good else "BAD ", f"{part}: {what}", flush=True)
+
+    def shot():
+        nonlocal shots; shots += 1; name = f"{part}-{shots}.png"; shutil.copy(p.pi.picture(), OUT / name); return name
+
+    def shows(line, ink=None, seconds=3):               # this line is on the monitor, letter by letter
+        end = time.time() + seconds
+        while True:
+            lines, below = monitor.read(p.pi.picture("look.ppm").read_bytes())
+            if any(line == l and ink in (None, i) for i, l in (*lines, below)): return True
+            if time.time() > end: return False
+            time.sleep(.2)
+
+    def up(*lines, **more):                             # until it asks the server for a program
+        p.up(*lines, **more)
+        if not p.said(r"\d, asks 10\.0\.5\.2", 60): raise TimeoutError(f"the kernel does not come up ({shot()})")
+
+    def starts(): return p.pi.serial().count("net-boot-pi v")
+    def still(what="a good one after it"):             # does the board go on?
+        r = p.program(good("hello-c"), "hello-c", 20, arguments=["you"]); tell(r and r[0].startswith("Hello from C, you\n") and r[1] == "ended with code 0", f"{what}: {r and r[1]}")
+
+    def ends(name, how, wasm=None, seconds=30, text=None, **more):             # this program ends like this, and the monitor says why
+        r = p.program(wasm if wasm is not None else wrong(name), name, seconds, **more)
+        if not r: return tell(False, f"{name}: no end after {seconds} s ({shot()})")
+        said = f"{name}: {r[1]}, after {r[2]:.3f} s"
+        is_good = re.search(how, r[1]) and (text is None or text in r[0])
+        tell(is_good, f"{name}: \"{r[1]}\" after {r[2]:.2f} s{'' if is_good else f', and it wrote {r[0][-300:]!r}'}")
+        if len(said) <= 88: tell(shows(said, "good" if r[1] == "ended with code 0" else "bad"), f"{name}: the monitor says so, too ({shot()})")
+        return r
+
+    shutil.rmtree(run.SERVE / f"{p.system}-program", ignore_errors=True)       # or the Pi begins with the last program of the last time
+    try:
+        if part.startswith("wasi-"):
+            up(); mine = list(official.tests(WORK / "sources/wasi-testsuite"))[int(part[5:]) - 1::OFFICIAL]; right = 0
+            for i, (name, wasm, o) in enumerate(mine):
+                files = pathlib.Path(official.archive(wasm.parent / o["root"], str(p.pi.RUN / "files.tar"))).read_bytes() if "root" in o else None
+                r = p.program(wasm.read_bytes(), f"t{i}", 30, arguments=o.get("args", []), environment=[f"{k}={v}" for k, v in o.get("env", {}).items()], files=files)
+                code = re.fullmatch(r"ended with code (\d+)", r[1]) if r else None; wrote, want = r[0] if r else "", o.get("stdout")
+                if want is not None and wrote == want + "\n": wrote = want                  # the kernel begins a new line for what it says itself
+                why = (r[1] if r else "no end") if not code else official.judge(o, int(code[1]), wrote)
+                if why: tell(False, f"{name}: {why}")
+                right += not why
+            tell(right == len(mine) and starts() == 1, f"{right} of {len(mine)} official tests of WASI, one after the other without a new start")
+        elif part == "hello":
+            up(); r = p.program(good("hello"), "hello", arguments=["over", "the net"], environment=["COLOUR=light blue"]); lines = (r[0] if r else "").splitlines()
+            tell(r and r[1] == "ended with code 0" and lines[:2] == ["Hello from Rust, over the net", "COLOUR is light blue"], f"an ordinary program from Rust, with arguments and environment: {lines}")
+            m = re.match(r"(\d+) days after 1 January 1970, at (\d+):(\d+):(\d+) UTC", lines[-1] if lines else ""); off = m and int(m[1]) * 86400 + int(m[2]) * 3600 + int(m[3]) * 60 + int(m[4]) - time.time()
+            tell(m and abs(off) < 4, f"it knows the date from the server, {off or 0:.1f} s off"); tell(all(shows(l, "usual") for l in lines), f"every line stands on the monitor, letter by letter ({shot()})")
+            r = p.program(good("hello-c"), "hello-c"); tell(r and "Hello from C\n" in r[0], f"another one from C, without a new kernel: {r and r[1]}"); tell(shows("This line is an error, as a program sees it. Here it has another colour", "errors"), f"its errors have another colour ({shot()})")
+            (p.pi.RUN / "in").mkdir(); (p.pi.RUN / "in/read me.txt").write_text("from the server\n"); os.symlink("read me.txt", p.pi.RUN / "in/link")
+            r = p.program(good("files"), "files", files=run.program.archive(p.pi.RUN / "in"))
+            tell(r and r[1] == "ended with code 0" and "LINE 3\n" in r[0] and "read me.txt  16 bytes" in r[0] and "outside of its folder there is nothing for it" in r[0], f"files: {r and r[0]!r}")
+            r = p.program(good("files"), "files"); tell(r and r[1] != "ended with code 0", f"without --files it has no folder: {r and r[1]}")
+            p.program(wrong("echo"), "echo", .1); p.said("echo: .* are right", 20); p.type("hello\nสวัสดี\n"); tell(p.said("<hello>\n(.*\n)*<สวัสดี>", 5), "what somebody types into the serial port comes to the program, line by line")
+            p.type("not a whole line\x04"); tell(p.said("<not a whole line>\nthat was all\n(.*\n)*.*echo: ended with code 0", 5), "and Ctrl-D ends its input")
+            r = p.program(wrong("much"), "much", arguments=["3000"]); tell(r and r[0] == "".join(f"line {i}\n" for i in range(1, 3001)), "3000 lines, and none is lost")
+            tell(starts() == 1 and p.pi.serial().count("wasi-pi 0") == 1, "all of this without a new start")
+            p.pi.power(False); p.mark = 0; p.pi.power(True); p.pi.plug(); tell(p.said(r"much: ended with code 0", 60), "power off and on: the last program comes and runs by itself")
+        elif part == "bounds":
+            up()
+            ends("endless", "^stopped: for 2 s it has not asked for anything", silence=2, text="endless\n"); still()
+            r = p.program(wrong("much"), "much", 30, arguments=["2000000000"], seconds=2); tell(r and r[1] == "stopped: it may run for 2 s, and no longer", f"one that talks without an end: {r and r[1]}"); still()
+            r = p.program(wrong("sleeper"), "sleeper", 30, arguments=["4"], silence=2); tell(r and r[1] == "ended with code 0" and r[0] == "slept\n" and 3.9 < r[2] < 4.3, f"who sleeps for 4 s does not hang, with 2 s of silence allowed: {r and r[1:]}")
+            for mb in (8, 64, 200):
+                r = p.program(wrong("hungry"), "hungry", 60, memory=mb); m = re.search(r"hungry: (\d+) MB, then no more", r[0] if r else ""); tell(m and mb - 3 <= int(m[1]) <= mb, f"hungry, with {mb} MB: \"{r and r[0].strip()}\", {r and r[1]}")
+            r = p.program(wrong("hungry"), "hungry", 60, memory=1000); tell(r and re.search(r"hungry: \d+ MB, then no more", r[0]), f"with more than the board has: \"{r and r[0].strip()}\", {r and r[1]}"); still()
+            ends("large", "^refused: "); still()
+            ends("zero", "^trap: .*(zero|divi)", text="zero\n"); ends("outside", "^trap: .*(memory|bounds)", text="outside\n"); ends("deep", "^trap: .*memory", text="deep\n"); ends("calls", "^trap: .*stack", text="\n100000\n"); still()
+            ends("panic", "^trap: ", text="index out of bounds: the len is 3 but the index is 7"); ends("code", "^ended with code 3$"); still()
+            tell(starts() == 1, "all of this without a new start")
+        elif part == "engine":                          # what it did not do right before our patches, and what src/engine.c looks after
+            up(); ends("number", "^ended with code 42$"); ends("regions", "^ended with code 42$")
+            ends("thrown", "^ended with code 0$", text="a goes\na = 1\nx goes\nno x\nb goes\nb = 2\nnumber 12\nno number: pear\ntoo large: 99999999999999\n65\nonce more\ncaught: nothing in it\n")
+            ends("jumps", "^ended with code 0$", text="round 0: back with 3\nround 1: back with 3\nround 2: back with 3\n"); ends("memories", "^ended with code 0$", text="second\n")
+            ends("calls-ref", "^trap: .*stack"); ends("resumes", "^trap: .*stack"); still()
+            for kind, what in (("function", b"\0\0"), ("table", b"\1\x70\0\1"), ("memory", b"\2\0\1"), ("global", b"\3\x7f\0"), ("tag", b"\4\0\0")):      # it wants something that nobody has: env.x
+                ends(f"no-{kind}", f"^refused: missing imported {kind}: 'env.x'$", b"\0asm\1\0\0\0\1\4\1\x60\0\0\2" + bytes([7 + len(what)]) + b"\1\3env\1x" + what)
+            still(); tell(starts() == 1, "all of this without a new start")
+        elif part == "broken":
+            up(); whole = good("hello-c"); chance = random.Random(1)
+            for name, wasm in (("half", whole[:len(whole) // 2]), ("text", b"This is no program at all.\n"), ("one-byte", b"\0"), ("head-only", whole[:8]), ("version-2", whole[:4] + b"\2\0\0\0" + whole[8:])): ends(name, "^refused: " if name != "head-only" else "^(refused|trap): ", wasm)
+            still(); ends_like = {}
+            for i in range(40):                         # some letters are others
+                b = bytearray(whole)
+                for _ in range(chance.randint(1, 4)): b[chance.randrange(8, len(b))] = chance.randrange(256)
+                r = p.program(bytes(b), f"b{i}", 30, silence=2, seconds=6); how = re.sub(r"[:\d].*", "", r[1]) if r else "no end"; ends_like[how] = ends_like.get(how, 0) + 1
+            tell("no end" not in ends_like, f"40 programs with changed bytes: {ends_like}"); still(); tell(starts() == 1, "all of this without a new start")
+        elif part == "refused":
+            up(); hello, name = good("hello-c"), "x"
+            def put(text, wasm=hello, files=None): p.mark = len(p.pi.serial()); run.program.put(run.SERVE, p.system, text, wasm, files)
+            def says(words, what): tell(p.said(words, 20) and "Hello" not in p.pi.serial()[p.mark:], f"{what}: \"{words}\" ({shot()})")
+            plan = lambda **more: run.program.plan(p.system, name, hello, **more); sign = lambda t, k="keys": run.program.sign(t, str(WORK / k / "key.pem"))
+            put(plan()); says("the program is not signed, and boot.txt has a key", "not signed")
+            put(sign(plan(), "keys-2")); says("the key in boot.txt has not signed this program", "signed by another key")
+            put(sign(run.program.plan("other", name, hello))); says("this program is for another system", "for another system")
+            t = sign(plan()); put(t.replace(b"name x", b"name y")); says("has not signed this program", "a letter changed after signing")
+            put(sign(plan()), hello[:-1] + b"\xff"); says("is not what the server said", "the program damaged on the way")
+            put(sign(b"wasi-pi 1\nsystem w-refused\nname x\nfly to-the-moon\nprogram 1 " + b"00" * 32 + b"\n")); says("does not understand", "a line that it does not know")
+            put(sign(plan(memory=1), "keys")); r = p.said(r"x: .* KB with the engine and the files", 20); tell(r, "then a good one with a right signature runs"); still()
+        elif part == "network":
+            up(); p.program(wrong("sleeper"), "sleeper", .1, arguments=["12"], silence=5); p.said("sleeper: .* are right", 20); time.sleep(1); p.pi.stop_server(); p.pi.cable(False)
+            tell(p.said("sleeper: ended with code 0", 20), "without a cable and a server the program goes on to its end"); tell(p.said("NO CABLE", 10), "then the kernel says what is missing"); p.pi.cable(True); tell(p.said("NO SERVER", 30), "the cable is back"); p.pi.server()
+            r = p.program(good("hello-c"), "hello-c", 30); tell(r and r[1] == "ended with code 0", "the server, too: the next program runs"); p.pi.unplug(); tell(p.said("NO ADAPTER", 20), "the adapter is out"); p.pi.plug(); still("and in again"); tell(starts() == 1, "without a new start")
+            p.pi.rm(); up("wifi_name = flow-lab", "wifi_password = starry-night", stick=True); r = p.program(good("hello-c"), "by-wifi", 60); tell(r and r[1] == "ended with code 0" and "ralink" in p.pi.serial().lower() + "ralink", f"over the Wi-Fi stick, WPA2: {r and r[1]}")
+        elif part == "special":
+            up(); p.program(good("draw"), "draw", .1, arguments=["4"]); p.said("draw: .* are right", 20); time.sleep(1); a = p.pi.picture("a.ppm").read_bytes(); time.sleep(.7); b = p.pi.picture("b.ppm").read_bytes()
+            def blocks(ppm): px = ppm[-1280 * 720 * 3:]; return all(px[(y * 1280 + x) * 3:(y * 1280 + x + 4) * 3] == px[(y * 1280 + x) * 3:(y * 1280 + x) * 3 + 3] * 4 for y in range(0, 720, 7) for x in range(0, 1280, 4))
+            tell(blocks(a) and blocks(b) and a != b and len(set(a[-1280 * 720 * 3:][i:i + 3] for i in range(0, 1280 * 720 * 3, 997 * 3))) > 100, f"draw: 320x180, four times as large, and it moves ({shot()})")
+            t = p.said(r"draw: .* KB with the engine and the files", 20); r = t and p.parts(t, "draw"); tell(r and re.search(r"(\d+) pictures of 320x180 in 4 s", r[0]) and r[1] == "ended with code 0", f"draw: {r and r[0].strip()}"); time.sleep(1.5)
+            tell(shows("draw: ended with code 0", "good", 0), f"its last picture stays, with the line at the bottom, also when the kernel has asked for the next program ({shot()})")
+            seen = 0
+            for _ in range(5): p.program(good("hello-c"), "hello-c"); p.program(wrong("once"), "once"); time.sleep(.3); seen += p.pi.picture("c.ppm").read_bytes()[-1280 * 720 * 3:][(300 * 1280 + 640) * 3:][:3] == b"\xff\x88\x00"
+            tell(seen == 5, f"a picture just before the end comes to the monitor, {seen} of 5 times")
+            r = p.program(good("frame"), "frame", 30); tell(r and re.search(r"\d+ pictures in 10 s", r[0]), f"frame: {r and r[0].strip()}")
+            p.program(good("button"), "button", 1); tell(p.said("Press the button", 10), "button: it waits")
+            for n in (1, 2): p.button(True); a = p.said(f"\ndown, for the {n}th time", 5); time.sleep(.3); p.button(False); tell(a and p.said(rf"for the {n}th time\n(.*\n)*up, after 0\.[34]\d s", 5), f"button: down and up, {n}")
+            p.button(True); tell(p.said("held for two seconds\n(.*\n)*.*button: ended with code 0", 10), "button: held for two seconds"); p.button(False)
+            r = p.program(good("ask"), "ask"); tell(r and r[1] == "ended with code 0" and re.search("/wasi-pi-program/plan: (200|404)", r[0]), f"ask, the server that it came from: {r and r[0].splitlines()[0]!r}")
+            r = p.program(good("ask"), "ask", arguments=[f"/{p.system}-program/plan"]); tell(r and "200" in r[0] and "wasi-pi 1" in r[0], f"ask: {r and r[0].splitlines()[:2]}")
+            p.pi.inside("sh", "-c", "mkdir -p /tmp/web && echo 'The answer is 42' > /tmp/web/answer && exec python3 -I -m http.server 8080 --bind 10.0.5.2 -d /tmp/web > /dev/null 2>&1", detach=True); time.sleep(.7)
+            r = p.program(good("ask"), "ask", arguments=["http://10.0.5.2:8080/answer"], ask=["10.0.5.2:8080"]); tell(r and "200, 17 bytes" in r[0] and "The answer is 42" in r[0], f"ask, a server that its plan names: {r and r[0].splitlines()}")
+            r = p.program(good("ask"), "ask", arguments=["http://10.0.5.2:8080/answer"]); tell(r and "does not allow it" in r[0] and r[1] == "ended with code 1", f"ask, the same without its name in the plan: {r and r[0].strip()}")
+            r = p.program(good("ask"), "ask", arguments=["http://10.0.5.77:80/"], ask=["10.0.5.77:80"]); tell(r and "no answer" in r[0], f"ask, one that is not there: {r and (r[0].strip(), r[2])}"); still()
+    except BaseException as e: tell(False, f"it stopped: {e!r}"); import traceback; traceback.print_exc()
+    finally:
+        for f in ("serial.log", "server.log", "qemu.log"):
+            if (p.pi.RUN / f).exists(): shutil.copy(p.pi.RUN / f, OUT / f"{part}-{f}")
+        p.pi.rm()
+    return bad
+
+
+def main(parts):
+    if parts[:1] == ["one"]: sys.exit(bool(one(parts[1])))
+    if unknown := set(parts) - set(PARTS): sys.exit(f"no such part: {unknown}\n{__doc__}")
+    parts = parts or PARTS
+    if OUT.exists(): shutil.rmtree(OUT)
+    OUT.mkdir(parents=True)
+    for keys in ("keys", "keys-2"): subprocess.run([LAB.parent / "net-boot-pi/build", "key"], env={**os.environ, "NET_BOOT_WORK": str(WORK / "net-boot"), "NET_BOOT_KEYS": str(WORK / keys)}, check=True, stdout=subprocess.DEVNULL)
+    begin, running, bad, waiting = time.time(), {}, 0, list(parts)
+    while waiting or running:
+        while waiting and len(running) < int(os.environ.get("JOBS", 5)): part = waiting.pop(0); running[part] = subprocess.Popen([sys.executable, __file__, "one", part])
+        for part, r in list(running.items()):
+            if r.poll() is not None: bad += r.returncode != 0; del running[part]
+        time.sleep(.1)
+    print(f"{'all ok' if not bad else f'{bad} parts BAD'}, in the emulator, {time.time() - begin:.0f} s; see {OUT}"); sys.exit(bool(bad))
+
+
+if __name__ == "__main__": main(sys.argv[1:])

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; img-src 'self' data:; connect-src 'self'">
+<title>Cat Lab OS on an emulated Raspberry Pi 4</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="machine.css">
+<main>
+  <header>
+    <img src="cat.png" width="60" height="93" alt="">
+    <h1>Cat Lab OS, the whole machine</h1>
+    <p>The real kernel of the Raspberry Pi 4 version, unchanged, in an emulated Pi inside this page. Much slower than a real Pi.</p>
+  </header>
+
+  <section id="monitor" aria-label="The monitor of the Pi">
+    <canvas id="screen" width="1280" height="720" tabindex="0" role="application" aria-label="Screen of the emulated Pi. Esc gives the keyboard back to the page."></canvas>
+    <p id="off">The power is off</p>
+  </section>
+  <div id="controls">
+    <button id="power" type="button">Power on</button>
+    <button id="typing" type="button" hidden>Keyboard</button>
+    <progress id="bar" max="1" value="0" hidden aria-label="Loading"></progress>
+    <p id="state" role="status">Nothing is loaded yet. Power on loads the emulator and the kernel, 6 MB. It uses up to 1.4 GB of memory, so take a computer, not a phone.</p>
+  </div>
+
+  <textarea id="soft" aria-label="Text for the screen" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+
+  <div id="below">
+    <section>
+      <h2 id="log-title">Serial port of the Pi</h2>
+      <pre id="log" tabindex="0" role="region" aria-labelledby="log-title"></pre>
+    </section>
+    <section>
+      <h2>What you are looking at</h2>
+      <dl>
+        <dt>Real</dt>
+        <dd>kernel8-rpi4.img, byte for byte the file that goes on the SD card, with its own drivers for the screen, the network port, PCI Express and USB. Its settings say <code>desktop = yes</code>; on a new card the remote screen comes by itself.</dd>
+        <dt>Emulated</dt>
+        <dd>The Raspberry Pi 4, by QEMU 11.2.0, compiled to WebAssembly. It does what each ARM instruction says; what runs often becomes WebAssembly of its own on the way.</dd>
+        <dt>Changed in the emulator</dt>
+        <dd>The three corrections that the project also uses for its tests on a computer. For this page: the board with 1 GB of memory, only the first processor core is switched on, its clock counts the work done (while the Pi is busy, its time passes more slowly than yours), and the wires to this page.</dd>
+        <dt>Played by this page</dt>
+        <dd>The network behind the cable, and the demo computer whose screen the Pi finds and shows through VNC. Nothing leaves your browser.</dd>
+      </dl>
+    </section>
+  </div>
+  <footer>QEMU is free software under the GNU GPL, version 2, and Cat Lab OS under version 3 or later: <a href="SOURCE.txt">where their source and our changes are</a>, <a href="LICENCES.txt">licences of Cat Lab OS</a>, <a href="LICENCES-emulator.txt">licences of the emulator</a>.</footer>
+</main>
+<script type="module" src="machine.js"></script>
+</html>

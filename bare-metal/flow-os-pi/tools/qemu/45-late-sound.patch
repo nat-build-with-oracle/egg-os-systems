@@ -1,0 +1,39 @@
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -1792,9 +1792,15 @@
+                                XHCIEPContext *epctx, uint64_t mfindex)
+ {
+     if (xfer->trbs[0].control & TRB_TR_SIA) {
++        /*
++         * On a busy computer both this controller and its guest get their turn
++         * late. A real one does not know that: so what was missed meanwhile is
++         * made up for, and no sound gets lost.
++         */
++        uint64_t late = MAX(epctx->interval * 4, xhci->patience * 8ULL);
+         uint64_t asap = ROUND_UP(mfindex, epctx->interval);
+         if (asap >= epctx->mfindex_last &&
+-            asap <= epctx->mfindex_last + epctx->interval * 4) {
++            asap <= epctx->mfindex_last + late) {
+             xfer->mfindex_kick = epctx->mfindex_last + epctx->interval;
+         } else {
+             xfer->mfindex_kick = asap;
+@@ -3484,6 +3490,9 @@
+     XHCIPort *port;
+     unsigned int i, usbports, speedmask;
+ 
++    xhci->patience = 100;
++    object_property_add_uint32_ptr(OBJECT(xhci), "patience", &xhci->patience,
++                                   OBJ_PROP_FLAG_READWRITE);
+     object_property_add_uint32_ptr(OBJECT(xhci), "glitch", &xhci->glitch,
+                                    OBJ_PROP_FLAG_READWRITE);
+     xhci->usbsts = USBSTS_HCH;
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -187,6 +187,7 @@
+     /* properties */
+     uint32_t numports_2;
+     uint32_t glitch;        /* for tests: so many interrupt transfers fail */
++    uint32_t patience;      /* in ms: so late may an isochronous one be */
+     uint32_t numports_3;
+     uint32_t numintrs;
+     uint32_t numslots;

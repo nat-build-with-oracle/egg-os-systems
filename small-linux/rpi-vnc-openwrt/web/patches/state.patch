@@ -1,0 +1,200 @@
+--- a/hw/display/bcm2835_fb.c
++++ b/hw/display/bcm2835_fb.c
+@@ -362,6 +362,7 @@
+     bcm2835_fb_validate_config(&s->config);
+     s->invalidate = true;
+     qemu_console_resize(s->con, s->config.xres, s->config.yres);
++    page_monitor(s);
+     return 0;
+ }
+ 
+--- a/hw/usb/hcd-xhci-pci.c
++++ b/hw/usb/hcd-xhci-pci.c
+@@ -110,6 +110,9 @@
+     PCIDevice *pci_dev = PCI_DEVICE(s);
+     int intr;
+ 
++    if (!msix_present(pci_dev)) {               /* msix=off: there are no vectors to go through */
++        return 0;
++    }
+     for (intr = 0; intr < s->xhci.numintrs; intr++) {
+         if (s->xhci.intr[intr].msix_used) {
+             msix_vector_use(pci_dev, intr);
+--- a/migration/file.c
++++ b/migration/file.c
+@@ -170,10 +170,14 @@
+ 
+     for (i = 0; i < channels; i++) {
+         qio_channel_set_name(iocs[i], "migration-file-incoming");
++#ifdef EMSCRIPTEN
++        file_accept_incoming_migration(iocs[i], G_IO_IN, NULL);     /* a file is always ready, and nobody can wait for one here */
++#else
+         qio_channel_add_watch_full(iocs[i], G_IO_IN,
+                                    file_accept_incoming_migration,
+                                    NULL, NULL,
+                                    g_main_context_get_thread_default());
++#endif
+     }
+ }
+ 
+--- a/tcg/wasm64.c
++++ b/tcg/wasm64.c
+@@ -22,6 +22,9 @@
+ #include "tcg/tcg.h"
+ #include "tcg/tcg-ldst.h"
+ #include "tcg/helper-info.h"
++#include "exec/target_page.h"
++#include "exec/tlb-common.h"
++#include "hw/core/cpu.h"
+ #include <ffi.h>
+ #include <emscripten.h>
+ #include "wasm64.h"
+@@ -243,11 +246,51 @@
+     return result;
+ }
+ 
++/*
++ * Where the guest's address is in our memory, if that is simple: aligned, in the TLB, and nothing special. This is the short way that a
++ * compiled TB takes, too. NULL: the long way.
++ */
++static inline void *tci_host(CPUArchState *env, uint64_t taddr,
++                             MemOpIdx oi, bool store)
++{
++    const uint64_t low = memop_size(get_memop(oi)) - 1;
++    const CPUTLBDescFast *fast = (void *)env - sizeof(CPUNegativeOffsetState)
++        + offsetof(CPUNegativeOffsetState, tlb.f[mmuidx_to_fast_index(get_mmuidx(oi))]);
++    const CPUTLBEntry *e = (void *)fast->table
++        + ((taddr >> (TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS)) & fast->mask);
++
++    if ((store ? e->addr_write : e->addr_read)
++        != (taddr & ((uint64_t)TARGET_PAGE_MASK | low))) {
++        return NULL;
++    }
++    return (void *)(uintptr_t)(taddr + e->addend);
++}
++
+ static uint64_t tci_qemu_ld(CPUArchState *env, uint64_t taddr,
+                             MemOpIdx oi, const void *tb_ptr)
+ {
+     MemOp mop = get_memop(oi);
+     uintptr_t ra = (uintptr_t)tb_ptr;
++    const void *host = tci_host(env, taddr, oi, false);
++
++    if (host) {
++        switch (mop & MO_SSIZE) {
++        case MO_UB:
++            return *(const uint8_t *)host;
++        case MO_SB:
++            return *(const int8_t *)host;
++        case MO_UW:
++            return *(const uint16_t *)host;
++        case MO_SW:
++            return *(const int16_t *)host;
++        case MO_UL:
++            return *(const uint32_t *)host;
++        case MO_SL:
++            return *(const int32_t *)host;
++        case MO_UQ:
++            return *(const uint64_t *)host;
++        }
++    }
+ 
+     switch (mop & MO_SSIZE) {
+     case MO_UB:
+@@ -274,6 +317,24 @@
+ {
+     MemOp mop = get_memop(oi);
+     uintptr_t ra = (uintptr_t)tb_ptr;
++    void *host = tci_host(env, taddr, oi, true);
++
++    if (host) {
++        switch (mop & MO_SIZE) {
++        case MO_UB:
++            *(uint8_t *)host = val;
++            return;
++        case MO_UW:
++            *(uint16_t *)host = val;
++            return;
++        case MO_UL:
++            *(uint32_t *)host = val;
++            return;
++        case MO_UQ:
++            *(uint64_t *)host = val;
++            return;
++        }
++    }
+ 
+     switch (mop & MO_SIZE) {
+     case MO_UB:
+@@ -293,6 +354,60 @@
+     }
+ }
+ 
++/*
++ * Calls a helper function without libffi, which goes through JavaScript: that takes longer than most helpers do. In WebAssembly a call
++ * needs the exact types of the arguments. They are numbers of 32 or 64 bits here: a pointer has 64, and 128 bits come and go through a
++ * pointer. So up to five arguments make 63 kinds. In their numbers a one comes first, then for each argument 0 (32 bits) or 1.
++ */
++#define KIND(kind, types, values)                                   \
++    case kind:                                                      \
++        if (result == 8) {                                          \
++            stack[0] = ((uint64_t (*)types)func)values;             \
++        } else if (result == 4) {                                   \
++            stack[0] = ((uint32_t (*)types)func)values;             \
++        } else {                                                    \
++            ((void (*)types)func)values;                            \
++        }                                                           \
++        break;
++#define KINDS5(k, ...) KIND(k, (__VA_ARGS__), (a[0], a[1], a[2], a[3], a[4]))
++#define KINDS4(k, ...) KIND(k, (__VA_ARGS__), (a[0], a[1], a[2], a[3]))         \
++    KINDS5(2 * (k), __VA_ARGS__, uint32_t) KINDS5(2 * (k) + 1, __VA_ARGS__, uint64_t)
++#define KINDS3(k, ...) KIND(k, (__VA_ARGS__), (a[0], a[1], a[2]))               \
++    KINDS4(2 * (k), __VA_ARGS__, uint32_t) KINDS4(2 * (k) + 1, __VA_ARGS__, uint64_t)
++#define KINDS2(k, ...) KIND(k, (__VA_ARGS__), (a[0], a[1]))                     \
++    KINDS3(2 * (k), __VA_ARGS__, uint32_t) KINDS3(2 * (k) + 1, __VA_ARGS__, uint64_t)
++#define KINDS1(k, ...) KIND(k, (__VA_ARGS__), (a[0]))                           \
++    KINDS2(2 * (k), __VA_ARGS__, uint32_t) KINDS2(2 * (k) + 1, __VA_ARGS__, uint64_t)
++
++static bool call_directly(const ffi_cif *cif, void *func, uint64_t *stack)
++{
++    const size_t result = cif->rtype->type == FFI_TYPE_VOID ? 0 : cif->rtype->size;
++    uint64_t a[MAX_CALL_IARGS + 1], large[2], *slot = stack;
++    unsigned kind = 1, n = 0;
++
++    if (result == 16) {
++        a[n++] = (uintptr_t)large;
++        kind = 3;
++    }
++    for (unsigned i = 0; i < cif->nargs; i++) {
++        const size_t size = cif->arg_types[i]->size;
++        a[n++] = size == 16 ? (uintptr_t)slot : *slot;
++        kind = 2 * kind + (size != 4);
++        slot += size == 16 ? 2 : 1;
++    }
++    switch (kind) {
++    KIND(1, (void), ())
++    KINDS1(2, uint32_t)
++    KINDS1(3, uint64_t)
++    default:
++        return false;
++    }
++    if (result == 16) {
++        memcpy(stack, large, 16);
++    }
++    return true;
++}
++
+ static __thread int thread_idx;
+ 
+ static inline int32_t get_counter_local(void *tb_ptr)
+@@ -384,7 +499,9 @@
+ 
+                 /* Helper functions may need to access the "return address" */
+                 tci_tb_ptr = (uintptr_t)tb_ptr;
+-                ffi_call(cif, func, stack, call_slots);
++                if (!call_directly(cif, func, stack)) {
++                    ffi_call(cif, func, stack, call_slots);
++                }
+             }
+ 
+             switch (len) {

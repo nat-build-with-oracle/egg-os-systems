@@ -1,0 +1,107 @@
+What the chip and the firmware know about a start, for QEMU 11.2.0 as ../../flow-os-pi/tools/qemu.patch leaves it. After what the firmware's author has written, not after a board:
+RSTS says who made the last reset, the firmware reads it first and keeps the value (mailbox tag 0x00040011). And the supply can be made weak from outside:
+qom-set /machine/soc/peripherals/property weak true. SPDX-License-Identifier: GPL-2.0-or-later, as the files it changes.
+
+--- a/hw/misc/bcm2835_powermgt.c
++++ b/hw/misc/bcm2835_powermgt.c
+@@ -34,6 +34,7 @@
+     if ((s->rsts & 0xfff) == V_RSTS_POWEROFF) {
+         qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+     } else {
++        s->bites = true;
+         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+     }
+ }
+@@ -165,7 +166,15 @@
+ 
+     /* https://elinux.org/BCM2835_registers#PM */
+     s->rstc = 0x00000102;
+-    s->rsts = 0x00001000;
++    /*
++     * Reading RSTS takes its bits away, and the firmware is the first to read
++     * it. It keeps the value for whoever asks (bcm2835_property.c). Bit 12: had
++     * a power-on reset, bit 5: had a watchdog full reset.
++     * https://github.com/raspberrypi/linux/issues/932
++     */
++    s->had = s->bites ? 0x20 : 0x1000;
++    s->bites = false;
++    s->rsts = 0;
+     s->wdog = 0x00000000;
+     timer_del(s->wdog_timer);
+ }
+--- a/hw/misc/bcm2835_property.c
++++ b/hw/misc/bcm2835_property.c
+@@ -8,6 +8,7 @@
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
+ #include "hw/misc/bcm2835_property.h"
++#include "hw/misc/bcm2835_powermgt.h"
+ #include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "hw/core/irq.h"
+@@ -332,7 +333,22 @@
+             break;
+ 
+         case RPI_FWREQ_GET_THROTTLED:
+-            stl_le_phys(&s->dma_as, value + 12, 0);
++        {
++            /* Bit 0: the supply is weak, bit 16: it was. The question says what may be forgotten */
++            uint32_t forget = ldl_le_phys(&s->dma_as, value + 12);
++
++            stl_le_phys(&s->dma_as, value + 12, s->weak | s->was_weak << 16);
++            if (forget & 1) {
++                s->was_weak = s->weak;
++            }
++            resplen = 4;
++            break;
++        }
++
++        case 0x00040011:
++            /* https://github.com/raspberrypi/firmware/issues/877 */
++            stl_le_phys(&s->dma_as, value + 12, BCM2835_POWERMGT(
++                object_resolve_path_type("", TYPE_BCM2835_POWERMGT, NULL))->had);
+             resplen = 4;
+             break;
+ 
+@@ -540,10 +556,20 @@
+     }
+ };
+ 
++static void bcm2835_property_set_weak(Object *obj, bool weak, Error **errp)
++{
++    BCM2835PropertyState *s = BCM2835_PROPERTY(obj);
++
++    s->weak = weak;
++    s->was_weak |= weak;
++}
++
+ static void bcm2835_property_init(Object *obj)
+ {
+     BCM2835PropertyState *s = BCM2835_PROPERTY(obj);
+ 
++    object_property_add_bool(obj, "weak", NULL, bcm2835_property_set_weak);
++
+     memory_region_init_io(&s->iomem, OBJECT(s), &bcm2835_property_ops, s,
+                           TYPE_BCM2835_PROPERTY, 0x10);
+ 
+--- a/include/hw/misc/bcm2835_powermgt.h
++++ b/include/hw/misc/bcm2835_powermgt.h
+@@ -25,6 +25,8 @@
+     uint32_t rstc;
+     uint32_t rsts;
+     uint32_t wdog;
++    uint32_t had;     /* RSTS after the last reset, as the firmware has read it */
++    bool bites;       /* the next reset comes from the watchdog */
+     QEMUTimer *wdog_timer;
+ };
+ 
+--- a/include/hw/misc/bcm2835_property.h
++++ b/include/hw/misc/bcm2835_property.h
+@@ -35,6 +35,7 @@
+     uint32_t addr;
+     char *command_line;
+     bool pending;
++    bool weak, was_weak;       /* the supply: now, and since it was last asked */
+     bool wait_for_monitor;
+     QEMUTimer *monitor;
+ };

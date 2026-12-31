@@ -1,0 +1,91 @@
+For a Pi whose network comes and goes. On top of the patches of rpi-vnc-baremetal.
+
+- While the network is away for more than 3 seconds, the address goes at once, and not only when the network is back. Until now the old one counted for up
+  to a second after that: it stood on the monitor, a connection began with it, and was cut when DHCP asked again.
+- wpa_supplicant passes over a network whose ciphers we do not have, or that requires protected management frames, and says nothing. The status says it.
+- A network that never let us in was reported as a wrong password from the fourth time on. The status tells the two apart, how loud a network is before we
+  are in it, and how many others are heard.
+
+diff --git a/addon/wlan/hostap/wpa_supplicant/main_circle.cpp b/addon/wlan/hostap/wpa_supplicant/main_circle.cpp
+--- a/addon/wlan/hostap/wpa_supplicant/main_circle.cpp
++++ b/addon/wlan/hostap/wpa_supplicant/main_circle.cpp
+@@ -38,9 +38,18 @@
+ 	return global->ifaces->wpa_state == WPA_COMPLETED;
+ }
+ 
+-// What a status line wants to know: the state in words, and if it has a network, on which frequency (MHz) and how loud (dBm).
+-// failures: how often in a row the network has refused the password. seen: there is a network with this name.
+-// wpa2: and one of this name has WPA2 with a password
++// How many networks have been heard lately, with any name
++int wpa_supplicant_heard (void)
++{
++	return global == NULL || global->ifaces == NULL ? 0 : (int) global->ifaces->num_bss;
++}
++
++// What a status line wants to know: the state in words, and if it has a network, on which frequency (MHz) and how loud (dBm). Without one:
++// how loud the loudest of this name is.
++// failures: how often in a row the network has refused the password. Negative: how often in a row it did not even get as far as the password.
++// seen: there is a network with this name.
++// wpa2: 1, and one of this name has WPA2 with a password. -1: but with ciphers that we do not have. -2: but it requires protected management frames,
++// which we do not have either. wpa_supplicant passes over such a network and says nothing: see wpa_supplicant_ssid_bss_match()
+ const char *wpa_supplicant_status (int *freq, int *level, int *failures, int *seen, int *wpa2)
+ {
+ 	*freq = *level = *failures = *seen = *wpa2 = 0;
+@@ -59,7 +68,11 @@
+ 	    && wpa_s->conf->ssid != NULL)
+ 	{
+ 		struct wpa_ssid *ssid = wpa_s->conf->ssid;
+-		*failures = ssid->auth_failures;
++
++		// From the fourth failure in a row on, wpas_connection_failed() counts each of them here, too. More than those: the password was refused
++		const unsigned tries = wpa_s->consecutive_conn_failures;
++		*failures =   ssid->auth_failures > (tries > 3 ? tries - 3 : 0)
++			    ? (int) ssid->auth_failures : -(int) tries;
+ 
+ 		struct wpa_bss *bss;
+ 		dl_list_for_each (bss, &wpa_s->bss, struct wpa_bss, list)
+@@ -68,13 +81,19 @@
+ 			    && os_memcmp (bss->ssid, ssid->ssid, bss->ssid_len) == 0)
+ 			{
+ 				*seen = 1;
++				if (   wpa_s->current_bss == NULL
++				    && (*level == 0 || bss->level > *level))
++					*level = bss->level;
+ 
+ 				struct wpa_ie_data data;
+ 				const u8 *rsn = wpa_bss_get_ie (bss, WLAN_EID_RSN);
+ 				if (   rsn != NULL
+ 				    && wpa_parse_wpa_ie (rsn, 2 + rsn[1], &data) == 0
+-				    && (data.key_mgmt & WPA_KEY_MGMT_PSK))
+-					*wpa2 = 1;
++				    && (data.key_mgmt & WPA_KEY_MGMT_PSK)
++				    && *wpa2 != 1)
++					*wpa2 =   !(data.pairwise_cipher & ssid->pairwise_cipher)
++						|| !(data.group_cipher & ssid->group_cipher) ? -1
++						: data.capabilities & WPA_CAPABILITY_MFPR ? -2 : 1;
+ 			}
+ 		}
+ 	}
+diff --git a/lib/net/dhcpclient.cpp b/lib/net/dhcpclient.cpp
+--- a/lib/net/dhcpclient.cpp
++++ b/lib/net/dhcpclient.cpp
+@@ -176,16 +176,12 @@
+ 
+ 			CScheduler::Get ()->Sleep (1);
+ 
+-			// after a while without a cable it may be another network
+-			if (!m_pNetSubSystem->GetNetDeviceLayer ()->IsRunning ())
+-			{
+-				nSecondsDown++;
+-			}
+-			else if (nSecondsDown < 3)
++			// after a while it may be another network, and meanwhile nobody reaches us at this address
++			if (m_pNetSubSystem->GetNetDeviceLayer ()->IsRunning ())
+ 			{
+ 				nSecondsDown = 0;
+ 			}
+-			else
++			else if (++nSecondsDown >= 3)
+ 			{
+ 				HaltNetwork ();
+ 				goto InitState;

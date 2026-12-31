@@ -1,0 +1,1 @@
+console=ttyS0,115200 8250.nr_uarts=1 fbcon=map:1 panic=5 cgroup_enable=memory bcm2708_fb.fbwidth=1280 bcm2708_fb.fbheight=720 bcm2708_fb.fbdepth=32 bcm2708_fb.fbswap=1 vt.global_cursor_default=0 quiet coherent_pool=1M mem=446M printk.devkmsg=on rootfstype=ramfs

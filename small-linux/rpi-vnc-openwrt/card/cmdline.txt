@@ -1,0 +1,23 @@
+# What the firmware tells Linux. On the card it is one line, without these comments: see tools/make-image.sh.
+
+# The serial port has the log and a shell. The monitor has nothing of Linux: its text screens go to a monitor that does not exist (1; ours is 0)
+console=serial0,115200
+quiet
+fbcon=map:1
+
+# Our system on the second partition. It is packed and can only be read: Linux has no way to write to it
+root=PARTUUID=@DISK@-02
+rootfstype=squashfs
+rootwait
+
+# First the kitten, then OpenWrt
+init=/usr/lib/catlab/first
+
+# When Linux itself fails, it starts again after 5 seconds
+panic=5
+
+# A keyboard is for the other computer: no key combination may stop this one
+sysctl.kernel.sysrq=0
+
+# IPv4 only: nobody can reach what is not there
+ipv6.disable=1

@@ -1,0 +1,11 @@
+# Drivers of the official touch displays that OpenWrt does not compile: the files of Raspberry Pi's own Linux 6.12, with their checksums.
+# "./build drivers" fetches them from there and compiles them for the kernel of the card.
+#
+# The touch of the first Touch Display, whose picture comes from the firmware
+a4846ca0a31eb2872bc9fcf104479664427e78d602154804df786445ac0c5c3a  input/touchscreen/raspberrypi-ts.c
+# Touch Display 2: its picture, its power and light, its touch
+dbc004c3eb11bf2c2b6f1b8ae7846786361441b071752fdadb57dcca39e0f2a3  gpu/drm/panel/panel-ilitek-ili9881c.c
+5bf6084f83d50befa952ecc08862d71ac633b79e09c9897ca8523e8f9def0a1e  regulator/rpi-panel-v2-regulator.c
+37f2e4ccde0bb039165333a1fc86df801f1caf8e89c0f9490f4b9c6c94aaf9aa  input/touchscreen/goodix.c
+85344fc53ade364f9ed0251e8507488048d39768b35f0019995eb2cf786d368f  input/touchscreen/goodix.h
+199ff1024d0821dc53fd6356d87973fa884f6b0c72f968efd6ff655e9ae8ba34  input/touchscreen/goodix_fwupload.c

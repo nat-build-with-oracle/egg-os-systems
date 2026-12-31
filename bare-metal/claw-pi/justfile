@@ -1,0 +1,38 @@
+# claw-pi: speak to a Pi without Linux, and an agent on another computer answers on its monitor. Every recipe is a line around the programs here
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# the programs on the computer of the bridge: false ears, a false herdr, a false Home Assistant, no Pi
+test:
+    ./test/bridge.py
+    ./test/herdr-view.py
+    ./test/rtc-door.py
+    ./test/say.py
+
+# the bridge for a Pi: --ears NAME=ADDRESS --command COMMAND --only ADDRESS --lan
+bridge *options:
+    ./tools/bridge.py "$@"
+
+# Flow OS with the terminal beside the orb
+build *steps:
+    ./build "$@"
+
+# the words of the shader for the graphics chip, once: src/orb3d-code.h. Only on white, it needs docker
+shader:
+    ./shader/make.sh
+
+# the graphics chip on any computer: a chip made of memory runs our lists, words and driver, and the pictures are compared
+chip *parts:
+    ./test/chip.sh "$@"
+
+# the image in an emulated Pi: new, power on, view, ...
+run *what:
+    ./run "$@"
+
+# question, answer, mute and what can go wrong, in the emulator. EARS=MODEL in front of it; first: build
+prove *parts:
+    ./prove "$@"

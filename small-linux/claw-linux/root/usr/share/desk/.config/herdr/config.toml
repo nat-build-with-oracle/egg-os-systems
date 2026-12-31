@@ -1,0 +1,23 @@
+onboarding = false
+
+[terminal]
+default_shell = "/bin/sh"
+
+# There is no way to the internet from here
+[update]
+version_check = false
+manifest_check = false
+
+[theme]
+name = "catppuccin"
+
+[ui]
+sidebar_start_collapsed = true
+sidebar_collapsed_mode = "hidden"
+hide_tab_bar_when_single_tab = true
+
+[ui.sound]
+enabled = false
+
+[advanced]
+scrollback_limit_bytes = 1000000

@@ -1,0 +1,860 @@
+Cat Lab OS uses a USB network adapter with a cable, if there is one at the start, and otherwise the Wi-Fi. On top of join.patch, card.patch and
+run.patch.
+And the account of a Mac whose key has 4096 bits: the login took 2048 at most. And its screen: all monitors in one, up to 12288x4096.
+"display" in vnc.txt: one of these monitors alone; Ctrl+Alt+N goes to the next. The Pi asks the server for that part only.
+
+diff -ru -x air.c -x air.h a/card/vnc.txt b/card/vnc.txt
+--- a/card/vnc.txt
++++ b/card/vnc.txt
+@@ -19,6 +19,9 @@
+ # yes: only show the screen. no: a keyboard and mouse on this Pi control that computer.
+ view_only = no
+ 
++# A USB network adapter with a cable (Realtek RTL8152, RTL8153, RTL8156 and others that speak CDC Ethernet) needs nothing here:
++# if it is plugged in at the start, this Pi uses the cable, and no Wi-Fi.
++
+ # Wi-Fi: with a stick at the USB port (chip RT3070, USB 148f:3070) if one is plugged in at the start, and otherwise with the chip of this Pi.
+ # All three lines: the name of the network, exactly as it is written; its password; and your country in two letters, like TH, DE or US,
+ # because each country has its own radio rules. 2.4 GHz, WPA2 with a password. Whoever has this SD card can read the password.
+@@ -36,6 +39,11 @@
+ # Empty: the monitor's own choice, at most 1920x1080. Or like 1280x720.
+ resolution =
+ 
++# Another computer with several monitors sends all of them as one wide picture. Show only a part of it: WIDTHxHEIGHT+LEFT+TOP, in its pixels.
++# Several, with commas: Ctrl+Alt+N on the keyboard of this Pi goes from one to the next, and then to all together. The first one comes at the start.
++# Empty: all. Like: 1920x1080+0+0, 2560x1440+1920+0
++display =
++
+ # For a monitor that stands on its side or upside down: turn the picture to the right by 90, 180 or 270 degrees.
+ # Empty: only a monitor that is higher than wide is turned, by 90.
+ rotate =
+diff -ru -x air.c -x air.h a/run b/run
+--- a/run
++++ b/run
+@@ -5,6 +5,8 @@
+     hub       a hub with keyboard, tablet and the stick (this one, if nothing is said)
+     alone     only the stick       none      a hub with keyboard and tablet, and no stick       stranger  the same with a USB device that we do not know
+     wrong     only that one
++    cable     only a USB network adapter with a cable       both      a hub with keyboard, tablet, the stick and the adapter
++  run cable out | in       pull the network cable, or plug it in;   run adapter out | in     the same with the adapter
+   run stick out | in       pull the stick, or plug it in (into the hub, or alone)
+   run stick NAME[=VALUE]   its access point: up=off, ssid=, passphrase=; or to read: online, refused, program, tx-frames
+   run wifi ...             the same for the access point that the chip on the board sees
+@@ -23,7 +25,7 @@
+   run view --window        the same in a window on this computer's desktop (needs remote-viewer)
+   run server stop | start [WxH] | freeze | thaw
+   run server picture N | clock | desktop      what the test computer shows; desktop: windows to try keyboard and mouse in
+-  run server password WORD | account NAME WORD      it wants a password now, or an account like a Mac
++  run server password WORD | account NAME WORD [4096]  it wants a password now, or an account like a Mac
+   run server hostile | flood | flap           one that tries to break the viewer; flap: hangs up after every first picture
+   run server silent                           it wants a password, and never says whether it is right
+   run server size                             a screen that becomes smaller while it is shown
+@@ -157,7 +159,7 @@
+         at = how.index("--only")
+         only = how[at + 1] if how[at + 1:] else sys.exit(__doc__)
+         how = how[:at] + how[at + 2:]
+-    port, how = (how[0], how[1:]) if how[:1] and how[0] in ("hub", "alone", "none", "stranger", "wrong") else ("hub", how)
++    port, how = (how[0], how[1:]) if how[:1] and how[0] in ("hub", "alone", "none", "stranger", "wrong", "cable", "both") else ("hub", how)
+     board = "pi3a"
+     monitor = how[0] if how else "1280x720"
+     if len(how) > 1 or not re.fullmatch(r"\d{3,4}x\d{3,4}", monitor):
+@@ -206,7 +208,7 @@
+     new(*how)
+     start = power_on()
+     print("power on; for a link to watch it: run view", flush=True)
+-    guest, said = wait_for(lambda: re.findall(r"\[ *([\d.]+)\] on the monitor: (.*\| 10\.0\.[23]\.15.*)", serial()), 90, "address")[0]
++    guest, said = wait_for(lambda: re.findall(r"\[ *([\d.]+)\] on the monitor: (.*\| 10\.0\.[234]\.15.*)", serial()), 90, "address")[0]
+     print(f"on the Pi's monitor {time.time() - start:.1f} s after power-on ({guest} s on the Pi's clock): {said}")
+ 
+ 
+@@ -240,7 +242,7 @@
+         start("1280x720", "-SecurityTypes", "VncAuth", "-PasswordFile", "/tmp/password")
+     elif what == "account":
+         start("1280x720", "-rfbport", "5902", "-interface", "127.0.0.1")
+-        inside("sh", "-c", 'exec /usr/bin/python3 -I /lab/tools/accountserver.py "$@" > /pi/account.log 2>&1', "sh", *rest[:2], detach=True)
++        inside("sh", "-c", 'exec /usr/bin/python3 -I /lab/tools/accountserver.py "$@" > /pi/account.log 2>&1', "sh", *rest[:3], detach=True)
+     elif what in ("4k", "broken"):
+         python("largeserver", what)
+     elif what in ("hostile", "flood", "flap", "silent"):
+@@ -425,7 +427,13 @@
+     elif what == "log": print("\n".join(l for l in serial().splitlines() if not rest or rest[0].lower() in l.lower()))
+     elif what == "view": view(*rest)
+     elif what == "server" and rest: server(*rest)
+-    elif what == "cable" and rest in (["out"], ["in"]): qmp("set_link", name="cable", up=rest == ["in"])
++    elif what == "cable" and rest in (["out"], ["in"]): qmp("set_link", name="wire", up=rest == ["in"])
++    elif what == "adapter" and rest == ["out"]: qmp("device_del", id="adapter")
++    elif what == "adapter" and rest == ["in"]:
++        try: qmp("netdev_add", type="tap", id="wire", ifname="tap2", script="no", downscript="no")
++        except SystemExit: pass                          # it is there already
++        port = {"cable": "1"}.get((RUN / "stick").read_text(), "1.4")
++        qmp("device_add", driver="usb-net", id="adapter", netdev="wire", mac="00:00:5e:00:53:0a", bus="usb-bus.0", port=port)
+     elif what == "unplug" and rest and rest[0] in USB: qmp("device_del", id=rest[0])
+     elif what == "plug" and rest and rest[0] in USB: qmp("device_add", driver=USB[rest[0]][0], id=rest[0], bus="xhci.0" if BOARD == "pi4" else "usb-bus.0", port=USB[rest[0]][1])
+     elif what == "wifi" and rest == ["state"]: print(*(qmp("qom-get", path=WLAN, property=p) or "-" for p in ("state", "refused", "fault")), sep="; ")
+diff -ru -x air.c -x air.h a/src/core/auth.c b/src/core/auth.c
+--- a/src/core/auth.c
++++ b/src/core/auth.c
+@@ -236,7 +236,7 @@
+     }
+ }
+ 
+-bool power_mod(uint8_t *result, const uint8_t *base, const uint8_t *exponent, const uint8_t *modulus, size_t size)
++static bool power(uint8_t *result, const uint8_t *base, const uint8_t *exponent, size_t length, const uint8_t *modulus, size_t size)
+ {
+     struct modulus m = { .words = (size + 7) / 8 };
+     uint64_t a[WORDS], b[WORDS], others = 0;
+@@ -250,7 +250,7 @@
+ 
+     to_montgomery(a, (const uint8_t[]){ 1 }, 1, &m);
+     to_montgomery(b, base, size, &m);
+-    for (size_t i = 0; i < size * 8; i++) {                    // Montgomery's ladder: b is always a * base
++    for (size_t i = 0; i < length * 8; i++) {                  // Montgomery's ladder: b is always a * base
+         uint64_t one = bit(exponent, i);
+         swap(one, a, b, m.words);
+         multiply(b, a, b, &m);
+@@ -264,6 +264,11 @@
+     return true;
+ }
+ 
++bool power_mod(uint8_t *result, const uint8_t *base, const uint8_t *exponent, const uint8_t *modulus, size_t size)
++{
++    return power(result, base, exponent, size, modulus, size);
++}
++
+ // ---- the two ways to log in
+ 
+ // Each runs twice, the second time with nothing secret. It takes the same steps, so it overwrites all that the first run has left
+@@ -320,7 +325,11 @@
+     if (size < 64 || size > SIZE || !has_512_bits(prime, size)) return false;
+     memcpy(number + size - 2, generator, 2);
+     if (!in_range(number, prime, size) || !in_range(server_key, prime, size)) return false;
+-    if (!power_mod(public_key, number, secret, prime, size) || !power_mod(number, server_key, secret, prime, size)) return false;
++    // With 4096 bits, all of them as the exponent would keep a Pi 3 busy for many seconds, and its watchdog waits 15. 512 random bits are more
++    // than the 325 that RFC 7919 asks for with such a prime.
++    size_t length = size > 256 ? 64 : size;
++    const uint8_t *exponent = secret + size - length;
++    if (!power(public_key, number, exponent, length, prime, size) || !power(number, server_key, exponent, length, prime, size)) return false;
+     md5(number, size, key);
+ 
+     memcpy(number, secret, size);
+diff -ru -x air.c -x air.h a/src/core/core.h b/src/core/core.h
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -22,6 +22,7 @@
+     uint8_t address[4], mask[4], gateway[4], dns[4];       // gateway and dns: 0.0.0.0 when they are not given
+     int width, height;              // of the monitor; 0: its own choice
+     int rotate;                     // the picture on it is turned to the right by 0, 90, 180 or 270 degrees; -1: by 90 if it is higher than wide
++    struct rect display[8];         // parts of the remote screen, each of which can fill the monitor; the first one with w = 0 ends them
+     char keyboard[64];              // "us", or two of them like "us,th"
+     bool desktop;                   // the desktop stays until somebody asks for the picture
+ #ifdef WIFI                         // the program for a Pi without a network port. Its other core files are the same
+@@ -68,6 +69,7 @@
+     int w, h;                       // of the remote screen
+     uint32_t *px;
+     char name[80];                  // what the server calls itself: printable, cut when it is long
++    struct rect only;               // the host wants this part and no other; w = 0: all
+     bool ready;                     // logged in: keys and the mouse may be sent
+     bool refused;                   // it wanted a password, and there was none or it was wrong: do not try again at once
+     bool answered;                  // ... and it said so itself: that is no server that only fell silent
+@@ -90,7 +92,7 @@
+ // ---- scale.c: the remote picture in the size of the monitor
+ 
+ struct axis { int src, dst, taps; int *first; uint8_t *weight; };
+-struct scale { int sw, sh, dw, dh, left, top; struct axis x, y; uint32_t *row; };                  // left, top: of the picture on the monitor
++struct scale { int sw, sh, stride, dw, dh, left, top; struct axis x, y; uint32_t *row; };                  // left, top: of the picture on the monitor
+ bool scale_init(struct scale *s, int sw, int sh, int monitor_w, int monitor_h);                    // false: no memory. *s starts as all 0
+ void scale_free(struct scale *s);
+ // Draws what the source rectangle changes into px, a monitor of monitor_w pixels in each row. Says where that is on the monitor.
+@@ -141,6 +143,7 @@
+ #define KEYBOARDS 4
+ struct keys {
+     void (*key)(void *ctx, uint32_t keysym, bool down);
++    void (*display)(void *ctx);                            // Ctrl+Alt+N; NULL: it is a key like any other
+     void (*stats)(void *ctx);                              // Ctrl+Alt+S; it is not sent as a key
+     void (*desk)(void *ctx);                               // Ctrl+Alt+D, the same; all keys have been let go before
+     void *ctx;
+diff -ru -x air.c -x air.h a/src/core/desk.c b/src/core/desk.c
+--- a/src/core/desk.c
++++ b/src/core/desk.c
+@@ -74,7 +74,7 @@
+ static bool wireless(const struct desk *d) { return d->wireless; }
+ static bool online(const struct desk *d) { return d->online; }
+ #elif defined WIFI
+-static bool wireless(const struct desk *d) { (void)d; return true; }
++static bool wireless(const struct desk *d) { return strcmp(d->network, THE_CABLE); }
+ static bool online(const struct desk *d) { return *d->network && d->wifi == WIFI_JOINED; }
+ #else
+ static bool wireless(const struct desk *d) { (void)d; return false; }
+@@ -175,6 +175,8 @@
+     [WIFI_NO_ANSWER] = "Is it near enough? Does the router let only certain devices in?",
+     [WIFI_STICK_OUT] = "Put it back, or start this Pi without it",
+     [WIFI_STICK_DEAD] = "Take it out and put it back, or start this Pi without it",
++    [WIFI_NO_CABLE] = "Plug it into the adapter and into the router",
++    [WIFI_ADAPTER_OUT] = "Put it back, or start this Pi without it",
+ };
+ #endif
+ 
+@@ -194,7 +196,7 @@
+             add(p, "Something is wrong with vnc.txt. The window \"Remote screen\" says what");
+         }
+         else if (!*d->network) add(p, "Fill in wifi, wifi_password and wifi_country in vnc.txt on the SD card");
+-        else add(p, "%s", d->network);
++        else add(p, "%s", wireless(d) ? d->network : "Through a USB network adapter");
+         if (*d->network && hints[d->wifi]) add(p, "%s", hints[d->wifi]);
+         if (!online(d)) break;
+ #else
+diff -ru -x air.c -x air.h a/src/core/desktop.h b/src/core/desktop.h
+--- a/src/core/desktop.h
++++ b/src/core/desktop.h
+@@ -62,8 +62,9 @@
+ 
+ // ---- the words while there is no picture: waiting.c makes them, or the program itself
+ 
++#define THE_CABLE "network cable"      // in place of the name of a Wi-Fi: a USB network adapter is used, and WIFI_JOINED means that its cable is in
+ enum wifi { WIFI_STARTS, WIFI_NO_FILES, WIFI_NO_CHIP, WIFI_LOOKS, WIFI_NOT_THERE, WIFI_NOT_WPA2, WIFI_JOINS, WIFI_REFUSED,
+-            WIFI_NO_ANSWER, WIFI_STICK_OUT, WIFI_STICK_DEAD, WIFI_JOINED };       // we use a Wi-Fi stick, and somebody has pulled it out; or it answers no more
++            WIFI_NO_ANSWER, WIFI_STICK_OUT, WIFI_STICK_DEAD, WIFI_NO_CABLE, WIFI_ADAPTER_OUT, WIFI_JOINED };       // we use a Wi-Fi stick, and somebody has pulled it out; or it answers no more
+ #define CARD_SILENT "This Pi cannot read its SD card"      // settings.error, when that is the reason and not the file
+ #define WAITING_LINES 5
+ enum trouble { NO_TROUBLE, AGAIN, STUCK };                 // it did not work, but we try again; or it needs somebody's help
+diff -ru -x air.c -x air.h a/src/core/keys.c b/src/core/keys.c
+--- a/src/core/keys.c
++++ b/src/core/keys.c
+@@ -8,6 +8,7 @@
+ #define TOO_MANY_KEYS 0x01                                     // usages of HID page 7
+ #define KEY_S 0x16
+ #define KEY_D 0x07
++#define KEY_N 0x11
+ #define LEFT_CTRL 0xe0                                         // the first of the eight modifiers
+ #define WAIT 400                                               // ms until a key repeats, and then for each time
+ #define AGAIN 40
+@@ -29,7 +30,7 @@
+     const struct keymap *first = named(layout, comma ? (size_t)(comma - layout) : strlen(layout));
+     const struct keymap *second = comma ? named(comma + 1, strlen(comma + 1)) : NULL;
+     if (!first || (comma && !second)) return false;
+-    *k = (struct keys){ .key = k->key, .stats = k->stats, .desk = k->desk, .ctx = k->ctx, .map = { first, second }, .num = true };
++    *k = (struct keys){ .key = k->key, .stats = k->stats, .desk = k->desk, .display = k->display, .ctx = k->ctx, .map = { first, second }, .num = true };
+     return true;
+ }
+ 
+@@ -93,6 +94,8 @@
+     } else if (usage == KEY_D && on & CTRL && on & ALT) {
+         keys_let_go(k);
+         k->desk(k->ctx);
++    } else if (usage == KEY_N && on & CTRL && on & ALT && k->display) {
++        k->display(k->ctx);
+     } else if (k->map[1] && ((is == SHIFT && on & ALT) || (is == ALT && on & SHIFT))) {
+         k->group ^= 1;
+     } else if (keysym && (is || !k->early)) {                  // too early: this finger does nothing until it has been up
+diff -ru -x air.c -x air.h a/src/core/rfb.c b/src/core/rfb.c
+--- a/src/core/rfb.c
++++ b/src/core/rfb.c
+@@ -130,7 +130,7 @@
+     uint8_t head[4];                                           // the generator, and the length of the other numbers
+     if (!get(r, head, 4)) return false;
+     size_t size = get16(head + 2);
+-    if (size < 64 || size > 256) return fail(r, STRANGE "its key has %zu bytes", size);            // a Mac: 128
++    if (size < 64 || size > 512) return fail(r, STRANGE "its key has %zu bytes", size);            // a Mac: 128, or 512
+     uint8_t *login = malloc(128 + 4 * size);
+     if (!login) return fail(r, "There is not enough memory to log in");
+     uint8_t *public_key = login + 128, *prime = public_key + size, *server_key = prime + size, *secret = server_key + size;
+@@ -247,6 +247,8 @@
+     return fail(r, "It sends a kind of picture that we did not ask for (%d)", kind);
+ }
+ 
++static struct rect wanted(const struct rfb *r) { return r->only.w ? r->only : (struct rect){ 0, 0, r->w, r->h }; }
++
+ static bool update(struct rfb *r)
+ {
+     uint8_t head[12];
+@@ -263,7 +265,7 @@
+             only_changes = false;
+         }
+     }
+-    if (!rfb_ask(r, only_changes, (struct rect){ 0, 0, r->w, r->h })) return false;
++    if (!rfb_ask(r, only_changes, wanted(r))) return false;
+     r->host->updated(r->host->ctx);
+     return true;
+ }
+@@ -293,7 +295,7 @@
+     r->zrle = zrle_new();
+     if (!r->zrle) return fail(r, "There is not enough memory for its pictures");
+     r->ready = put(r, format, sizeof format) && put(r, encodings, sizeof encodings);
+-    return rfb_ask(r, false, (struct rect){ 0, 0, r->w, r->h });
++    return rfb_ask(r, false, wanted(r));
+ }
+ 
+ bool rfb_start(struct rfb *r, const struct rfb_host *host, const char *user, const char *password)
+diff -ru -x air.c -x air.h a/src/core/scale.c b/src/core/scale.c
+--- a/src/core/scale.c
++++ b/src/core/scale.c
+@@ -62,7 +62,7 @@
+     else dw = (int64_t)sw * dh / sh;
+     if (dw < 1) dw = 1;
+     if (dh < 1) dh = 1;
+-    *s = (struct scale){ .sw = sw, .sh = sh, .dw = dw, .dh = dh, .left = (monitor_w - dw) / 2, .top = (monitor_h - dh) / 2 };
++    *s = (struct scale){ .sw = sw, .sh = sh, .stride = sw, .dw = dw, .dh = dh, .left = (monitor_w - dw) / 2, .top = (monitor_h - dh) / 2 };
+     s->row = calloc(((size_t)sw + 3) * 2, sizeof *s->row);     // two rows; a group may reach 3 pixels over the end, with weight 0
+     if (s->row && axis_init(&s->x, sw, dw) && axis_init(&s->y, sh, dh)) return true;
+     scale_free(s);
+@@ -214,7 +214,7 @@
+     if (!clip(&r.x, &r.w, s->sw) || !clip(&r.y, &r.h, s->sh)) return (struct rect){ 0 };
+     px += (size_t)s->top * monitor_w + s->left;
+     if (s->sw == s->dw && s->sh == s->dh) {
+-        for (int y = r.y; y < r.y + r.h; y++) copy(px + (size_t)y * monitor_w + r.x, src + (size_t)y * s->sw + r.x, r.w);
++        for (int y = r.y; y < r.y + r.h; y++) copy(px + (size_t)y * monitor_w + r.x, src + (size_t)y * s->stride + r.x, r.w);
+         return (struct rect){ s->left + r.x, s->top + r.y, r.w, r.h };
+     }
+     const int x0 = begins(&s->x, r.x - s->x.taps + 1), x1 = begins(&s->x, r.x + r.w);
+@@ -224,7 +224,7 @@
+     for (int y = y0; y < y1; y += 2) {                         // two rows at a time, which need the same tables
+         for (int i = 0; i < 2; i++) {
+             const int at = y + i < y1 ? y + i : y;             // the last one may be alone, and is drawn twice
+-            mix_rows(row[i] + from, src + (size_t)s->y.first[at] * s->sw + from, s->sw, weights(&s->y, at), s->y.taps, n);
++            mix_rows(row[i] + from, src + (size_t)s->y.first[at] * s->stride + from, s->stride, weights(&s->y, at), s->y.taps, n);
+             to[i] = px + (size_t)at * monitor_w;
+         }
+         mix_columns(to, row, &s->x, x0, x1);
+diff -ru -x air.c -x air.h a/src/core/settings.c b/src/core/settings.c
+--- a/src/core/settings.c
++++ b/src/core/settings.c
+@@ -125,6 +125,30 @@
+         l->s->width = w, l->s->height = h;
+ }
+ 
++static void displays(const struct line *l)                     // 5120x2880+1440+741, 3456x2234+6560+820
++{
++    const char *s = l->value;
++    struct rect all[sizeof l->s->display / sizeof *l->s->display] = { 0 };
++    if (!*s) return;
++    for (size_t i = 0;; i++, s++) {
++        struct rect r;
++        while (*s == ' ' || *s == '\t') s++;
++        if (!digits(&s, 16384, &r.w) || *s++ != 'x' || !digits(&s, 16384, &r.h) || *s++ != '+' ||
++            !digits(&s, 16384, &r.x) || *s++ != '+' || !digits(&s, 16384, &r.y) || !r.w || !r.h) break;
++        while (*s == ' ' || *s == '\t') s++;
++        if (*s && *s != ',') break;
++        if (i == sizeof all / sizeof *all) {
++            wrong(l->s, l->number, "display takes 8 parts at most");
++            return;
++        }
++        all[i] = r;
++        if (*s) continue;
++        memcpy(l->s->display, all, sizeof all);
++        return;
++    }
++    wrong(l->s, l->number, "display is like 1920x1080+0+0, with commas between several");
++}
++
+ static void rotate(const struct line *l)
+ {
+     int degrees;
+@@ -168,6 +192,7 @@
+     else if (is(l, "dns")) address(l, s->dns);
+     else if (is(l, "resolution")) resolution(l);
+     else if (is(l, "rotate")) rotate(l);
++    else if (is(l, "display")) displays(l);
+     else if (is(l, "keyboard")) words(l, s->keyboard, sizeof s->keyboard);
+     else if (is(l, "stats")) yes_or_no(l, &s->stats);
+     else if (is(l, "desktop")) yes_or_no(l, &s->desktop);
+diff -ru -x air.c -x air.h a/src/core/waiting.c b/src/core/waiting.c
+--- a/src/core/waiting.c
++++ b/src/core/waiting.c
+@@ -17,8 +17,10 @@
+         [WIFI_JOINS] = "Joining the Wi-Fi network", [WIFI_REFUSED] = "The Wi-Fi network refuses this Pi",
+         [WIFI_NO_ANSWER] = "The Wi-Fi network does not let us in",
+         [WIFI_STICK_OUT] = "The Wi-Fi stick was pulled out", [WIFI_STICK_DEAD] = "The Wi-Fi stick does not answer",
++        [WIFI_NO_CABLE] = "The network cable is out", [WIFI_ADAPTER_OUT] = "The network adapter was pulled out",
+         [WIFI_JOINED] = "In the Wi-Fi network",
+     };
++    if (now == WIFI_JOINED && !strcmp(network, THE_CABLE)) return "The cable is in";
+     return *network ? all[now] : "The Wi-Fi is not set up yet";
+ }
+ 
+@@ -41,11 +43,13 @@
+                              "This Pi tries it again and again", AGAIN },
+         [WIFI_STICK_OUT] = { "Plug it in again, or start this Pi without it: then it uses its own Wi-Fi", "", AGAIN },
+         [WIFI_STICK_DEAD] = { "Pull it out and plug it in again, or start this Pi without it: then it uses its own Wi-Fi", "", AGAIN },
++        [WIFI_NO_CABLE] = { "Plug it into the USB network adapter and into the router", "", AGAIN },
++        [WIFI_ADAPTER_OUT] = { "Plug it in again, or start this Pi without it: then it uses the Wi-Fi", "", AGAIN },
+     };
+     w->title = wifi_title(s->wifi, now->wifi);
+     if (!*s->wifi) {
+         w->trouble = STUCK;
+-        add(w, "Put the SD card into a computer and open vnc.txt. Fill in wifi, wifi_password and wifi_country, save, and start again");
++        add(w, "Put the SD card into a computer and open vnc.txt. Fill in wifi, wifi_password and wifi_country, save, and start again. Or plug in a USB network adapter with a cable");
+         return true;
+     }
+     if (now->wifi == WIFI_JOINED) return false;
+diff -ru -x air.c -x air.h a/src/pi/net.cpp b/src/pi/net.cpp
+--- a/src/pi/net.cpp
++++ b/src/pi/net.cpp
+@@ -42,6 +42,8 @@
+     return true;
+ }
+ 
++bool net_link(void) { return net && net->GetNetDeviceLayer()->IsRunning(); }
++
+ struct network net_state(void)
+ {
+     struct network n = { wifi_state(), false, "" };
+diff -ru -x air.c -x air.h a/src/pi/pi.h b/src/pi/pi.h
+--- a/src/pi/pi.h
++++ b/src/pi/pi.h
+@@ -45,6 +45,7 @@
+ 
+ #ifdef WIFI
+ struct network { enum wifi wifi; bool cable; char address[16]; };           // cable: it has joined the Wi-Fi network
++bool net_link(void);                                                       // the network device that we use has a network at its other end
+ bool net_use(int type);                                                    // this network device is there now, the kind that Circle calls so
+ #else
+ struct network { bool port, cable; char address[16]; };
+@@ -70,6 +71,7 @@
+ void wifi_arrived(void);                                       // the monitor shows something. Whoever has loaded us over the network waits for that
+ void wifi_start(const struct settings *s);     // calls net_use(), when the chip works
+ enum wifi wifi_state(void);
++bool wifi_wired(void);                         // no Wi-Fi at all: a USB network adapter with a cable
+ bool wifi_country(const char *two_letters);    // its radio rules are known
+ #endif
+ 
+diff -ru -x air.c -x air.h a/src/pi/view.cpp b/src/pi/view.cpp
+--- a/src/pi/view.cpp
++++ b/src/pi/view.cpp
+@@ -14,13 +14,15 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-#define LARGEST (7680 * 4320)                                  // pixels of a remote screen
++#define LARGEST (12288 * 4096)                                 // pixels of a remote screen: 192 MB. A Mac sends all its monitors as one screen
+ #define SERVERS 16                                             // that the desktop can list
+ 
+ static struct settings conf;
+ static struct network network;                                 // as it was a moment ago
+ static struct rfb vnc;                                         // vnc.ready: connected
+ static struct scale scale;
++static struct rect part;                                       // of the remote screen: this is on the monitor
++static int display;                                            // which one of vnc.txt; behind the last one: the whole screen
+ static uint32_t *picture;                                      // the server's screen as it sent it
+ static char server[160], reason[200], own[16];                 // whom we show, why we do not, and our address when we connected
+ static struct found chosen, last;                              // the server that we try; with "find", the one that we showed
+@@ -73,6 +75,8 @@
+     then += past, old_rested = rested, old_bytes = net_bytes();
+ }
+ 
++static uint32_t *corner(void) { return picture + (size_t)part.y * scale.stride + part.x; }
++
+ static struct rect panel(void)
+ {
+     const struct rect r = desk_panel_place(&screen);
+@@ -81,7 +85,7 @@
+         scale_back(&scale, r.x, r.y, &x, &y);
+         scale_back(&scale, r.x + r.w, r.y + r.h, &right, &end);
+         for (int i = r.y; i < r.y + r.h; i++) memset(screen.px + (size_t)i * screen.w + r.x, 0, r.w * sizeof *screen.px);
+-        scale_draw(&scale, picture, screen.px, screen.w, { x, y, right - x + 1, end - y + 1 });
++        scale_draw(&scale, corner(), screen.px, screen.w, { x, y, right - x + 1, end - y + 1 });
+     }
+     desk_panel(&screen, &load);
+     return r;
+@@ -100,7 +104,7 @@
+ static void show_all(void)
+ {
+     memset(screen.px, 0, (size_t)screen.w * screen.h * sizeof *screen.px);
+-    scale_draw(&scale, picture, screen.px, screen.w, (struct rect){ 0, 0, vnc.w, vnc.h });
++    scale_draw(&scale, corner(), screen.px, screen.w, (struct rect){ 0, 0, part.w, part.h });
+     show((struct rect){ 0, 0, screen.w, screen.h });
+ }
+ 
+@@ -317,6 +321,21 @@
+     for (uint8_t *p = (uint8_t *)to; n--;) *p++ = source.GetNumber() >> 8;
+ }
+ 
++static bool fit_display(int w, int h)                          // the chosen part of a remote screen of this size
++{
++    const int most = sizeof conf.display / sizeof *conf.display;
++    part = { 0, 0, w, h };
++    if (display < most && conf.display[display].w) {
++        const struct rect r = conf.display[display];
++        if (r.x + r.w <= w && r.y + r.h <= h) part = r;
++        else say("display %dx%d+%d+%d of vnc.txt is not inside of its screen, %dx%d: all of it is shown", r.w, r.h, r.x, r.y, w, h);
++    }
++    vnc.only = part;
++    if (!scale_init(&scale, part.w, part.h, screen.w, screen.h)) return false;
++    scale.stride = w;
++    return true;
++}
++
+ static uint32_t *host_size(void *, int w, int h)
+ {
+     let_others();                                              // first: all is still as it was. A server may send thousands of sizes
+@@ -325,9 +344,9 @@
+         stop = "the size of its screen changes without end";
+         return NULL;
+     }
+-    if ((int64_t)w * h > LARGEST || !scale_init(&scale, w, h, screen.w, screen.h)) return NULL;
++    if ((int64_t)w * h > LARGEST || !fit_display(w, h)) return NULL;
+     memset(picture, 0, (size_t)w * h * sizeof *picture);
+-    missing = (int64_t)w * h;
++    missing = (int64_t)part.w * part.h;
+     complete = false;
+     resized = ms();
+     return picture;
+@@ -336,7 +355,14 @@
+ static void host_drawn(void *, struct rect r)
+ {
+     if (complete && !drawn) return let_others();               // the desktop is there: the picture is kept in memory only
+-    if (complete) show(scale_draw(&scale, picture, screen.px, screen.w, r));
++    int right = r.x + r.w, end = r.y + r.h;                    // a server may send more than we have asked for
++    if (right > part.x + part.w) right = part.x + part.w;
++    if (end > part.y + part.h) end = part.y + part.h;
++    if (r.x < part.x) r.x = part.x;
++    if (r.y < part.y) r.y = part.y;
++    r = { r.x - part.x, r.y - part.y, right - r.x, end - r.y };
++    if (r.w <= 0 || r.h <= 0) return let_others();
++    if (complete) show(scale_draw(&scale, corner(), screen.px, screen.w, r));
+     else missing -= (int64_t)r.w * r.h;
+     let_others();
+ }
+@@ -346,6 +372,7 @@
+ static void tell_server(int x, int y, int buttons)
+ {
+     scale_back(&scale, x, y, &x, &y);
++    x += part.x, y += part.y;
+     told_server = { x, y, buttons };
+     rfb_pointer(&vnc, x, y, buttons);
+ }
+@@ -377,7 +404,7 @@
+     *told = 0;
+     show_all();
+     if (new_here) go_on_with(500);                             // a second click on "Show it" is not for the other computer
+-    say("PICTURE on the screen: %s, \"%s\", %dx%d shown as %dx%d", server, vnc.name, vnc.w, vnc.h, scale.dw, scale.dh);
++    say("PICTURE on the screen: %s, \"%s\", %dx%d+%d+%d of %dx%d shown as %dx%d", server, vnc.name, part.w, part.h, part.x, part.y, vnc.w, vnc.h, scale.dw, scale.dh);
+     if (by_hand && mouse.there && controls()) tell_server(mouse.x, mouse.y, 0);          // its pointer comes to the hand
+ }
+ 
+@@ -531,12 +558,13 @@
+ {
+ #ifdef WIFI
+     static const char *const words[] = { "starts", "has no files on the card", "its chip does not answer", "looks for it", "is not there",
+-                                         "has no WPA2", "joins", "refuses us", "does not let us in", "the stick is out", "the stick does not answer", "joined" };
++                                         "has no WPA2", "joins", "refuses us", "does not let us in", "the stick is out", "the stick does not answer", "is out", "its adapter is out", "joined" };
+     static_assert(sizeof words / sizeof *words == WIFI_JOINED + 1, "a word for each state");
+     static struct network old = { WIFI_STARTS, false, "?" };
+     network = net_state();
++    if (wifi_wired()) text(conf.wifi, sizeof conf.wifi, "%s", THE_CABLE);
+     if (*conf.wifi && (network.wifi != old.wifi || strcmp(network.address, old.address)))
+-        say("network: Wi-Fi \"%s\": %s, address %s", conf.wifi, words[network.wifi], *network.address ? network.address : "none");
++        say("network: %s \"%s\": %s, address %s", wifi_wired() ? "the" : "Wi-Fi", conf.wifi, words[network.wifi], *network.address ? network.address : "none");
+ #else
+     static struct network old = { false, false, "?" };
+     network = net_state();
+@@ -665,6 +693,20 @@
+     }
+ }
+ 
++static void next_display(void *)                               // Ctrl+Alt+N: the next one of vnc.txt, then all together, then the first
++{
++    const int most = sizeof conf.display / sizeof *conf.display;
++    if (!drawn || !vnc.ready || !complete || !conf.display[0].w) return;
++    display = display < most && conf.display[display].w ? display + 1 : 0;
++    if (!fit_display(vnc.w, vnc.h)) {
++        stop = "there is not enough memory for this display";
++        return;
++    }
++    show_all();                                                // as it was when we last saw it. The new picture is on its way
++    rfb_ask(&vnc, false, part);
++    say("on the monitor now: %dx%d+%d+%d of %dx%d", part.w, part.h, part.x, part.y, vnc.w, vnc.h);
++}
++
+ static void to_desktop(void *)                                 // Ctrl+Alt+D
+ {
+     wish = STAY;
+@@ -687,7 +729,7 @@
+ // ---- the main loop
+ 
+ #ifdef WIFI
+-#define GONE "the Wi-Fi network is gone"
++#define GONE (wifi_wired() ? "the network cable is out" : "the Wi-Fi network is gone")
+ #else
+ #define GONE "the network cable is out"
+ #endif
+@@ -728,7 +770,7 @@
+     conf = *s;
+     stats = s->stats;
+     wish = s->desktop ? STAY : COMES;
+-    keys.key = send_key, keys.stats = turn_stats, keys.desk = to_desktop, mouse.send = send_pointer;
++    keys.key = send_key, keys.stats = turn_stats, keys.desk = to_desktop, keys.display = next_display, mouse.send = send_pointer;
+     if (!keys_init(&keys, s->keyboard)) {
+         if (!*conf.error) text(conf.error, sizeof conf.error, "vnc.txt: there is no keyboard \"%s\"", s->keyboard);
+         say("%s", conf.error);
+diff -ru -x air.c -x air.h a/src/pi/wifi.cpp b/src/pi/wifi.cpp
+--- a/src/pi/wifi.cpp
++++ b/src/pi/wifi.cpp
+@@ -1,4 +1,4 @@
+-// Wi-Fi, the only network of a Raspberry Pi 3 Model A+: a stick at the USB port, if one is plugged in at the start (ralink.cpp), or the chip on
++// The network of a Raspberry Pi 3 Model A+: a USB network adapter with a cable, if there is one at the start; otherwise Wi-Fi: a stick at the USB port, if one is plugged in at the start (ralink.cpp), or the chip on
+ // the board: that chip (its driver is Circle's, which has it from Plan 9) and the keys
+ // (wpa_supplicant). Only WPA2, with a password.
+ #include "pi.h"
+@@ -6,6 +6,7 @@
+ #include <circle/bcmwatchdog.h>
+ #include <circle/interrupt.h>
+ #include <circle/net/netsubsystem.h>
++#include <circle/netdevice.h>
+ #include <circle/sched/scheduler.h>
+ #include <circle/synchronize.h>
+ #include <circle/timer.h>
+@@ -45,11 +46,16 @@
+     return f;
+ }
+ 
++static bool adapter(void) { return CNetDevice::GetNetDevice(NetDeviceTypeEthernet); }
++static bool cable(void) { CNetDevice *d = CNetDevice::GetNetDevice(NetDeviceTypeEthernet); return d && d->IsLinkUp(); }
++bool wifi_wired(void) { return air.way == air::AIR_CABLE; }
++
+ struct air wifi_air(void)
+ {
+     if (!stick_plugged()) air.failed = false;                  // what was wrong with it left together with it
+     struct air a = air;
+     a.late = air.way == air::AIR_BOARD && !air.failed && stick_plugged();
++    a.unused = air.way != air::AIR_CABLE && air.way != air::AIR_ASKS_USB && cable();
+     a.silent = air.way == air::AIR_BOARD && usb_port == PORT_SILENT;
+     a.why = stick_trouble;
+     a.answer = air.way == air::AIR_STICK ? stick_answer : "";
+@@ -99,6 +105,23 @@
+     return n;
+ }
+ 
++static bool use_cable(void)                                    // it goes before every Wi-Fi, and needs no line in vnc.txt
++{
++    // An adapter needs some seconds to find out whether there is a cable, and says "yes" before that
++    for (uint32_t start = now(), up = start; adapter() && now() - start < 8000; let_others(50)) {
++        if (!cable()) up = now();
++        else if (now() - up >= 1500) break;
++    }
++    if (!adapter() || (!cable() && *conf.wifi)) {
++        if (adapter()) say("network: an adapter without a cable, so it is the Wi-Fi");
++        return false;
++    }
++    if (!net_use(NetDeviceTypeEthernet)) return false;
++    say("network: a USB network adapter");
++    air.way = air::AIR_CABLE;
++    return true;
++}
++
+ // What wpa_supplicant wants to know. Name and key are in hexadecimal digits, so any character may be in them.
+ static void configuration(char *to, size_t size, bool stick)
+ {
+@@ -126,7 +149,12 @@
+         for (int i = 0; i < 160 && !usb_looked; i++) let_others(50);           // 8 s at most: is there a stick? It goes first
+         if (usb_port != PORT_EMPTY && !stick_plugged()) say("Wi-Fi: no stick yet, but something is at the USB port");
+         for (int i = 0; i < 300 && usb_port == PORT_BUSY; i++) let_others(50);                 // some answer only at the second or third try. 15 s at most
+-        for (int i = 0; i < 50 && usb_port == PORT_WORKS && !stick_plugged(); i++) let_others(50);         // perhaps a hub, and what is in it comes later
++        for (int i = 0; i < 50 && usb_port == PORT_WORKS && !stick_plugged() && !adapter(); i++) let_others(50);         // perhaps a hub, and what is in it comes later
++        if (use_cable()) return;
++        if (!*conf.wifi) {                                     // then only an adapter helps, and it may still come
++            air.way = air::AIR_BOARD;
++            for (;; let_others(250)) if (adapter() && use_cable()) return;
++        }
+         CBcm4343Device *chip = NULL;
+         if (stick_plugged()) {
+             air.way = air::AIR_STICK;
+@@ -165,13 +193,14 @@
+ {
+     conf = *s;
+     began = now();
+-    if (*conf.wifi) new Air;
++    new Air;
+ }
+ 
+ enum wifi wifi_state(void)
+ {
+     static bool looks;                                         // for the network
+     static uint32_t since;
++    if (wifi_wired()) return state = net_link() ? WIFI_JOINED : adapter() ? WIFI_NO_CABLE : WIFI_ADAPTER_OUT;
+     if (!joins) return state == WIFI_STARTS && now() - began > 20000 ? state = WIFI_NO_CHIP : state;
+     if (air.way == air::AIR_STICK && !stick_plugged()) {
+         looks = false;
+diff -ru -x air.c -x air.h a/test/auth.c b/test/auth.c
+--- a/test/auth.c
++++ b/test/auth.c
+@@ -309,7 +309,7 @@
+         { 65, 65, user, password, "b89dc75bd504118720733d11b8044e25", "Mac login: 65 bytes" },
+         { 100, 100, user, password, "397dfb88468aeeae56939283532cc39c", "Mac login: 100 bytes" },
+         { 256, 256, user, password, "111c9cff49262df443df3f88655cb891", "Mac login: 256 bytes" },
+-        { 512, 512, user, password, "f551afd98fe06f913b7adb5a0725db1a", "Mac login: 512 bytes" },
++        { 512, 512, user, password, "603785f5b008181822d27f8a9beaaad0", "Mac login: 512 bytes" },    // Python and OpenSSL, the exponent: its last 512 bits
+         { 64, 1, wide, wide, "f8a2cc11faa0dec3f58d2a51446d35f6", "Mac login: cuts long words" },
+         { 64, 2, "", "", "82be4ba595e78c73ac645ab263853eda", "Mac login: empty words" },
+         { 64, 3, "b\xc3\xbcro", "Pa55w\xc3\xb6rd", "452ed4a5963928de61b9274f434d3f5d", "Mac login: words with an umlaut" },
+diff -ru -x air.c -x air.h a/test/rfb.c b/test/rfb.c
+--- a/test/rfb.c
++++ b/test/rfb.c
+@@ -472,6 +472,10 @@
+     rfb_ask(&s.r, true, (struct rect){ 1, 2, 3, 4 }), rfb_ask(&s.r, false, (struct rect){ 290, -1, 100000, 100000 });
+     same_bytes("questions, inside of the screen", s.heard, s.heard_size,
+                TEXT("\3\1\0\1\0\2\0\3\0\4" "\3\0\1\x22\0\0\0\x0a\0\xc8"));
++    s.heard_size = 0;
++    s.r.only = (struct rect){ 7, 8, 9, 10 };
++    rfb_ask(&s.r, false, s.r.only);
++    same_bytes("a part of the screen", s.heard, s.heard_size, TEXT("\3\0\0\7\0\x08\0\x09\0\x0a"));
+     same_number("the connection ends", rfb_message(&s.r), 0);
+     same_text("... and there is nothing to say about it", s.r.error, "");
+     s.heard_size = 0;
+diff -ru -x air.c -x air.h a/test/scale.c b/test/scale.c
+--- a/test/scale.c
++++ b/test/scale.c
+@@ -101,6 +101,25 @@
+     return most;
+ }
+ 
++// A part of a wider picture gives the same as that part alone
++static void cut_out(int sw, int sh, int mw, int mh)
++{
++    const int wide = sw + 37, high = sh + 9, left = 21, top = 5;
++    uint32_t *all = malloc((size_t)wide * high * 4), *alone = malloc((size_t)sw * sh * 4);
++    uint32_t *a = calloc((size_t)mw * mh, 4), *b = calloc((size_t)mw * mh, 4);
++    struct scale s = { 0 };
++    for (int i = 0; i < wide * high; i++) all[i] = i * 2654435761u >> 8;
++    for (int y = 0; y < sh; y++) memcpy(alone + (size_t)y * sw, all + (size_t)(y + top) * wide + left, (size_t)sw * 4);
++    bool ok = scale_init(&s, sw, sh, mw, mh);
++    scale_draw(&s, alone, a, mw, (struct rect){ 0, 0, sw, sh });
++    s.stride = wide;
++    scale_draw(&s, all + (size_t)top * wide + left, b, mw, (struct rect){ 0, 0, sw, sh });
++    snprintf(name, sizeof name, "%dx%d on %dx%d", sw, sh, mw, mh);
++    check(ok && !memcmp(a, b, (size_t)mw * mh * 4), "cut out of a wider picture", "it differs from the same part %s", "alone");
++    scale_free(&s);
++    free(all), free(alone), free(a), free(b);
++}
++
+ // w x h at left, top: this is how the version for Linux shows such a picture
+ static void monitor(int sw, int sh, int mw, int mh, int w, int h, int left, int top)
+ {
+@@ -288,6 +307,7 @@
+         { 5000, 10, 640, 480, 640, 1, 0, 239 }, { 3, 2000, 640, 480, 1, 480, 319, 0 },
+         { 16384, 9, 1920, 1080, 1920, 1, 0, 539 }, { 7, 16384, 1920, 1080, 1, 1080, 959, 0 },
+         { 1, 1, 100, 50, 50, 50, 25, 0 }, { 5, 3, 1, 1, 1, 1, 0, 0 }, { 2, 3, 7, 5, 3, 5, 2, 0 } };
++    cut_out(1280, 720, 1280, 720), cut_out(5120, 2880, 1920, 1080), cut_out(300, 200, 640, 480), cut_out(1440, 2560, 1920, 1080);
+     for (size_t i = 0; i < sizeof size / sizeof *size; i++) {
+         const int *n = size[i];
+         monitor(n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]);
+diff -ru -x air.c -x air.h a/test/settings.c b/test/settings.c
+--- a/test/settings.c
++++ b/test/settings.c
+@@ -65,6 +65,8 @@
+     if (strcmp(dotted(s->dns), "0.0.0.0")) SAY("dns=%s ", dotted(s->dns));
+     if (s->width || s->height) SAY("resolution=%dx%d ", s->width, s->height);
+     if (s->rotate != -1) SAY("rotate=%d ", s->rotate);
++    for (int i = 0; i < 8 && s->display[i].w; i++)
++        SAY("display=%dx%d+%d+%d ", s->display[i].w, s->display[i].h, s->display[i].x, s->display[i].y);
+     if (strcmp(s->keyboard, "us")) SAY("keyboard=%s ", s->keyboard);
+ #ifdef WIFI
+     if (*s->wifi || *s->wifi_password || *s->wifi_country) SAY("wifi=%s/%s/%s ", s->wifi, s->wifi_password, s->wifi_country);
+@@ -114,7 +116,7 @@
+ static void files(void)
+ {
+     static const char *const names[] = { "server", "port", "user", "password", "view_only", "address", "gateway", "dns",
+-                                         "resolution", "rotate", "keyboard", "stats", "desktop" };
++                                         "resolution", "display", "rotate", "keyboard", "stats", "desktop" };
+     static char got[300], windows[20000];
+     struct settings s;
+     size_t size, n = 0;
+@@ -203,6 +205,11 @@
+     refuse("resolution", "1080p|1920x|x1080|1920x1080@60|1920 x 1080|4294968216x4294968376", "resolution is like 1920x1080");
+     refuse("resolution", "639x400|640x399|4097x2160|4096x2161|0x0|99999x99999", "resolution is between 640x400 and 4096x2160");
+     refuse("rotate", "45|360|-90|90 degrees|right|1e2|090.", "rotate is 0, 90, 180 or 270");
++    refuse("display", "1|1920x1080|1920x1080+0|0x10+0+0|10x0+0+0|16385x1+0+0|1x1+-1+0|1x1+0+0,|1x1+0+0 1x1+0+0|,1x1+0+0|1x1+0+0;",
++           "display is like 1920x1080+0+0, with commas between several");
++    refuse("display", "1x1+0+0,1x1+0+0,1x1+0+0,1x1+0+0,1x1+0+0,1x1+0+0,1x1+0+0,1x1+0+0,1x1+0+0", "display takes 8 parts at most");
++    TRY("one part of the screen", "display = 5120x2880+1440+741", "display=5120x2880+1440+741 ");
++    TRY("several parts", "display = 1x2+3+4 ,5x6+7+8,\t16384x16384+16384+0", "display=1x2+3+4 display=5x6+7+8 display=16384x16384+16384+0 ");
+     TRY("not turned, also if it is higher than wide", "rotate = 0", "rotate=0 ");
+     TRY("on its side", "rotate = 90", "rotate=90 ");
+     TRY("upside down", "rotate = 180", "rotate=180 ");
+diff -ru -x air.c -x air.h a/test/shell.c b/test/shell.c
+--- a/test/shell.c
++++ b/test/shell.c
+@@ -175,15 +175,16 @@
+     for (int i = 0; i < 3 * 2 * (WIFI_JOINED + 1); i++) {      // each state, with each name, and with a mistake in vnc.txt
+         begin();
+         d.network = names[i % 3], d.mistake = i / 3 % 2, d.wifi = i / 6;
++        const bool wired = *d.network && (d.wifi == WIFI_NO_CABLE || d.wifi == WIFI_ADAPTER_OUT);
+         const bool joined = *d.network && d.wifi == WIFI_JOINED;
+         if (!joined) d.address = "";
+         for (int n = 0; n < WINDOWS; n++) {
+             desk_page(&p, &d, &sh, n);
+-            check("no window speaks of a cable", !says(&p, "cable") && !says(&p, "ethernet") && !says(&p, "wired") && !says(&p, "plug"));
++            check("no window speaks of a cable, except to a Pi that has one or no Wi-Fi", wired || !*d.network || !says(&p, "cable") && !says(&p, "ethernet") && !says(&p, "wired") && !says(&p, "plug"));
+         }
+         desk_page(&p, &d, &sh, WINDOW_NETWORK);
+         check("the name of the network", !*d.network || says(&p, d.network));
+-        check("what goes on", says(&p, "Wi-Fi") && says(&p, "In the Wi-Fi network") == joined && says(&p, "Received") == joined);
++        check("what goes on", (wired || says(&p, "Wi-Fi")) && says(&p, "In the Wi-Fi network") == joined && says(&p, "Received") == joined);
+         check("where the network's name belongs", *d.network || says(&p, d.mistake ? "Remote screen" : "wifi_country"));
+         click(SPOT_TILE, WINDOW_NETWORK);
+         const struct rect r = at(WINDOW_NETWORK);
+diff -ru -x air.c -x air.h a/test/waiting.c b/test/waiting.c
+--- a/test/waiting.c
++++ b/test/waiting.c
+@@ -53,7 +53,10 @@
+     { "a mistake counts more than all the rest", { NET, .error = "vnc.txt: x", .start = true }, { .wifi = WIFI_NO_CHIP },
+       "The settings file has a mistake", "vnc.txt: x | Put the SD card into a computer, correct vnc.txt, and start again", 0, STUCK },
+     { "nothing filled in", { .port = 5900 }, { .wifi = WIFI_STARTS }, "The Wi-Fi is not set up yet",
+-      "Put the SD card into a computer and open vnc.txt. Fill in wifi, wifi_password and wifi_country, save, and start again", 0, STUCK },
++      "Put the SD card into a computer and open vnc.txt. Fill in wifi, wifi_password and wifi_country, save, and start again. Or plug in a USB network adapter with a cable", 0, STUCK },
++    { "through a cable", { .port = 5900, .wifi = THE_CABLE }, { .wifi = WIFI_JOINED }, "Waiting for a network address", "The network has not given this Pi an address yet", 1, NO_TROUBLE },
++    { "the cable is out", { .port = 5900, .wifi = THE_CABLE }, { .wifi = WIFI_NO_CABLE }, "The network cable is out",
++      "network cable Plug it into the USB network adapter and into the router", 0, AGAIN },
+     { "Wi-Fi starts", { NET }, { .wifi = WIFI_STARTS }, "Starting the Wi-Fi", "cafe", 0, NO_TROUBLE },
+     { "no files for the chip", { NET }, { .wifi = WIFI_NO_FILES }, "The files for the Wi-Fi are missing",
+       "cafe The folder \"firmware\" on the SD card cannot be read Write the image to the card again", 0, STUCK },
+@@ -139,9 +142,10 @@
+         if (bits & 64) strcpy(now.address, "198.51.100.254");
+         struct waiting w;
+         waiting_words(&w, &s, &now, said, sizeof said);
++        const bool cable = !*s.wifi || now.wifi == WIFI_NO_CABLE || now.wifi == WIFI_ADAPTER_OUT;      // these have to
+         const char *got = words(&w);
+-        if (!w.title || !*w.title || w.count < 1 || w.count > WAITING_LINES || strcasestr(said, "cable") || strcasestr(said, "ethernet") ||
+-            strcasestr(said, "wired") || strstr(said, "do not say") || (*s.wifi && now.wifi == WIFI_JOINED) != (w.step > 0) ||
++        if (!w.title || !*w.title || w.count < 1 || w.count > WAITING_LINES || (!cable && (strcasestr(said, "cable") || strcasestr(said, "ethernet") ||
++            strcasestr(said, "wired"))) || strstr(said, "do not say") || (*s.wifi && now.wifi == WIFI_JOINED) != (w.step > 0) ||
+             (w.step == 4) != (*s.wifi && now.wifi == WIFI_JOINED && *now.address && now.connected && now.complete))
+             if (bad++ < 5) printf("FAILED situation %d: \"%s: %s\"\n", bits, w.title, got);
+     }
+diff -ru -x air.c -x air.h a/tools/accountserver.py b/tools/accountserver.py
+--- a/tools/accountserver.py
++++ b/tools/accountserver.py
+@@ -1,12 +1,19 @@
+-"""accountserver.py USER PASSWORD: the test computer behind the login of a Mac (security type 30, Apple's account login). It logs the Pi in
++"""accountserver.py USER PASSWORD [4096]: the test computer behind the login of a Mac (security type 30, Apple's account login). It logs the Pi in
+ itself, and then hands it to TigerVNC. The decryption is OpenSSL's, so our own encryption is checked by somebody else's."""
+-import hashlib, secrets, socket, struct, subprocess, sys, threading
++import base64, hashlib, secrets, socket, struct, subprocess, sys, threading
+ 
+ # The 1024 bits that RFC 2409 calls the second Oakley group; a Mac sends 1024 bits, too
+ PRIME = int("FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+             "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+             "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF", 16)
+ 
++if sys.argv[3:] == ["4096"]:                                   # as two Macs did in December 2026. This prime is that of RFC 3526
++    pem = subprocess.run(["openssl", "genpkey", "-genparam", "-algorithm", "DH", "-pkeyopt", "group:modp_4096"], capture_output=True, check=True, text=True).stdout
++    der = base64.b64decode("".join(line for line in pem.split() if len(line) > 10 and "-" not in line))
++    assert der[4:9] == bytes.fromhex("0282020100"), der[:9].hex()
++    PRIME = int.from_bytes(der[9:9 + 512], "big")
++SIZE = (PRIME.bit_length() + 7) // 8
++
+ 
+ def pump(a, b):
+     try:
+@@ -37,9 +44,9 @@
+     if (kind := exactly(s, 1)) != b"\36":
+         raise OSError(f"it chose {kind}")
+     secret = secrets.randbelow(PRIME - 3) + 2
+-    s.sendall(struct.pack(">HH", 2, 128) + PRIME.to_bytes(128, "big") + pow(2, secret, PRIME).to_bytes(128, "big"))
+-    box, theirs = exactly(s, 128), int.from_bytes(exactly(s, 128), "big")
+-    key = hashlib.md5(pow(theirs, secret, PRIME).to_bytes(128, "big")).hexdigest()
++    s.sendall(struct.pack(">HH", 2, SIZE) + PRIME.to_bytes(SIZE, "big") + pow(2, secret, PRIME).to_bytes(SIZE, "big"))
++    box, theirs = exactly(s, 128), int.from_bytes(exactly(s, SIZE), "big")
++    key = hashlib.md5(pow(theirs, secret, PRIME).to_bytes(SIZE, "big")).hexdigest()
+     clear = subprocess.run(["openssl", "enc", "-d", "-aes-128-ecb", "-nopad", "-K", key], input=box, capture_output=True, check=True).stdout
+     user, password = (part.split(b"\0")[0].decode("utf-8", "replace") for part in (clear[:64], clear[64:]))
+     good = [user, password] == sys.argv[1:3]

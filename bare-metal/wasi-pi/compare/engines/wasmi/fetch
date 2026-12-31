@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# The four crates that wasmi needs, in the versions of its own Cargo.lock
+exec cargo fetch --locked --target aarch64-unknown-none --manifest-path "$(dirname "$0")/Cargo.toml"

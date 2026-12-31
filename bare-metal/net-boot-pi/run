@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""The card from ./build in an emulated Raspberry Pi 3 A+ (QEMU), with a network of its own.
+
+  run up [--size 1280x720] ["server = ..." ...]     a new card, power on, with an adapter and a cable. The server is 10.0.5.2, unless you say something else
+  run serve SYSTEM [OPTION ...]       ./build pack, then the server in its network (tools/server.py; --fault ... to it)
+  run stop-server | dhcp on | dhcp off | plug | stick | unplug | cable in | cable out | power on | power off
+  run remote status | reboot | factory-reset [OPTION ...]      tools/remote.py, to the address that the Pi has got
+  run set "system = hang" ...         changes boot.txt on the card, while the power is off
+  run shot [FILE.png]                 the monitor
+  run log                             all that came out of the serial port
+  run rm                              stop it all, throw the card away
+
+It needs docker and Python on Linux. NET_BOOT_NAME=net-boot-other ./run ... is another Pi beside the first one."""
+import json, os, pathlib, re, shutil, socket, subprocess, sys, time
+
+LAB = pathlib.Path(__file__).resolve().parent
+WORK = pathlib.Path(os.environ.get("NET_BOOT_WORK", LAB / ".work")).resolve()
+NAME = os.environ.get("NET_BOOT_NAME", "net-boot-pi")
+if not re.fullmatch(r"net-boot-[a-z0-9-]+", NAME): sys.exit("NET_BOOT_NAME begins with net-boot-")
+RUN, IMAGE = WORK / "runs" / NAME, WORK / "out/net-boot-pi.img"
+WAIT = 10                                              # so many seconds QEMU may take until it answers
+ME = f"{os.getuid()}:{os.getgid()}"
+
+
+def sh(*cmd, check=True):
+    r = subprocess.run([str(c) for c in cmd], text=True, capture_output=True)
+    if check and r.returncode: sys.exit(f"failed: {' '.join(map(str, cmd))}\n{r.stdout}{r.stderr}".rstrip())
+    return r
+
+
+def inside(*cmd, user=ME, detach=False, check=True): return sh("docker", "exec", *(["-d"] if detach else []), "-u", user, NAME, *cmd, check=check)
+def running(): return sh("docker", "inspect", "-f", "{{.State.Running}}", NAME, check=False).stdout.strip() == "true"
+def powered():
+    if not running(): return False
+    r = inside("pgrep", "-x", "qemu-system-aar", check=False)
+    if r.returncode not in (0, 1): sys.exit(f"is it on? docker says {r.returncode}: {r.stdout}{r.stderr}")
+    return r.returncode == 0
+def serial(): return (RUN / "serial.log").read_bytes().replace(b"\r", b"").decode(errors="replace") if (RUN / "serial.log").exists() else ""
+
+
+def state(): return " | ".join(f"{of}: {pathlib.Path('/proc/pressure', of).read_text().strip()}".replace("\n", ", ") for of in ("memory", "io")) + " | " + next(l for l in pathlib.Path("/proc/vmstat").read_text().splitlines() if l.startswith("pgmajfault"))
+def qmp(command, check=True, **arguments):
+    os.chdir(RUN)                                       # a socket's path has at most 107 characters
+    end = time.time() + WAIT
+    while True:
+        s = socket.socket(socket.AF_UNIX)
+        try: s.connect("qmp.sock"); break
+        except OSError:
+            s.close()
+            if time.time() > end: sys.exit(f"the Pi is off: {[(RUN / f).read_text()[-800:] if (RUN / f).exists() else None for f in ('power.log', 'qemu.log')]}, now {time.time():.1f}, {state()}")
+            time.sleep(.05)
+    with s:
+        s.settimeout(20); f = s.makefile("rw"); f.readline()
+        for c in ({"execute": "qmp_capabilities"}, {"execute": command, "arguments": arguments}):
+            f.write(json.dumps(c) + "\n"); f.flush()
+            while not {"return", "error"} & set(answer := json.loads(f.readline())): pass
+            if "error" in answer:
+                if check: sys.exit(f"QEMU: {answer['error']['desc']}")
+                return None
+    return answer["return"]
+
+
+def new(*changes, keep=False):                         # keep: a card of 512 MB, with the place for a system. Else 64 MB, and the loader keeps nothing: each start gets what the server has
+    if running(): sys.exit("it runs already: ./run rm")
+    if RUN.exists(): shutil.rmtree(RUN)
+    RUN.mkdir(parents=True)
+    tools = sh(LAB / "build", "tools-name").stdout.strip()
+    sh("docker", "run", "-d", "--rm", "--init", "--name", NAME, "--memory", "1500m", "--memory-swap", "1500m", "--cpus", "4", "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun",
+       "--network", "none", "-v", f"{LAB}:/lab:ro", "-v", f"{WORK}/serve:/serve:ro", "-v", f"{RUN}:/pi", "-v", f"{pathlib.Path(os.environ.get('NET_BOOT_KEYS', pathlib.Path.home() / '.config/net-boot-pi'))}:/keys:ro", tools, "/lab/tools/room.sh", os.getuid())
+    while inside("test", "-e", "/tmp/room", check=False).returncode: time.sleep(.1)
+    shutil.copyfile(IMAGE, RUN / "card.img"); os.truncate(RUN / "card.img", 512 << 20 if keep else 64 << 20)
+    settings(*changes)
+    dhcp(True)
+
+
+def dhcp(on, *more):                                   # --no-ping: dnsmasq else tries for 3 s whether an address is free, before it answers
+    if on: inside("dnsmasq", "--interface=tap0", "--bind-interfaces", "--except-interface=lo", "--user=root", "--dhcp-leasefile=/tmp/leases", "--no-resolv", "--no-hosts",
+                  "--dhcp-range=10.0.5.15,10.0.5.50,1h", "--dhcp-authoritative", "--address=/boot.test/10.0.5.2", "--log-facility=/tmp/dnsmasq.log", *more, user="0")
+    else: inside("pkill", "-x", "dnsmasq", user="0")
+
+
+def settings(*changes):
+    if powered(): sys.exit("the card is in the Pi; first: run power off")
+    inside("mcopy", "-n", "-o", "-i", "/pi/card.img@@4M", "::boot.txt", "/pi/boot.txt")
+    text = (RUN / "boot.txt").read_bytes().decode()
+    for c in changes:
+        what = c.split("=")[0].strip()
+        text, n = re.subn(rf"(?m)^{re.escape(what)} *=[^\r\n]*", lambda _: c, text)
+        if not n: text += c + "\r\n"
+    (RUN / "boot.txt").write_bytes(text.encode())
+    inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/boot.txt", "::boot.txt")
+
+
+HAT = ("-chardev", "socket,id=hat,path=hat.sock,server=on,wait=off", "-device", "respeaker-2mic,id=hat,version=2,chardev=hat")       # its button is GPIO 17. Without it the emulator has a 0 there; a board has a 1
+
+
+def power(on, size="1280x720", *more):
+    if on and not more and (RUN / "card.img").stat().st_size > 64 << 20: more = HAT
+    if not on:
+        qmp("quit")
+        while powered(): time.sleep(.05)
+        return
+    if powered(): sys.exit("it is on already")
+    inside("/lab/tools/power-on.sh", *size.split("x"), *more, detach=True)
+    begin = time.time(); qmp("query-status"); took = time.time() - begin
+    if took > 3: print(f"     a slow start of QEMU, {took:.1f} s, {time.time():.1f} now, {state()}:\n{(RUN / 'power.log').read_text()}", flush=True)
+    qmp("netdev_add", type="tap", id="lan", ifname="tap0", script="no", downscript="no")
+
+
+def plug(): qmp("device_add", driver="usb-net", id="adapter", netdev="lan", bus="usb-bus.0", port="1", mac="00:00:5e:00:53:0a")
+def stick(**more): qmp("device_add", driver="usb-rt3070", id="adapter", netdev="lan", bus="usb-bus.0", port="1", mac="00:00:5e:00:53:03", **more)      # its network: flow-lab, starry-night
+def air(name, value=None): return qmp("qom-set", path="/machine/peripheral/adapter", property=name, value=value) if value is not None else qmp("qom-get", path="/machine/peripheral/adapter", property=name)
+def unplug(): qmp("device_del", id="adapter")
+def cable(there): qmp("set_link", name="lan", up=there)
+
+
+def server(*options):
+    stop_server()
+    inside("sh", "-c", 'exec python3 -IB /lab/tools/server.py /serve --listen 10.0.5.2 "$@" >> /pi/server.log 2>&1', "-", *options, detach=True)
+
+
+def stop_server(): inside("pkill", "-f", "tools/server.py", check=False)
+
+
+def address():                                         # the last one that somebody got
+    found = re.findall(r"^\S+ (10\.0\.5\.\d+)$", "\n".join(" ".join(x.split()[1:3]) for x in inside("cat", "/tmp/leases").stdout.splitlines()), re.M); return found[-1] if found else None
+
+
+def remote(what, *options, key="/keys/key.pem", to=None): return inside("python3", "-IB", "/lab/tools/remote.py", to or address() or "10.0.5.15", what, "--key", key, *options, check=False)
+
+
+def picture(name="shown.png"):
+    qmp("stop")
+    try: qmp("screendump", filename=name, format=name.rpartition(".")[2])
+    finally: qmp("cont")
+    return RUN / name
+
+
+def rm():
+    if running():
+        sh("docker", "stop", "-t", "1", NAME)
+        while sh("docker", "inspect", NAME, check=False).returncode == 0: time.sleep(.1)
+    if RUN.exists(): shutil.rmtree(RUN)
+
+
+def main(args):
+    what, rest = (args[0] if args else ""), args[1:]
+    if what == "up":
+        size = "1280x720"
+        if rest[:1] == ["--size"]: size, rest = rest[1], rest[2:]
+        new("server = 10.0.5.2", *rest, keep=True); power(True, size); plug()
+    elif what == "serve" and rest:
+        fault = rest[rest.index("--fault"):] if "--fault" in rest else []
+        print(sh(LAB / "build", "pack", *rest[:len(rest) - len(fault)]).stdout, end=""); server(*fault)
+    elif what == "stop-server": stop_server()
+    elif what == "dhcp" and rest in (["on"], ["off"]): dhcp(rest == ["on"])
+    elif what == "plug": plug()
+    elif what == "stick": stick()
+    elif what == "unplug": unplug()
+    elif what == "cable" and rest in (["in"], ["out"]): cable(rest == ["in"])
+    elif what == "power" and rest in (["on"], ["off"]): power(rest == ["on"])
+    elif what == "remote" and rest: r = remote(*rest); print(r.stdout + r.stderr, end=""); sys.exit(r.returncode)
+    elif what == "set" and rest: settings(*rest)
+    elif what == "shot": to = pathlib.Path(START, rest[0] if rest else "shown.png"); shutil.copy(picture(), to); print(to)
+    elif what == "log": print(serial(), end="")
+    elif what == "rm": rm()
+    else: sys.exit(__doc__)
+
+
+START = os.getcwd()
+if __name__ == "__main__": main(sys.argv[1:])

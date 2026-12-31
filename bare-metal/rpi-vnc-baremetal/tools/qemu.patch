@@ -1,0 +1,176 @@
+Three corrections to QEMU 11.2.0, so that a driver that works on a real Raspberry Pi 4 works on the emulated one without changes.
+
+- hw/net/bcm2838_genet.c: the network chip puts a block of 64 bytes in front of each frame only when the driver asks for it
+  (TBUF_64B_EN, RBUF_64B_EN), and 2 bytes to align it only with RBUF_ALIGN_2B. QEMU did both always, as Linux wants it.
+- hw/arm/bcm2838_pcie.c: the driver decides at which PCI address the memory window of the ARM begins. QEMU had Linux's choice built in.
+- hw/usb/hcd-xhci.c: the capability registers may be read in pieces of 8 and 16 bits. QEMU answered such a read with 0.
+
+diff -ru a/hw/arm/bcm2838_pcie.c b/hw/arm/bcm2838_pcie.c
+--- a/hw/arm/bcm2838_pcie.c
++++ b/hw/arm/bcm2838_pcie.c
+@@ -120,6 +120,12 @@
+             break;
+         default:
+             stn_le_p(root_regs + offset - PCIE_CONFIG_SPACE_SIZE, size, value);
++            /* Drivers write the low half first: now the address is complete */
++            if (offset == BCM2838_PCIE_MEM_WIN0_HI && s->outbound) {
++                uint32_t low = ldl_le_p(root_regs + BCM2838_PCIE_MEM_WIN0_LO
++                                        - PCIE_CONFIG_SPACE_SIZE);
++                memory_region_set_alias_offset(s->outbound, value << 32 | low);
++            }
+         }
+     } else {
+         qemu_log_mask(
+diff -ru a/hw/arm/bcm2838_peripherals.c b/hw/arm/bcm2838_peripherals.c
+--- a/hw/arm/bcm2838_peripherals.c
++++ b/hw/arm/bcm2838_peripherals.c
+@@ -248,6 +248,7 @@
+                              PCIE_MMIO_OFFSET, PCIE_MMIO_SIZE);
+     memory_region_add_subregion(get_system_memory(), PCIE_MMIO_ARM_OFFSET,
+                                 &s->pcie_mmio_alias);
++    s->pcie_host.outbound = &s->pcie_mmio_alias;
+ 
+     /* Gigabit Ethernet */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->genet), errp)) {
+diff -ru a/hw/net/bcm2838_genet.c b/hw/net/bcm2838_genet.c
+--- a/hw/net/bcm2838_genet.c
++++ b/hw/net/bcm2838_genet.c
+@@ -135,6 +135,10 @@
+ 
+ #define GENET_DMA_ENABLE_MASK ((1U << 18) - 1)
+ 
++#define GENET_RBUF_64B_EN     (1U << 0)
++#define GENET_RBUF_ALIGN_2B   (1U << 1)
++#define GENET_TBUF_64B_EN     (1U << 0)
++
+ REG32(GENET_RDMA_LENGTH_STATUS,             0)
+ FIELD(GENET_RDMA_LENGTH_STATUS, OVERRUN,    0, 1)
+ FIELD(GENET_RDMA_LENGTH_STATUS, CRC_ERROR,  1, 1)
+@@ -421,29 +425,34 @@
+     return ((uint64_t)hi << 32) | lo;
+ }
+ 
+-static void bcm2838_genet_xmit_packet(NetClientState *s, void *packet,
++static void bcm2838_genet_xmit_packet(BCM2838GenetState *s, void *packet,
+                                       size_t size)
+ {
+-    uint8_t *buf = packet + sizeof(BCM2838GenetXmitStatus);
++    /* The status block is there only if the driver turned it on */
++    const bool has_status = s->regs.tbuf.ctrl & GENET_TBUF_64B_EN;
++    const size_t status_len = has_status ? sizeof(BCM2838GenetXmitStatus) : 0;
++    uint8_t *buf = packet + status_len;
+     size_t len;
+     uint16_t len_type;
+ 
+     /* We need the status block and a whole Ethernet header (len/type at 12) */
+-    if (size < sizeof(BCM2838GenetXmitStatus) + ETH_HLEN) {
++    if (size < status_len + ETH_HLEN) {
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "%s: TX frame too short (%zu bytes)\n", __func__, size);
+         return;
+     }
+ 
+-    len = size - sizeof(BCM2838GenetXmitStatus);
+-    net_checksum_calculate(buf, len, CSUM_ALL);
++    len = size - status_len;
++    if (has_status) {   /* without it nobody asks for checksums */
++        net_checksum_calculate(buf, len, CSUM_ALL);
++    }
+ 
+     len_type = lduw_be_p(buf + 12);
+     if (len_type < MAX_PAYLOAD_SIZE) {
+         stw_be_p(buf + 12, len);
+     }
+ 
+-    qemu_send_packet(s, buf, len);
++    qemu_send_packet(qemu_get_queue(s->nic), buf, len);
+ }
+ 
+ static uint64_t bcm2838_genet_tx(BCM2838GenetState *s, unsigned int ring_index,
+@@ -515,8 +524,7 @@
+         packet_off += buflength;
+ 
+         if (FIELD_EX32(desc_status, GENET_RDMA_LENGTH_STATUS, EOP) != 0) {
+-            bcm2838_genet_xmit_packet(qemu_get_queue(s->nic), s->tx_packet,
+-                                      packet_off);
++            bcm2838_genet_xmit_packet(s, s->tx_packet, packet_off);
+             packet_off = 0;
+         }
+ 
+@@ -898,7 +906,10 @@
+         hwaddr dma_buf_addr =
+             bcm2838_genet_make_u64(desc->address_hi, desc->address_lo);
+         MemTxResult mem_tx_result = MEMTX_OK;
+-        const size_t frame_off = sizeof(BCM2838GenetXmitStatus) + 2;
++        const bool has_status = s->regs.rbuf.ctrl & GENET_RBUF_64B_EN;
++        const size_t frame_off =
++            (has_status ? sizeof(BCM2838GenetXmitStatus) : 0) +
++            (s->regs.rbuf.ctrl & GENET_RBUF_ALIGN_2B ? 2 : 0);
+         uint8_t *frame_buf = dma_buf + frame_off;
+ 
+         bool crc_fwd = FIELD_EX32(s->regs.umac.cmd, GENET_UMAC_CMD, CRC_FWD);
+@@ -949,9 +960,11 @@
+          * We don't implement the hardware's partial RX checksum: report 0 and
+          * rely on the guest verifying checksums in software.
+          */
+-        stl_le_p(dma_buf + offsetof(BCM2838GenetXmitStatus, rx_csum), 0);
+-        stl_le_p(dma_buf + offsetof(BCM2838GenetXmitStatus, length_status),
+-                 desc->length_status);
++        if (has_status) {
++            stl_le_p(dma_buf + offsetof(BCM2838GenetXmitStatus, rx_csum), 0);
++            stl_le_p(dma_buf + offsetof(BCM2838GenetXmitStatus, length_status),
++                     desc->length_status);
++        }
+ 
+         mem_tx_result = address_space_write(&s->dma_as, dma_buf_addr,
+                                             MEMTXATTRS_UNSPECIFIED,
+diff -ru a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -2767,7 +2767,7 @@
+     XHCIState *xhci = ptr;
+     uint32_t ret;
+ 
+-    switch (reg) {
++    switch (reg & ~3) {
+     case 0x00: /* HCIVERSION, CAPLENGTH */
+         ret = 0x01000000 | LEN_CAP;
+         break;
+@@ -2826,7 +2826,7 @@
+     }
+ 
+     trace_usb_xhci_cap_read(reg, ret);
+-    return ret;
++    return extract32(ret, (reg & 3) * 8, size * 8);
+ }
+ 
+ static uint64_t xhci_port_read(void *ptr, hwaddr reg, unsigned size)
+@@ -3230,7 +3230,7 @@
+     .write = xhci_cap_write,
+     .valid.min_access_size = 1,
+     .valid.max_access_size = 4,
+-    .impl.min_access_size = 4,
++    .impl.min_access_size = 1,
+     .impl.max_access_size = 4,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+diff -ru a/include/hw/arm/bcm2838_pcie.h b/include/hw/arm/bcm2838_pcie.h
+--- a/include/hw/arm/bcm2838_pcie.h
++++ b/include/hw/arm/bcm2838_pcie.h
+@@ -33,6 +33,8 @@
+ #define BCM2838_PCIE_EXP_CAP_OFFSET 0xAC
+ #define BCM2838_PCIE_AER_CAP_OFFSET 0x100
+ 
++#define BCM2838_PCIE_MEM_WIN0_LO    0x400c
++#define BCM2838_PCIE_MEM_WIN0_HI    0x4010
+ #define BCM2838_PCIE_EXT_CFG_DATA   0x8000
+ #define BCM2838_PCIE_EXT_CFG_INDEX  0x9000
+ 
+@@ -66,6 +68,7 @@
+     MemoryRegion io_mmio;
+     MemoryRegion io_ioport_window;
+     MemoryRegion io_mmio_window;
++    MemoryRegion *outbound; /* what the ARM sees of the PCI address space */
+ 
+     qemu_irq irq[BCM2838_PCIE_NUM_IRQS];
+ };

@@ -1,0 +1,12 @@
+#!/bin/sh
+# thClaws in its cage, again and again. By itself it would run every tool without a question ("auto")
+# These tools are enough for work on files, and a question is a third as long. "tools = all" in claw.txt brings the others back
+tools=$(cat /run/state/tools 2> /dev/null)
+case ${tools:=Ls,Read,Write,Edit,Grep,Glob,Bash} in all) ;; *) set -- --allowed-tools "$tools" "$@" ;; esac
+while :; do
+  clear
+  cage --permission-mode ask "$@"
+  stty sane                                                    # killed, it leaves the terminal as it was, and then Enter is no Enter
+  printf '\nthClaws has ended (%s). Enter starts it again. ' "$?"
+  read -r _ || exit
+done

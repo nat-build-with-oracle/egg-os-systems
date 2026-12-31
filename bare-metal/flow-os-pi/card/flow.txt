@@ -1,0 +1,59 @@
+# Settings of this Raspberry Pi, which shows a voice as a moving orb.
+# Change them on any computer: put the SD card in, edit this file, save, and start the Pi again.
+# One setting on each line. A line that starts with # does nothing.
+
+# Your Wi-Fi, in the 2.4 GHz band only. Without a name it stays off. A network cable works without any setting: at a
+# Raspberry Pi 4 in its own socket, at a Raspberry Pi 3 A+ with a USB network adapter.
+# The password is that of a WPA2 network. Whoever has this SD card can read it. No password: an open network.
+# Country: two letters, like TH. It decides on which channels the Pi may send, and a network with a password needs it.
+wifi_name =
+wifi_password =
+wifi_country =
+
+# The name of this Pi in the network
+name = flow
+
+# The picture. It fills the monitor, which belongs into the HDMI socket next to the power socket if there are two. Fewer points: faster.
+# fps: at most so many pictures a second, 1 to 60.
+screen = 1280x720
+fps = 60
+
+# How the orb looks at the start: porthole or voice. Lines of text on it: on or off.
+# The bars of the porthole point in, those of the voice box out. To turn them around, write bars = out or bars = in in a line below "look".
+look = porthole
+text = on
+
+# A keyboard, if there is one: US, UK, DE, ES, FR, IT or DV (Dvorak).
+# V changes the look, the space bar turns the bars around, H hides the text, Ctrl held down gives it power, F1 opens the shell.
+keyboard = US
+
+# The microphone. auto: one in a USB socket, and without one the ReSpeaker 2-Mics HAT on the pins. usb or hat: only this one.
+microphone = auto
+
+# How loud it counts, from -20 to 40 dB. On a keyboard: + and -. With 18 the voice box moves about as much as the one of the Mac app.
+gain = 0
+
+# Speech to text, if there is a model for it on this card (ears.bin): on or off. The Pi does it by itself, and nothing leaves it.
+speech = on
+
+# A computer that gets every phrase, too, and sends back its text. For example: send_to = mac http://192.168.7.20:6414
+# Up to three lines like this. Whoever is in the same network may be able to listen: the sound goes there without encryption.
+send_to =
+
+# Are the answers of an agent heard, too? off; jack: from the 3.5 mm socket of a Raspberry Pi 3; home: from a loudspeaker that the computer in
+# "send_to" knows; hat: the loudspeaker at the ReSpeaker HAT V2.0. Only for "send_to = claw ...", and only if the bridge on that computer was started with a voice.
+voice = jack
+
+# Who may use the shell of this Pi from another computer, with ssh. Without a key nobody can, and nothing listens for them.
+# On that computer, "ssh-keygen -t ed25519" makes a key. What belongs here is the line in the file .ssh/id_ed25519.pub, for example:
+# ssh_key = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... name@laptop
+# Then: ssh ADDRESS. Up to four lines like this. Whoever has one of these keys can do everything here, also read what was said.
+ssh_key =
+
+# Who may also give this Pi a new system from another computer (tools/update.sh does it). One line with a key as above; it opens the shell, too.
+# Without a key nobody can.
+update_key =
+
+# The USB socket of a Raspberry Pi 3 A+: full (12 Mbit/s) or fast (480 Mbit/s). A USB microphone behind a hub needs full. Try fast for a network
+# adapter that does not work otherwise. A Raspberry Pi 4 finds the right speed by itself.
+usb = full

@@ -1,0 +1,19 @@
+#!/bin/sh
+# OpenWrt runs this before its services. Its own version waits 4 seconds for somebody who wants to repair a router, and then looks for a
+# place on the card where it can write. This one reads the settings. Nothing is ever written to the card; what changes is in /tmp, in memory.
+[ -n "$PREINIT" ] || exec /sbin/init
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+read -r _ _ card _ < /proc/self/mountinfo       # the numbers of the partition that Linux runs from: vnc.txt is on the one before it
+card=$(sed -n 's/^DEVNAME=//p' "/sys/dev/block/$card/uevent")
+mount -t vfat -o ro "/dev/${card%2}1" /boot
+
+# A Touch Display 2 is the work of Linux, see config.txt: there is no picture yet. For all others the firmware has made one
+if [ ! -e /sys/class/graphics/fb0 ]; then
+	modprobe -a i2c-bcm2835 i2c-mux-pinctrl rpi-panel-v2-regulator panel-ilitek-ili9881c goodix_ts vc4
+	/usr/lib/catlab/cable splash > /dev/console 2>&1
+fi
+
+mkdir -p /tmp/catlab
+/usr/lib/catlab/cable config /tmp/catlab > /tmp/catlab/network-is
+sed -i "/option device '[ew]/d" /tmp/catlab/network

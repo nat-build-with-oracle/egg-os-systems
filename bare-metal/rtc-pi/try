@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""The page, and a program that plays the Pi, on this computer: ./build, then ./try, and open the address in a browser. With ?look behind it the picture comes
+without a press; with ?say one can also write to the "Pi", which sends it back.
+
+  ./try [--port 8905] [--address IP]... [-- options for .work/play]
+
+It listens on 127.0.0.1 only. For others in the tailnet, and because a browser gives its microphone only to https:  tailscale serve --bg --https=8905 http://127.0.0.1:8905
+--address: where a browser finds the "Pi", if not the address of this computer in its network. May be there several times."""
+import argparse, http.server, json, pathlib, re, socket, subprocess, sys, threading
+LAB = pathlib.Path(__file__).resolve().parent
+KINDS = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8"}
+
+
+def here():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.connect(("192.0.2.1", 9)); return s.getsockname()[0]
+
+
+class Page(http.server.BaseHTTPRequestHandler):
+    def give(self, status, kind, body):
+        self.send_response(status)
+        for k, v in {"Content-Type": kind, "Content-Length": len(body), "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}.items(): self.send_header(k, str(v))
+        self.end_headers(); self.wfile.write(body)
+
+    def do_GET(self):
+        f = LAB / "page" / (self.path.partition("?")[0][1:] or "index.html")
+        if f.parent != LAB / "page" or f.suffix not in KINDS or not f.is_file(): return self.give(404, "text/plain", b"there is no such page\n")
+        self.give(200, KINDS[f.suffix], f.read_bytes())
+
+    def do_POST(self):
+        origin, n = self.headers.get("Origin", ""), int(self.headers.get("Content-Length") or 0)
+        if self.path != "/rtc" or not 0 < n < 4096 or origin.split("://")[-1] != self.headers.get("X-Forwarded-Host", self.headers.get("Host")): return self.give(403, "text/plain", b"only from the page itself\n")
+        try:
+            o = json.loads(self.rfile.read(n)); line = f"offer {o['name']} {o['password']} {o['fingerprint']} {int(o['picture'])} {int(o['sound'])}"
+            if not re.fullmatch(r"offer [\w+/-]{4,256} [\w+/-]{22,256} [0-9a-f]{64} -?\d{1,3} -?\d{1,3}", line, re.ASCII): raise ValueError
+        except (ValueError, KeyError, TypeError): return self.give(400, "text/plain", b"that is no offer\n")
+        with self.server.turn:
+            self.server.pi.stdin.write(line + "\n"); self.server.pi.stdin.flush(); said = self.server.pi.stdout.readline().split()
+        if said[:1] != ["answer"]: return self.give(200, KINDS[".js"], b'{"error": "the Pi says no"}')
+        _, name, password, fingerprint, port, picture, sound = said
+        self.give(200, "application/json", json.dumps(dict(name=name, password=password, fingerprint=fingerprint, address=self.server.addresses, port=int(port), picture=int(picture), sound=int(sound))).encode())
+
+    def log_message(self, *_): pass
+
+
+def main():
+    o = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    o.add_argument("--port", type=int, default=8905); o.add_argument("--address", action="append"); o.add_argument("more", nargs="*")
+    o = o.parse_args()
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", o.port), Page); s.turn, s.addresses = threading.Lock(), o.address or [here()]
+    s.pi = subprocess.Popen([LAB / ".work/play", *o.more], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    print(f"Ready on port {o.port}. The \"Pi\" is at {', '.join(s.addresses)}", file=sys.stderr, flush=True)
+    try: s.serve_forever()
+    except KeyboardInterrupt: pass
+    finally: s.pi.stdin.close(); s.pi.wait()
+
+
+if __name__ == "__main__": main()

@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""claw-linux in an emulated Raspberry Pi 3 A+ (QEMU, 512 MB): from the card of net-boot-pi, over a network of its own, which leads nowhere. In that network are the server of
+net-boot-pi, the way to the door (tools/pass-on.py) with a false model behind it (tools/model.py), and a computer to look at (tools/black.sh).
+
+  run up [--size 1280x720] [--wifi]     a new card, power on. --wifi: no cable, but the Pi's own chip
+  run plug | unplug     cable in | out     keyboard     button down | up     power on | off
+  run type TEXT         on the keyboard: small letters, digits, spaces; "ENTER" and "ctrl-spc" as words of their own
+  run shot [FILE.png]   the monitor
+  run log               what came out of the serial port
+  run sh COMMAND ...    in the root shell on its serial port
+  run asked             what the false model was asked
+  run rm                stop it, throw the card away
+
+It needs docker and Python on Linux. BROWSER_LINUX_NAME=browser-claw-other ./run ... is another Pi beside the first one."""
+import hashlib, importlib.machinery, importlib.util, json, os, pathlib, re, secrets, shutil, subprocess, sys, time
+
+LAB = pathlib.Path(__file__).resolve().parent
+os.environ.setdefault("BROWSER_LINUX_NAME", "browser-claw-linux")
+l = importlib.machinery.SourceFileLoader("browser_run", str(LAB.parent / "browser-linux/run")); sys.dont_write_bytecode = True
+pi = importlib.util.module_from_spec(importlib.util.spec_from_loader("browser_run", l)); l.exec_module(pi)          # containers, QEMU's socket, the shell on the serial port
+pi.LAB = LAB; pi.WORK = pathlib.Path(os.environ.get("CLAW_LINUX_WORK", LAB / ".work")).resolve(); pi.RUN = pi.WORK / "runs" / pi.NAME
+inside, qmp, serial, power, rm, unplug, cable, button, dhcp = pi.inside, pi.qmp, pi.serial, pi.power, pi.rm, pi.unplug, pi.cable, pi.button, pi.dhcp
+RUN, NAME = pi.RUN, pi.NAME
+plug = pi.plug
+
+
+def picture(): return pi.picture()
+
+
+def shell(command, seconds=30):                                # as in browser-linux, but a Thai letter that two reads have cut in half stays whole
+    seen, n, end = b"", time.time_ns() % 10**8, time.time() + seconds
+    with pi.connect("serial.sock") as s:
+        s.settimeout(.2)
+        def read():
+            nonlocal seen
+            try: seen += s.recv(65536).replace(b"\r", b"")
+            except TimeoutError: pass
+            if time.time() > end: raise TimeoutError(f"the shell does not answer: {seen[-200:]!r}")
+        while not re.search(rb"[#$] (\x1b\[6n)?$", seen):
+            s.sendall(b"\n")
+            for _ in range(3): read()
+        s.sendall(f'x=$({command} 2>&1); echo "BEG""IN{n}\n$x\nEN""D{n}"\n'.encode())
+        while not (found := re.search(rf"BEGIN{n}\n(.*)\nEND{n}\n".encode(), seen, re.S)): read()
+    return found[1].decode(errors="replace")
+
+
+def new(air="", settings=None, drop=(), system="claw-emulator", key="", serve="/work/serve", let_in=True, keep=False, old=False, direct=None):      # keep: a card with room for the system that the loader keeps. settings: a dictionary for claw.txt; what is in "drop" stays empty. False: no claw.txt at all
+    if pi.running(): sys.exit("it runs already: ./run rm")
+    if RUN.exists(): shutil.rmtree(RUN)
+    RUN.mkdir(parents=True)
+    tools = pi.sh(LAB / "build", "tools-name").stdout.strip()
+    pi.sh("docker", "run", "-d", "--rm", "--init", "--name", NAME, "--memory", "2g", "--memory-swap", "2g", "--cpus", "4", "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun", "--network", "none",
+          "-v", f"{LAB}:/lab:ro", "-v", f"{pi.NET_BOOT}:/net-boot:ro", "-v", f"{pi.WORK}:/work:ro", "-v", f"{RUN}:/pi", tools, "/lab/tools/room.sh", os.getuid())
+    while inside("test", "-e", "/tmp/room", check=False).returncode: time.sleep(.1)
+    token = secrets.token_hex(24); (RUN / "token").touch(0o600); (RUN / "token").write_text(token)
+    inside("sh", "-c", "umask 077; dropbearkey -t ed25519 -f /pi/claw.key > /dev/null 2>&1; dropbearkey -y -f /pi/claw.key | grep ^ssh-ed25519 | cut -d' ' -f1,2 > /pi/claw.pub")
+    host = inside("/lab/tools/black.sh", "/pi/claw.pub", user="0").stdout.strip().splitlines()[-1]
+    inside("sh", "-c", f"exec python3 -IB /lab/tools/model.py 10.0.5.3:6418 {token} /pi/asked.jsonl >> /pi/model.log 2>&1", detach=True)      # a door that notes heads as well
+    if air: (RUN / "air").write_text("both")
+    if direct is not None: far()
+    if not let_in: let(False)
+    pass_on()
+    if serve == "/pi/serve": (RUN / "serve").mkdir()
+    inside("sh", "-c", "exec python3 -IB /net-boot/tools/server.py " + serve + " --listen 10.0.5.2 >> /pi/server.log 2>&1", detach=True)
+    shutil.copy(pi.NET_BOOT / ".work/out/net-boot-pi.img", RUN / "card.img"); os.truncate(RUN / "card.img", 512 << 20 if keep else 64 << 20)
+    if old: old_card()
+    text = inside("mcopy", "-n", "-i", "/pi/card.img@@4M", "::boot.txt", "-").stdout
+    if old: text = re.sub(r"(?m)^keep *=.*\n", "", text)
+    text = re.sub(r"(?m)^server *=.*$", "server = 10.0.5.2", re.sub(r"(?m)^system *=.*$", f"system = {system}", re.sub(r"(?m)^key *=.*$", f"key = {key}", text)))
+    if air: text = re.sub(r"(?m)^wifi_name *=.*$", "wifi_name = cat lab", re.sub(r"(?m)^wifi_password *=.*$", "wifi_password = warm paws", text))
+    inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "-", "::boot.txt", input=text)
+    if settings is not False:
+        said = {"door": "http://10.0.5.2:6417/api/coding/paas/v4", "token": token, "model": "false-model", "look": "root@10.0.5.2", "look_host_key": host} | ({} if direct is None else {"door": "https://door.test/api/coding/paas/v4", "token": "", "time": "time.test"}) | (settings or {})
+        mine = (LAB / "card/claw.txt").read_text()
+        for k, v in said.items(): mine = re.sub(rf"(?m)^{k} *=.*$", lambda _: f"{k} = {'' if k in drop else v}", mine)
+        (RUN / "mine").mkdir(); (RUN / "mine/claw.txt").write_text(mine, newline="\r\n")
+        if "key" not in drop: shutil.copy(RUN / "claw.key", RUN / "mine")
+        inside("/lab/tools/add-to-card.sh", "/pi/card.img", "/pi/mine")      # as for a real card
+    if direct: model_key(direct)
+    dhcp(True)
+    if direct is not None: dhcp(False); names()
+
+
+def names():                                                   # as dhcp(True), and it knows two names
+    while not inside("pgrep", "-x", "dnsmasq", user="0", check=False).returncode: time.sleep(.1)
+    inside("dnsmasq", "--interface=br0", "--bind-interfaces", "--except-interface=lo", "--user=root", "--dhcp-leasefile=/tmp/leases", "--no-hosts", "--no-resolv", "--dhcp-range=10.0.5.15,10.0.5.16,2m",
+           "--dhcp-sequential-ip", "--dhcp-authoritative", "--log-facility=/tmp/dnsmasq.log", "--address=/door.test/10.0.5.2", "--address=/time.test/10.0.5.2", user="0")
+
+
+def model_key(key): inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "-", "::model.key", input=key + "\n")      # by hand, as Nat would: no tool of ours writes it
+
+
+def far():                                                     # test/far.py, with certificates made in OUT/far by ./prove
+    (RUN / "far.mode").write_text("good")
+    inside("sh", "-c", "exec python3 -IB /lab/test/far.py 10.0.5.2 /work/prove/far /work/prove/far/model.key /pi/far.mode /pi/asked.jsonl >> /pi/far.log 2>&1", detach=True, user="0")
+
+
+def old_card():                                                # as the card of 28 December 2026: the loader .1835, one partition, nobody has heard of "keep"
+    loader = pi.WORK / "in/old-loader.img"
+    if hashlib.sha256(loader.read_bytes()).hexdigest() != "9436a49d192c8c7aecb9375d8524b9fa70b14fb0b2c6b53787fc50660f664f95": sys.exit(f"{loader} is not the loader v26.12.28-alpha.1835")
+    with open(RUN / "card.img", "r+b") as f: f.seek(462); f.write(bytes(16))
+    os.truncate(RUN / "card.img", 64 << 20); os.truncate(RUN / "card.img", 512 << 20)
+    inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/work/in/old-loader.img", "::kernel8.img")
+
+
+def let(in_):                                                  # is the key of the Pi in the authorized_keys over there?
+    inside("mv", *(["/tmp/not-yet", "/tmp/black/.ssh/authorized_keys"] if in_ else ["/tmp/black/.ssh/authorized_keys", "/tmp/not-yet"]), user="0")
+
+
+def pass_on(hour=120):                                                  # the chip of the Pi gets another address than the adapter, 10.0.5.16
+    also = "--only 10.0.5.16" if (RUN / "air").exists() else ""
+    inside("sh", "-c", f"exec python3 -IB /lab/tools/pass-on.py --door '/lab/tools/model.py --once /pi/asked.jsonl' --token /pi/token --only 10.0.5.15 {also} --hour {hour} --listen 10.0.5.2:6417 >> /pi/pass-on.log 2>&1", detach=True)
+
+
+def keyboard(new=True):                                        # behind a hub, as on a real 3 A+, which has one socket only: the adapter and a keyboard. new=False: nothing was plugged in before
+    if new: unplug(); time.sleep(1)
+    qmp("device_add", driver="usb-hub", id="hub", bus="usb-bus.0", port="1"); plug_hub(); qmp("device_add", driver="usb-kbd", id="keys", bus="usb-bus.0", port="1.2")
+
+
+def unplug_hub(): qmp("device_del", id="hub")                  # and all that hangs on it
+def plug_hub(): qmp("device_add", driver="usb-net", id="adapter", netdev="lan", bus="usb-bus.0", port="1.1", mac="00:00:5e:00:53:0a")
+
+
+def press(*names): qmp("send-key", keys=[{"type": "qcode", "data": k} for k in names]); time.sleep(.15)
+
+
+def type_(text):
+    for w in re.split(r"(\s+)", text):
+        if w == "ENTER": press("ret")
+        elif re.fullmatch(r"(ctrl|alt|shift)-\w+", w): press(*w.split("-"))
+        else:
+            for c in w: press(*({" ": ["spc"], "-": ["minus"], "/": ["slash"], ".": ["dot"], ",": ["comma"], ";": ["semicolon"], "'": ["apostrophe"]}.get(c) or (["shift", c.lower()] if c.isupper() else [c])))
+
+
+def asked(): return [json.loads(l) for l in (RUN / "asked.jsonl").read_text().splitlines()] if (RUN / "asked.jsonl").exists() else []
+
+
+def main(args):
+    what, rest = (args[0] if args else ""), args[1:]
+    if what == "up":
+        size = rest[rest.index("--size") + 1] if "--size" in rest else "1280x720"; air = "own" if "--wifi" in rest else ""
+        print(pi.sh(LAB / "build", "pack", "--emulator", "--name", "claw-emulator").stdout, end=""); new(air); power(True, size); air or plug()
+    elif what == "plug": plug()
+    elif what == "unplug": unplug()
+    elif what == "keyboard": keyboard()
+    elif what == "cable" and rest in (["in"], ["out"]): cable(rest == ["in"])
+    elif what == "button" and rest in (["down"], ["up"]): button(rest == ["down"])
+    elif what == "power" and rest in (["on"], ["off"]): power(rest == ["on"])
+    elif what == "type" and rest: type_(" ".join(rest))
+    elif what == "shot": to = pathlib.Path(pi.START, rest[0] if rest else "shown.png"); shutil.copy(picture(), to); print(to)
+    elif what == "log": print(serial(), end="")
+    elif what == "sh" and rest: print(shell(" ".join(rest)))
+    elif what == "asked": print(json.dumps(asked(), ensure_ascii=False, indent=1))
+    elif what == "rm": rm()
+    else: sys.exit(__doc__)
+
+
+if __name__ == "__main__": main(sys.argv[1:])

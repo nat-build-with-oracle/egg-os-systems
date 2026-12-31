@@ -1,0 +1,23 @@
+Calls without an end have to end as a trap. These two operations did not look how much of the processor's stack is left: call_ref, and a continuation that resumes a
+new one. test/programs/calls-ref.wat and resumes.wat.
+
+--- a/source/m3_exec.h
++++ b/source/m3_exec.h
+@@ -977,6 +977,8 @@
+ // reference the validator only knows as $t, and null has to trap.
+ d_m3Op(CallRef)
+ {
++    d_m3CheckNativeStack();
++
+     IM3Function function = slot(IM3Function);
+     IM3FuncType type = immediate(IM3FuncType);
+     i32         stackOffset = immediate(i32);
+@@ -2841,6 +2843,8 @@
+ // is written once.
+ d_m3Op(Resume)
+ {
++    d_m3CheckNativeStack();
++
+     IM3Runtime      runtime = m3MemRuntime(_mem);
+     IM3FuncType     contFuncType = immediate(IM3FuncType);
+     i32             contSlot = immediate(i32);

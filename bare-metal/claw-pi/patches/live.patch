@@ -1,0 +1,190 @@
+# Somebody looks from a browser (src/live.cpp): laid over terminal.patch
+--- a/card/flow.txt
++++ b/card/flow.txt
+@@ -36,6 +36,10 @@
+ # With thClaws only: how much longer the lines in the orb get when somebody speaks, 1 to 50 times. A noise does not move them. In the shell: voice_bars 15
+ voice_bars = 10
+ 
++# With thClaws only: may somebody look at this screen and hear this microphone from a browser? on or off. The Pi asks its bridge whether anybody wants to,
++# and the monitor says so as long as somebody does. Muted with the button of the HAT, nobody hears anything.
++webrtc = off
++
+ # With thClaws only: the noise of the room, as of a fan, is turned down before a sentence goes out: on or off. In the shell: quiet off
+ quiet = on
+ 
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -26,6 +26,7 @@
+     int width, height, fps;                                    // of the picture; fps: at most, up to 60
+     int gain;                                                  // dB
+     int voice_bars;                                            // claw: so many times longer are the lines of a voice
++    bool webrtc;                                               // claw: the bridge may say that somebody wants to look from a browser
+     bool less_noise;                                           // claw: turned down in a sentence before it goes out
+     bool voice, outward, words;                                // the look, the bars, the lines of text
+     char keyboard[3];                                          // its layout, one of those that Circle has
+--- a/src/core/settings.c
++++ b/src/core/settings.c
+@@ -238,6 +238,7 @@
+     if (is(key, "name")) return host(value, s) ? NULL : "takes letters, digits and \"-\", at most 30";
+     if (is(key, "screen")) return size(value, s) ? NULL : "needs a size from 640x400 to 1920x1200, for example 1280x720";
+     if (is(key, "fps")) return whole(value, 1, 60, &s->fps) ? NULL : "needs a number from 1 to 60";
++    if (is(key, "webrtc")) return choice(value, "off", "on", &s->webrtc) ? NULL : "is \"on\" or \"off\"";
+     if (is(key, "voice_bars")) return whole(value, 1, 50, &s->voice_bars) ? NULL : "needs a number from 1 to 50 (times)";
+     if (is(key, "gain")) return whole(value, -20, 40, &s->gain) ? NULL : "needs a number from -20 to 40 (dB)";
+     if (is(key, "look")) {
+--- a/src/pi/Makefile
++++ b/src/pi/Makefile
+@@ -1,18 +1,28 @@
+ # Makes kernel8-rpi4.img or kernel8.img in the current directory, for the board that Circle was made for. Called by ../../build, which says where everything is: LAB, CIRCLEHOME
+ CORE = console ears ears-file ears-math ears-mel ears-tidy ears-words flow hid letters letters-px mlkem pace phrase pointer said settings sound speech ssh text thai thai-font thai-words v3d
+-PI = main log card screen cores mic hat speaker usb net wifi web state shell listen remote times loops gpu bench update leave ralink ralink-air
++PI = main log card screen cores mic hat speaker usb net wifi web state shell listen remote times loops gpu bench update leave ralink ralink-air live
+ CRYPTO = monocypher monocypher-ed25519# from the tool box, for ssh. SHA-256 comes with wpa_supplicant
+ 
+-OBJS = $(addsuffix .o, $(PI) $(CORE) $(CRYPTO) $(EXTRA))
++# For live.cpp: ../live is rtc-pi's core, an encoder and Mbed TLS
++LIVE = $(LAB)/src/live
++MBEDTLS = $(patsubst $(LIVE)/mbedtls/library/%.c, mbed/%, $(wildcard $(LIVE)/mbedtls/library/*.c))
++
++OBJS = $(addsuffix .o, $(PI) $(CORE) $(CRYPTO) $(EXTRA) rtc minih264 $(MBEDTLS))
+ LIBS = $(addprefix $(CIRCLEHOME)/addon/, wlan/hostap/wpa_supplicant/libwpa_supplicant.a wlan/libwlan.a fatfs/libfatfs.a SDCard/libsdcard.a) \
+        $(foreach lib, sound net sched usb input fs, $(CIRCLEHOME)/lib/$(lib)/lib$(lib).a) $(CIRCLEHOME)/lib/libcircle.a
+ 
+-VPATH = $(LAB)/src/pi:$(LAB)/src/core:/opt/monocypher
++VPATH = $(LAB)/src/pi:$(LAB)/src/core:/opt/monocypher:$(LIVE)
+ C_STANDARD = -std=gnu11
+ WARNINGS = -Wall -Wextra -Wno-unused-parameter
+ 
+ include $(CIRCLEHOME)/Rules.mk
+-INCLUDE += -I /opt/monocypher -I /opt/mlkem -I $(CIRCLEHOME)/addon/wlan/hostap/src
++INCLUDE += -I /opt/monocypher -I /opt/mlkem -I $(CIRCLEHOME)/addon/wlan/hostap/src -I $(LIVE) -I $(LIVE)/mbedtls/include
++DEFINE += -DMBEDTLS_CONFIG_FILE='"rtc-mbedtls.h"'
++
++mbed/%.o: $(LIVE)/mbedtls/library/%.c
++	@mkdir -p mbed
++	@$(CC) $(CFLAGS) $(C_STANDARD) -w -I $(LIVE)/mbedtls/library -c -o $@ $<
++minih264.o: CFLAGS += -w -O3 -DNDEBUG
+ 
+ # The processor of a Pi 3 can get two patterns of instructions wrong: a multiplication right after a load or store (Arm's erratum 835769), and an address at the
+ # end of a page of memory (843419). No emulator shows that. ../../tools/a53.py looks whether these flags did their work
+--- a/src/pi/cores.cpp
++++ b/src/pi/cores.cpp
+@@ -3,6 +3,7 @@
+ #include "pi.h"
+ #include "claw.h"
+ #include "bars.h"
++#include "live.h"
+ #include "../core/pace.h"
+ #include <circle/memory.h>
+ #include <circle/multicore.h>
+@@ -113,7 +114,7 @@
+ {
+     asm volatile("msr DAIFSet, #2");
+     uint64_t t = __atomic_load_n(&ticket, __ATOMIC_ACQUIRE);
+-    if (idle(t) && !(writer ? may_write() : spare())) asm volatile("dsb sy; wfi");
++    if (idle(t) && !(writer ? may_write() || live_ready() : spare())) asm volatile("dsb sy; wfi");
+     asm volatile("msr DAIFClr, #2; isb");
+ }
+ 
+@@ -240,6 +241,7 @@
+         for (int x = front.bar; x < front.bar + width / 64; x++) row[x] = 0xffffff;
+     }
+     if (front.pointer) dot(rows, pitch, width, y0, y1, front.x, front.y);
++    live_rows(rows, pitch, width, y0, y1);
+ }
+ 
+ static void prepare(const struct sound_frame *s, const struct mic *m)      // before the drawing begins, on core 1
+@@ -386,12 +388,14 @@
+         uint32_t *to = screen_page(page);
+         if (claw && front.console) claw_orb(large, -1, NULL);
+         else if (claw) flow = claw_orb(large, page, &to);
++        live_before(!claw || front.console);
+         flow_frame(flow, &l, to, screen.pitch);
+         for (int part = 0; part < FLOW_STEPS; part++) {
+             if (stop) never_again();
+             together(part);
+             turn_look();
+         }
++        if (live_after()) CMultiCoreSupport::SendIPI(WRITER, IPI_USER);
+         uint64_t end = clock_us();
+         __atomic_store_n(&needed, false, __ATOMIC_RELEASE);    // pause() calls core 3, if there is a phrase
+         const float took = (float)(end - start) / 1000;
+@@ -474,7 +478,7 @@
+             lead();
+         }
+         while (!stop)
+-            if (!(core == WRITER && think(true)) && !help() && !think(false)) wait_for_work(core == WRITER);
++            if (!(core == WRITER && (live_encode() || think(true))) && !help() && !think(false)) wait_for_work(core == WRITER);
+         never_again();
+     }
+     void IPIHandler(unsigned core, unsigned ipi) override
+--- a/src/pi/main.cpp
++++ b/src/pi/main.cpp
+@@ -1,6 +1,7 @@
+ // The start on the bare Pi: the parts of Circle that everything else needs, the card with the settings, and then the picture first,
+ // everything else after it.
+ #include "pi.h"
++#include "live.h"
+ #if RASPPI >= 4
+ #include <circle/bcm2711int.h>
+ #else
+@@ -243,6 +244,7 @@
+     net_start();
+     wifi_start();
+     speech_start();
++    live_start();
+     new Watch(&speed);
+     new Rest;
+     for (;;) scheduler.Sleep(1000);
+--- a/src/pi/mic.cpp
++++ b/src/pi/mic.cpp
+@@ -3,6 +3,7 @@
+ // is long enough for whoever is late.
+ #include "pi.h"
+ #include "claw.h"
++#include "live.h"
+ #include <circle/devicenameservice.h>
+ #include <circle/sched/scheduler.h>
+ #include <circle/sound/usbsoundbasedevice.h>
+@@ -130,7 +131,11 @@
+ static struct hat known;
+ struct hat hat(void) { return known; }
+ 
+-static void from_hat(const int16_t (*from)[2], unsigned n) { if (!usb) put(*from, 2, n); }
++static void from_hat(const int16_t (*from)[2], unsigned n)
++{
++    static int16_t far[480][2];                                // somebody speaks from a browser: that takes the place of what the HAT hears
++    if (!usb) put(n <= 480 && live_voice(far, n) ? *far : *from, 2, n);
++}
+ 
+ class Hat : public CTask
+ {
+--- a/src/pi/pi.h
++++ b/src/pi/pi.h
+@@ -186,5 +186,6 @@
+ int speaker_put(const int16_t *from, unsigned n);              // 48000 Hz, one channel -> so many it has taken: there is room for 2.7 s. -1: it does not work
+ bool speaker_plays(void);                                      // there is still something to hear
+ unsigned speaker_left(void);                                   // so many samples of what it has taken were not heard yet
++bool speaker_copy(uint32_t *at, int16_t *to, unsigned n);      // for somebody who listens elsewhere: the next n samples that were played, from *at on. false: not so many
+ void speaker_stop(void);                                       // what is still to come is thrown away
+ 
+ // ---- usb.cpp: the ports, keyboards and pointers
+--- a/src/pi/speaker.cpp
++++ b/src/pi/speaker.cpp
+@@ -90,6 +90,16 @@
+     return works();                                            // the DMA may have stopped just when the last samples came
+ }
+ 
++bool speaker_copy(uint32_t *at, int16_t *to, unsigned n)
++{
++    const uint32_t end = __atomic_load_n(&played, __ATOMIC_ACQUIRE);
++    if (end - *at > ROOM / 4) *at = end - least(end, CHUNK);   // the first time, or too late
++    if (end - *at < n) return false;
++    for (unsigned i = 0; i < n; i++) to[i] = queue[(*at + i) % ROOM];
++    *at += n;
++    return true;
++}
++
+ unsigned speaker_left(void) { return given - __atomic_load_n(&played, __ATOMIC_ACQUIRE); }
+ void speaker_stop(void) { if (speaker_plays()) ends = true; }
+ 

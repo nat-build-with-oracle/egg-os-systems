@@ -1,0 +1,168 @@
+--- a/sf-nano-core/src/module/parser.rs
++++ b/sf-nano-core/src/module/parser.rs
+@@ -314,7 +314,7 @@
+     parser: fn(&mut Payload<'a>) -> Result<T, WasmError>,
+ ) -> Result<collections::Vec<T>, WasmError> {
+     let count = payload.read_leb128_u32()?;
+-    let mut vec = collections::Vec::with_capacity(count as usize);
++    let mut vec = collections::Vec::with_capacity((count as usize).min(1024));
+     for _ in 0..count {
+         vec.push(parser(payload)?);
+     }
+@@ -552,7 +552,7 @@
+             let tag = payload.read_u8()?;
+             let is_final = tag == 0x4F;
+             let supertype_count = payload.read_leb128_u32()?;
+-            let mut supertypes = collections::Vec::with_capacity(supertype_count as usize);
++            let mut supertypes = collections::Vec::with_capacity((supertype_count as usize).min(1024));
+             for _ in 0..supertype_count {
+                 supertypes.push(payload.read_leb128_u32()?);
+             }
+@@ -578,7 +578,7 @@
+         }
+         0x5F => {
+             let field_count = payload.read_leb128_u32()?;
+-            let mut fields = collections::Vec::with_capacity(field_count as usize);
++            let mut fields = collections::Vec::with_capacity((field_count as usize).min(1024));
+             for _ in 0..field_count {
+                 fields.push(parse_fieldtype(payload)?);
+             }
+@@ -622,7 +622,7 @@
+ 
+ fn parse_type_section(payload: &mut Payload) -> Result<collections::Vec<Rc<DefType>>, WasmError> {
+     let count = payload.read_leb128_u32()?;
+-    let mut types = collections::Vec::with_capacity(count as usize);
++    let mut types = collections::Vec::with_capacity((count as usize).min(1024));
+     let mut i = 0;
+     let mut next_rec_group_id = 0u32;
+ 
+@@ -974,7 +974,7 @@
+ 
+     let num_local_groups = payload.read_leb128_u32()?;
+     let mut total_locals = 0u32;
+-    let mut local_groups = collections::Vec::with_capacity(num_local_groups as usize);
++    let mut local_groups = collections::Vec::with_capacity((num_local_groups as usize).min(1024));
+ 
+     for _ in 0..num_local_groups {
+         let count = payload.read_leb128_u32()?;
+--- a/sf-nano-core/src/op_decoder.rs
++++ b/sf-nano-core/src/op_decoder.rs
+@@ -435,7 +435,7 @@
+                 let block_type = decode_block_type(payload)?;
+                 let n = payload.read_leb128_u32()?;
+                 let mut catches: collections::Vec<CatchClause> =
+-                    collections::Vec::with_capacity(n as usize);
++                    collections::Vec::with_capacity((n as usize).min(1024));
+                 for _ in 0..n {
+                     let tag = payload.read_u8()?;
+                     let (kind, tag_idx) = match tag {
+--- a/sf-nano-core/src/vm/entities.rs
++++ b/sf-nano-core/src/vm/entities.rs
+@@ -271,17 +271,14 @@
+         })
+     }
+ 
+-    pub(crate) fn new(limits: Limits, value_type: ValueType) -> Self {
++    pub(crate) fn new(limits: Limits, value_type: ValueType) -> Result<Self, WasmError> {
+         let initial_size = limits.min();
+-        TableInst {
+-            elements: Rc::new(RefCell::new(collections::vec![
+-                RefValue::null();
+-                initial_size
+-            ])),
++        Ok(TableInst {
++            elements: Rc::new(RefCell::new(filled(RefValue::null(), initial_size)?)),
+             revision: Rc::new(Cell::new(0)),
+             limits,
+             value_type,
+-        }
++        })
+     }
+ 
+     #[inline]
+@@ -301,6 +298,15 @@
+     }
+ }
+ 
++/// wasi-pi: `vec![value; n]` where a module has chosen `n`. If there is not so much memory, the module gets refused, and that is all.
++pub(crate) fn filled<T: Clone>(value: T, n: usize) -> Result<collections::Vec<T>, WasmError> {
++    let mut vec = collections::Vec::new();
++    vec.try_reserve_exact(n)
++        .map_err(|_| WasmError::trap("not enough memory for the module"))?;
++    vec.resize(n, value);
++    Ok(vec)
++}
++
+ #[derive(Debug)]
+ pub(crate) struct MemBacking {
+     pub(crate) data: collections::Vec<u8>,
+--- a/sf-nano-core/src/vm/interpreter/exec.rs
++++ b/sf-nano-core/src/vm/interpreter/exec.rs
+@@ -30,7 +30,9 @@
+ use crate::utils::limits::{Limitable, Limits};
+ use crate::value_type::{AbstractHeapType, HeapType, RefType, ValueType};
+ use crate::vm::engine::Engine;
+-use crate::vm::entities::{check_memory_quota, Caller, GlobalInst, MemBacking, MemInst, TableInst};
++use crate::vm::entities::{
++    check_memory_quota, filled, Caller, GlobalInst, MemBacking, MemInst, TableInst,
++};
+ use crate::vm::imports::{Import, ImportValue, ImportedFunction, ImportedGlobal};
+ use crate::vm::link::{
+     ref_type_matches, FuncEntry, InstanceBackref, InstanceId, InstanceLease, InstanceToken,
+@@ -1311,7 +1313,7 @@
+                     let initial_bytes = limits.min() * crate::constants::WASM_PAGE_SIZE;
+                     MemInst {
+                         backing: Rc::new(RefCell::new(MemBacking {
+-                            data: vec![0u8; initial_bytes],
++                            data: filled(0u8, initial_bytes)?,
+                             host_callback_borrowed: Cell::new(false),
+                             #[cfg(sf_has_guard_pages)]
+                             guard: None,
+@@ -1545,14 +1547,14 @@
+             let entries = match (&shared_from_import, shared_out) {
+                 (Some(inst), _) => TableEntries::Shared(inst.clone()),
+                 (None, true) => {
+-                    let inst = TableInst::new(limits.clone(), t.value_type());
++                    let inst = TableInst::new(limits.clone(), t.value_type())?;
+                     inst.elements_mut().resize(
+                         limits.min(),
+                         machine_raw_to_ref(init_slot, SLOT_GP_UNIT_BYTES),
+                     );
+                     TableEntries::Shared(inst)
+                 }
+-                (None, false) => TableEntries::Private(vec![init_slot; limits.min() as usize]),
++                (None, false) => TableEntries::Private(filled(init_slot, limits.min() as usize)?),
+             };
+             tables.push(TableState {
+                 entries,
+--- a/sf-nano-core/src/vm/jit/entities.rs
++++ b/sf-nano-core/src/vm/jit/entities.rs
+@@ -169,7 +169,7 @@
+         }
+         let initial_bytes = self.limits.min() * crate::constants::WASM_PAGE_SIZE;
+         if backing.data.len() < initial_bytes {
+-            backing.data = collections::vec![0u8; initial_bytes];
++            backing.data = crate::vm::entities::filled(0u8, initial_bytes)?;
+         }
+         Ok(())
+     }
+--- a/sf-nano-core/src/vm/jit/instantiate.rs
++++ b/sf-nano-core/src/vm/jit/instantiate.rs
+@@ -466,7 +466,7 @@
+         for table in &mod_tables {
+             match table.def() {
+                 TableDef::Local(_spec) => {
+-                    tables.push(TableInst::new(table.limits().clone(), table.value_type()));
++                    tables.push(TableInst::new(table.limits().clone(), table.value_type())?);
+                 }
+                 TableDef::Import {
+                     module: mod_name,
+@@ -539,7 +539,7 @@
+                                     revision,
+                                 )
+                             } else {
+-                                TableInst::new(*import_limits, table.value_type())
++                                TableInst::new(*import_limits, table.value_type())?
+                             };
+                             tables.push(table_inst);
+                         }

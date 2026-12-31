@@ -1,0 +1,107 @@
+Eleven operations that are wrong on purpose. Nobody shall use this: it is there to see how sharp the random programs of ../../dice.py are. i32.shl turns the number instead of
+shifting it, f32.add and f64.add subtract, i32.div_u divides as if there were a sign, and seven loads take or leave the sign wrongly.
+
+  just wasi-pi white WRONG=1 compare wasm3
+  just wasi-pi dice wasm3-wrong
+
+--- a/source/m3_exec.h
++++ b/source/m3_exec.h
+@@ -395,7 +395,7 @@
+ 
+ d_m3OpFunc_i (i32, Subtract,            OP_SUB_32)  d_m3OpFunc_i (i64, Subtract,            OP_SUB_64)
+ 
+-#define OP_SHL_32(X,N) ((X) << ((u32)(N) % 32))
++#define OP_SHL_32(X,N) rotl32((X),(N))
+ #define OP_SHL_64(X,N) ((X) << ((u64)(N) % 64))
+ #define OP_SHR_32(X,N) ((X) >> ((u32)(N) % 32))
+ #define OP_SHR_64(X,N) ((X) >> ((u64)(N) % 64))
+@@ -490,11 +490,11 @@
+ #  if d_m3HasFloat
+ // Without these a float result round-trips through _fp0 and a separate SetSlot, which
+ // on float-heavy code is about one dispatch in five.
+-d_m3FoldCommutativeOp_f(f32, Add,          M3_OPER_A, +, canon_nan_f32)
++d_m3FoldCommutativeOp_f(f32, Add,          M3_OPER_A, -, canon_nan_f32)
+ d_m3FoldOp_f           (f32, Subtract,     M3_OPER_A, -, canon_nan_f32)
+ d_m3FoldCommutativeOp_f(f32, Multiply,     M3_OPER_A, *, canon_nan_f32)
+ d_m3FoldOp_f           (f32, Divide,       M3_OPER_A, /, canon_nan_f32)
+-d_m3FoldCommutativeOp_f(f64, Add,          M3_OPER_A, +, canon_nan_f64)
++d_m3FoldCommutativeOp_f(f64, Add,          M3_OPER_A, -, canon_nan_f64)
+ d_m3FoldOp_f           (f64, Subtract,     M3_OPER_A, -, canon_nan_f64)
+ d_m3FoldCommutativeOp_f(f64, Multiply,     M3_OPER_A, *, canon_nan_f64)
+ d_m3FoldOp_f           (f64, Divide,       M3_OPER_A, /, canon_nan_f64)
+@@ -503,7 +503,7 @@
+ #endif // d_m3FoldSetLocal
+ 
+ #if d_m3HasFloat
+-d_m3CommutativeArithOp_f(f32, Add,         +)      d_m3CommutativeArithOp_f(f64, Add,         +)
++d_m3CommutativeArithOp_f(f32, Add,         -)      d_m3CommutativeArithOp_f(f64, Add,         -)
+ d_m3CommutativeArithOp_f(f32, Multiply,    *)      d_m3CommutativeArithOp_f(f64, Multiply,    *)
+ d_m3ArithOp_f(f32, Subtract,               -)      d_m3ArithOp_f(f64, Subtract,               -)
+ d_m3ArithOp_f(f32, Divide,                 /)      d_m3ArithOp_f(f64, Divide,                 /)
+@@ -514,7 +514,8 @@
+ d_m3OpFunc_i(u64, Rotl, rotl64)
+ d_m3OpFunc_i(u64, Rotr, rotr64)
+ 
+-d_m3OpMacro_i(u32, Divide, OP_DIV_U);
++#define OP_DIV_WRONG(RES, A, B) { if (M3_UNLIKELY(B == 0)) newTrap (m3Err_trapDivisionByZero); RES = ((i32)A == INT32_MIN && (i32)B == -1) ? 0x80000000u : (u32)((i32)A / (i32)B); }
++d_m3OpMacro_i(u32, Divide, OP_DIV_WRONG);
+ d_m3OpMacro_i(i32, Divide, OP_DIV_S, INT32_MIN);
+ d_m3OpMacro_i(u64, Divide, OP_DIV_U);
+ d_m3OpMacro_i(i64, Divide, OP_DIV_S, INT64_MIN);
+@@ -3812,6 +3813,20 @@
+ 
+ // memcpy here is to support non-aligned access on some platforms.
+ 
++#define WRONG_i32_u8 i8
++#define WRONG_i32_i16 u16
++#define WRONG_i32_u16 i16
++#define WRONG_i64_i16 u16
++#define WRONG_i64_u16 i16
++#define WRONG_i64_i32 u32
++#define WRONG_i64_u32 i32
++#define WRONG_i32_i8 i8
++#define WRONG_i32_i32 i32
++#define WRONG_i64_i8 i8
++#define WRONG_i64_u8 u8
++#define WRONG_i64_i64 i64
++#define WRONG_f32_f32 f32
++#define WRONG_f64_f64 f64
+ #define d_m3Load(REG,DEST_TYPE,SRC_TYPE)                \
+ d_m3Op(DEST_TYPE##_Load_##SRC_TYPE##_r)                 \
+ {                                                       \
+@@ -3826,7 +3841,7 @@
+     )) {                                                \
+         {                                               \
+             u8* src8 = m3MemData(_mem) + operand;       \
+-            SRC_TYPE value;                             \
++            WRONG_##DEST_TYPE##_##SRC_TYPE value;                             \
+             memcpy(&value, src8, sizeof(value));        \
+             M3_BSWAP_##SRC_TYPE(value);                 \
+             REG = (DEST_TYPE)value;                     \
+@@ -3848,7 +3863,7 @@
+     )) {                                                \
+         {                                               \
+             u8* src8 = m3MemData(_mem) + operand;       \
+-            SRC_TYPE value;                             \
++            WRONG_##DEST_TYPE##_##SRC_TYPE value;                             \
+             memcpy(&value, src8, sizeof(value));        \
+             M3_BSWAP_##SRC_TYPE(value);                 \
+             REG = (DEST_TYPE)value;                     \
+@@ -3901,7 +3916,7 @@
+           operand + sizeof (SRC_TYPE) <= _mem->length     \
+       )) {                                                \
+           u8* src8 = m3MemData(_mem) + operand;           \
+-          SRC_TYPE value;                                 \
++          WRONG_##DEST_TYPE##_##SRC_TYPE value;                                 \
+           memcpy(&value, src8, sizeof(value));            \
+           M3_BSWAP_##SRC_TYPE(value);                     \
+           DEST_TYPE result = (DEST_TYPE)value;            \
+@@ -3923,7 +3938,7 @@
+           operand + sizeof (SRC_TYPE) <= _mem->length     \
+       )) {                                                \
+           u8* src8 = m3MemData(_mem) + operand;           \
+-          SRC_TYPE value;                                 \
++          WRONG_##DEST_TYPE##_##SRC_TYPE value;                                 \
+           memcpy(&value, src8, sizeof(value));            \
+           M3_BSWAP_##SRC_TYPE(value);                     \
+           DEST_TYPE result = (DEST_TYPE)value;            \

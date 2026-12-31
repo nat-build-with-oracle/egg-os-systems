@@ -1,0 +1,35 @@
+# Hatcher OS: a Raspberry Pi 3 without Linux on an MQTT broker, over the LAN cable. Every recipe is a line around ./build, ./run or ./prove
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# the kernel for net-boot-pi, .work/out/hatcher-os.img (or one step: tools, circle, system, loader, test)
+build *step:
+    ./build "$@"
+
+# what reads other people's bytes, on this computer: MQTT, the black box, a fuzzer
+test:
+    ./build test
+
+# an emulated Pi 3 A+ with a broker: up, say, order, button, heard, cable, shot, log, rm
+run *what:
+    ./run "$@"
+
+# on black, for a real Pi: writes down what its serial port and its log on the broker say. --serial DEVICE, --broker HOST
+record *how:
+    ./record "$@"
+
+# the apps on black: put FOLDER, list, place NAME, keep. SHELF=FOLDER is that of the server
+shelf *what:
+    ./shelf "$@"
+
+# tries a real Pi from black, and says how long everything took: --shelf also changes the app, --hands asks for somebody at the board
+board *how:
+    ./board "$@"
+
+# everything that the README claims, in the emulator
+prove *parts:
+    ./prove "$@"

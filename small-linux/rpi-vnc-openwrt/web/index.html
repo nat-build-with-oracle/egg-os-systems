@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; img-src 'self' data:; connect-src 'self'">
+<title>Cat Lab OS on OpenWrt: a whole Raspberry Pi 4 in this page</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="machine.css">
+<main>
+  <header>
+    <h1>Cat Lab OS on OpenWrt</h1>
+    <p>A whole Raspberry Pi 4, inside this page. It runs OpenWrt, a small Linux, and shows the screen of another computer. Much slower than a real Pi.</p>
+  </header>
+
+  <section id="monitor" aria-label="The monitor of the Pi">
+    <canvas id="screen" width="1280" height="720" tabindex="0" role="application" aria-label="Screen of the emulated Pi. Esc gives the keyboard back to the page."></canvas>
+    <div id="first"><i></i></div>
+    <p id="off" hidden></p>
+  </section>
+  <div id="controls">
+    <button id="power" type="button" hidden>Switch the Pi on</button>
+    <button id="typing" type="button" hidden>Keyboard</button>
+    <progress id="bar" max="1" value="0" hidden aria-label="Loading"></progress>
+    <p id="state" role="status">This page needs JavaScript and WebAssembly.</p>
+  </div>
+
+  <textarea id="soft" aria-label="Text for the screen" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+
+  <div id="below">
+    <section>
+      <h2 id="log-title">Serial port of the Pi</h2>
+      <pre id="log" tabindex="0" role="region" aria-labelledby="log-title"></pre>
+    </section>
+    <section>
+      <h2>What you are looking at</h2>
+      <dl>
+        <dt>Real</dt>
+        <dd>The system of the SD card: Linux, OpenWrt and our viewer, the same files. Only the firmware for the chips of a real Pi is not here. The settings say <code>desktop = yes</code>; on a new card the other screen comes by itself. Linux gets one processor core and 256 MB of memory.</dd>
+        <dt>Emulated</dt>
+        <dd>The Raspberry Pi 4, by QEMU 11.2.0, compiled to WebAssembly. It does what each ARM instruction says; what runs often becomes WebAssembly of its own on the way.</dd>
+        <dt id="how">Started before</dt>
+        <dd id="how-long">Linux needs about two minutes to start in here. So this Pi was switched on when the page was made, in the same emulator on another computer, and saved as soon as its desktop was there. Your browser wakes it up: the same programs go on, in the same memory. You can also <a href="?start=zero">start it from zero</a>.</dd>
+        <dt>Played by this page</dt>
+        <dd>The network behind the cable, and the demo computer whose screen the Pi finds and shows through VNC. And the kitten at the beginning, until the Pi's own picture is there. Nothing leaves your browser.</dd>
+      </dl>
+    </section>
+  </div>
+  <footer>Cat Lab OS is free software under the GNU GPL, version 3 or later; Linux and QEMU under version 2: <a href="SOURCE.txt">where all the sources are</a>, <a href="LICENCES.txt">licences of the SD card</a>, <a href="LICENCES-emulator.txt">licences of the emulator</a>.</footer>
+</main>
+<script type="module" src="machine.js"></script>
+</html>

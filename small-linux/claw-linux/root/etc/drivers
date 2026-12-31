@@ -1,0 +1,28 @@
+#!/bin/sh
+# The drivers of network adapters, beside all the others: a driver asks its adapter at once, and an adapter that does not answer must not keep the watchdog waiting for the keeper.
+# Each one gets ten seconds. If it is not back by then, it goes on by itself, and so do the others. The order matters: nobody here looks up what a driver needs. As in browser-linux
+export PATH=/bin
+say() { echo "<5>claw: $*" > /dev/kmsg; }
+limit() {                                                      # WORDS COMMAND...: true, if it came back in time
+  what=$1; shift; rm -f /run/state/back
+  { "$@"; : > /run/state/back; } &
+  n=0; until [ -e /run/state/back ]; do [ $n -lt 100 ] || { say "$what does not come back. The others go on"; return 1; }; n=$((n + 1)); usleep 100000; done
+}
+# The adapter as after the power switch, before the first driver asks it: the loader has used it. The loader cuts this power, too; twice does no harm
+port=/sys/devices/platform/soc/3f980000.usb/buspower
+usb() { echo 0 > $port; usleep 300000; echo 1 > $port; usleep 700000; }
+say "USB port: power off and on"
+[ -w $port ] && limit "USB port" usb || say "USB port: its power has no switch, or did not answer"
+slow=$(sed -n 's/.* claw\.slow=\([a-z0-9_]*\).*/\1/p' /proc/cmdline)            # ./prove trial-driver: this one does not come back for 90 s
+load() {
+  [ "$1" != "$slow" ] || sleep 90
+  why=$(insmod "/lib/modules/$1.ko" 2>&1) || say "driver $1: $why"
+}
+# r8152 before the cdc ones: they take the same adapter, too, and then it changes hands, with a new eth0 (seen on the real board, 29 December 2026)
+for m in r8152 cdc_ether cdc_ncm rndis_host asix ax88179_178a libaes aes_generic ctr ccm cmac rfkill cfg80211 libarc4 mac80211 crc-ccitt \
+  rt2x00lib rt2x00usb rt2800lib rt2800usb brcmutil brcmfmac; do
+  say "driver $m"
+  limit "driver $m" load $m || echo "$m" > /run/state/hung
+done
+: > /run/state/drivers
+say "the drivers are through"

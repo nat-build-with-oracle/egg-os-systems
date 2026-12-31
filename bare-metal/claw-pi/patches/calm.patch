@@ -1,0 +1,115 @@
+The orb moves softly (src/calm.h), and four numbers say how: flow.txt or the shell command "feel". And the page after the start: "page" in flow.txt
+--- a/card/flow.txt
++++ b/card/flow.txt
+@@ -36,6 +36,18 @@
+ # With thClaws only: how much longer the lines in the orb get when somebody speaks, 1 to 50 times. A noise does not move them. In the shell: voice_bars 15
+ voice_bars = 10
+ 
++# With thClaws only: how the orb moves. rise and fall: so many ms until a line, the light and the swirl have done nine tenths of their way up or down, 20 to 5000.
++# high: how long the longest line gets, 10 to 100 percent. flames: how fast they move while an order is on its way, 5 to 500 percent of Flow OS.
++# To try them out at once, in the shell: feel fall 1500
++rise = 220
++fall = 800
++high = 80
++flames = 60
++
++# With thClaws only: the page after the start: terminal, flow (the large orb with large words), debug or herdr. The button of the HAT, held for a second, and in the
++# shell "page NAME" turn to another one, until the next start.
++page = terminal
++
+ # With thClaws only: may somebody look at this screen and hear this microphone from a browser? on or off. The Pi asks its bridge whether anybody wants to,
+ # and the monitor says so as long as somebody does. Muted with the button of the HAT, nobody hears anything.
+ webrtc = off
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -26,6 +26,8 @@
+     int width, height, fps;                                    // of the picture; fps: at most, up to 60
+     int gain;                                                  // dB
+     int voice_bars;                                            // claw: so many times longer are the lines of a voice
++    int rise, fall, high, flames;                              // claw: how the orb moves, src/calm.h: ms, ms, percent, percent
++    int page;                                                  // claw: the page after the start: 0 terminal, 1 flow, 2 debug, 3 herdr
+     bool webrtc;                                               // claw: the bridge may say that somebody wants to look from a browser
+     bool less_noise;                                           // claw: turned down in a sentence before it goes out
+     bool voice, outward, words;                                // the look, the bars, the lines of text
+--- a/src/core/settings.c
++++ b/src/core/settings.c
+@@ -239,6 +239,15 @@
+     if (is(key, "screen")) return size(value, s) ? NULL : "needs a size from 640x400 to 1920x1200, for example 1280x720";
+     if (is(key, "fps")) return whole(value, 1, 60, &s->fps) ? NULL : "needs a number from 1 to 60";
+     if (is(key, "webrtc")) return choice(value, "off", "on", &s->webrtc) ? NULL : "is \"on\" or \"off\"";
++    if (is(key, "page")) {                                     // claw: the one after the start, in the order of claw.cpp
++        static const char *const pages[] = { "terminal", "flow", "debug", "herdr" };
++        for (int i = 0; i < 4; i++) if (is(value, pages[i])) return s->page = i, NULL;
++        return "is \"terminal\", \"flow\", \"debug\" or \"herdr\"";
++    }
++    if (is(key, "rise")) return whole(value, 20, 5000, &s->rise) ? NULL : "needs a number from 20 to 5000 (ms)";
++    if (is(key, "fall")) return whole(value, 20, 5000, &s->fall) ? NULL : "needs a number from 20 to 5000 (ms)";
++    if (is(key, "high")) return whole(value, 10, 100, &s->high) ? NULL : "needs a number from 10 to 100 (percent)";
++    if (is(key, "flames")) return whole(value, 5, 500, &s->flames) ? NULL : "needs a number from 5 to 500 (percent)";
+     if (is(key, "voice_bars")) return whole(value, 1, 50, &s->voice_bars) ? NULL : "needs a number from 1 to 50 (times)";
+     if (is(key, "gain")) return whole(value, -20, 40, &s->gain) ? NULL : "needs a number from -20 to 40 (dB)";
+     if (is(key, "look")) {
+@@ -318,7 +327,7 @@
+ 
+ void settings_read(struct settings *s, const char *file, size_t n)
+ {
+-    *s = (struct settings){ .name = "flow", .width = 1280, .height = 720, .fps = 60, .voice_bars = 10, .less_noise = true, .words = true, .keyboard = "US", .says = VOICE_JACK, .speech = true };
++    *s = (struct settings){ .name = "flow", .width = 1280, .height = 720, .fps = 60, .voice_bars = 10, .rise = 220, .fall = 800, .high = 80, .flames = 60, .less_noise = true, .words = true, .keyboard = "US", .says = VOICE_JACK, .speech = true };
+     if (file) lines(s, "flow.txt", file, n, "");
+ }
+ 
+--- a/src/pi/cores.cpp
++++ b/src/pi/cores.cpp
+@@ -4,6 +4,7 @@
+ #include "still.h"
+ #include "claw.h"
+ #include "bars.h"
++#include "calm.h"
+ #include "live.h"
+ #include "../core/pace.h"
+ #include <circle/memory.h>
+@@ -380,9 +381,13 @@
+             memcpy(raised, s->spectrum, sizeof raised);
+             const float sure = bars_raise(&bars, raised, dt, (int)(120 / width) + 1, (int)(3800 / width), claw_speaks(), (float)settings.voice_bars);
+             if (sure > l.voice) l.voice = sure;                // a quiet voice is as bright as a loud one
+-            const float works = claw_works(step);              // while an order is on its way: the flames, and the inside flows faster
+-            seconds += 2.5f * step * works;
++            const float works = claw_works(step);              // while an order is on its way: the flames. The time in the picture goes as fast as they do
++            seconds += step * works * ((float)settings.flames / 100 - 1);
+             if (works > l.power) l.power = works;
++            static struct calm calm;
++            float *const light[4] = { &l.level, &l.peak, &l.bass, &l.voice };
++            calm_moves(&calm, raised, light, dt, settings.rise, settings.fall);
++            l.shorter = (1 - (float)settings.high / 100) / 0.9f;       // not paler: the colour goes with the loudness
+             l.spectrum = raised;
+         }
+ 
+--- a/src/pi/shell.cpp
++++ b/src/pi/shell.cpp
+@@ -310,6 +310,18 @@
+     s->print("the lines of a voice are %d times as long\n", settings.voice_bars);
+ }
+ 
++static void set_feel(Shell *s, char **w)                       // how the orb moves, at once. To keep it: the same words in flow.txt
++{
++    const struct { const char *name; int low, high, *is; } all[] = {
++        { "rise", 20, 5000, &settings.rise }, { "fall", 20, 5000, &settings.fall }, { "high", 10, 100, &settings.high }, { "flames", 5, 500, &settings.flames } };
++    if (*w[1]) {
++        bool set = false;
++        for (const auto &one : all) if (!strcmp(w[1], one.name)) set = *w[2] && number_read(w[2], one.low, one.high, one.is);
++        if (!set) return s->print("feel rise MS, feel fall MS (20 to 5000), feel high PERCENT (10 to 100), feel flames PERCENT (5 to 500), for example: feel fall 1500\n");
++    }
++    s->print("rise = %d\nfall = %d\nhigh = %d\nflames = %d\n", settings.rise, settings.fall, settings.high, settings.flames);
++}
++
+ static void set_quiet(Shell *s, char **w)
+ {
+     if (*w[1] && strcmp(w[1], "on") && strcmp(w[1], "off")) return s->print("quiet on, or quiet off\n");
+@@ -414,6 +426,7 @@
+     { "text", "on|off", "the lines of text on it (key H)", set_text },
+     { "power", "on|off", "the flames (hold Ctrl)", set_power },
+     { "voice_bars", "[TIMES]", "with claw: how long the lines of a voice are, 1 to 50", set_voice_bars },
++    { "feel", "[WHAT NUMBER]", "with claw: how the orb moves: rise, fall, high, flames", set_feel },
+     { "quiet", "[on|off]", "with claw: turn the noise of the room down in what goes out", set_quiet },
+     { "page", "[terminal|flow|debug|herdr]", "with claw: which page is on the monitor, as with the button of the HAT held", claw_page_command },
+     { "gain", "[DB]", "how loud the microphone counts, -20 to 40 (keys + and -)", set_gain },

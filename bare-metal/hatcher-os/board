@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Tries a real Pi from black, over the broker, and says what came and how long it took. What an emulator cannot show: does the memory outlive a restart, what does the chip say, how fast is it.
+
+  ./board [ID] [--broker HOST] [--shelf [APP]] [--hands]
+
+ID        the six digits of the Pi. Without it: the one that is online
+--shelf   also: this app by one order, and Hatcher OS again (./shelf keep has to run). Without a name: the chick
+--hands   also: what needs somebody at the board. What to do stands on the board's own monitor, and here. It waits ten minutes for each
+
+It restarts the Pi, and shows a few texts on its monitor. Nothing that it sends is retained."""
+import argparse, pathlib, re, statistics, sys, threading, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "tools"))
+import black
+
+p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("id", nargs="?"); p.add_argument("--broker", default="127.0.0.1"); p.add_argument("--shelf", nargs="?", const="chick", metavar="APP"); p.add_argument("--hands", action="store_true")
+a = p.parse_args(); heard, bad = [], 0                  # (when, retained, ID, topic, text)
+
+
+def listen():
+    for m in black.listen(a.broker, ["pi/#"], lambda why: print("the broker:", why, file=sys.stderr)):
+        if m: old, topic, text = m; _, who, what = (topic.split("/", 2) + ["", ""])[:3]; heard.append((time.time(), old, who, what, text.decode(errors="replace")))
+
+
+def wait(what, words, since, seconds):                  # when it came: a text on this topic that looks like this. None: not in time
+    end = time.time() + seconds
+    while True:
+        for t, _, who, topic, text in heard[since:]:
+            if who == a.id and topic == what and re.fullmatch(words, text): return t
+        if time.time() > end: return None
+        time.sleep(.002)
+
+
+def last(what): return next((x[4] for x in reversed(heard) if x[2:4] == (a.id, what)), "")
+def send(what, text=""): n, t = len(heard), time.time(); black.tell(a.broker, f"pi/{a.id}/{what}", text) or sys.exit(f"the broker did not take {what}"); return n, t
+def tell(good, what): global bad; bad += not good; print("ok  " if good else "BAD ", what, flush=True); return good
+
+
+def back(what, words, n, t, seconds=90, since="after"):  # the Pi restarts: what it says about it
+    there = wait("version", r"\S+ v\S+.*", n, seconds); time.sleep(1.5); why = next((x[4] for x in heard[n:] if x[2:4] == (a.id, "started")), "")
+    return tell(there and re.fullmatch(words, why), f"{what}: " + (f"back {since} {there - t:.1f} s. {last('version')}. " + (f"Started by: \"{why}\". The chip: {last('started/chip')}" if why else "It does not say why it has started") if there else f"not back within {seconds} s"))
+
+
+threading.Thread(target=listen, daemon=True).start(); time.sleep(2)
+online = sorted({x[2] for x in heard if x[3] == "online" and x[4] == "1"}); a.id = a.id or (online[0] if len(online) == 1 else None)
+if a.id not in online: sys.exit(f"online are: {', '.join(online) or 'none'}")
+print(f"pi/{a.id}, {time.strftime('%Y-%m-%d %H:%M')}: {last('version')}. Started by: \"{last('started')}\". The chip: {last('started/chip')}. Power: {last('power')}")
+
+times = []
+for i in range(20): n, t = send("say", f"text {i + 1} of 20 from black"); there = wait("echo", f"text {i + 1} of 20 from black", n, 5); times.append((there or t + 5) - t)
+tell(max(times) < 5, f"20 texts, there and back: {statistics.median(times) * 1000:.0f} ms, the slowest {max(times) * 1000:.0f} ms, with the start of mosquitto_pub")
+n, _ = send("cmd/nonsense"); tell(wait("answer", "nonsense: refused, I do not know it", n, 5), "an order that there is not: refused")
+back("cmd/reboot", r"order: reboot, after \d+ s of .*", *send("cmd/reboot", "now"))                       # with a word: an empty one is also what comes when somebody clears a retained order
+n, _ = send("cmd/before"); time.sleep(3); tell(any(x[3] == "before" for x in heard[n:]), f"the last lines of the run before: {sum(x[3] == 'before' for x in heard[n:])}")
+if a.shelf:
+    for app in (a.shelf, "hatcher-os"):
+        n, t = send("cmd/install", app); back(f"install {app}", r"order: install, after \d+ s of .*" if app in ("chick", "hatcher-os") else ".*", n, t); s = wait("install/state", rf"{app}: runs, .*", n, 60); tell(s, f"black says: {last('install/state')}")
+if a.hands:
+    def please(what): time.sleep(1); print(f"\n>>>> {what}", flush=True); return send("say", f"Please {what}")
+    n, _ = please("press the button of the HAT once"); tell(wait("button", r"up \d+", n, 600), f"the button: {[x[4] for x in heard[n:] if x[3] == 'button']}")
+    n, _ = please("pull the LAN cable out, wait for half a minute, and put it in again"); gone = wait("online", "0", n, 600); there = gone and wait("online", "1", n, 600); tell(there, f"the cable: the others heard that it was gone, and it was there again {there - gone:.0f} s later" if there else "the cable: nothing seen")
+    n, t = please("switch the power off, wait for ten seconds, and switch it on"); back("the power", r"power.*", n, t, 600, "with the hands in it, after"); send("say", "Thank you, that was all")
+print(f"{'all ok' if not bad else f'{bad} BAD'}, on pi/{a.id}"); sys.exit(bool(bad))

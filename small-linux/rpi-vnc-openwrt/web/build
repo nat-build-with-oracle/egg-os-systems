@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# The system of the SD card in a web page, on a whole emulated Raspberry Pi 4. First ./build, then this one.
+#
+#   web/build                 all: the emulator, if it is not there yet (once, and that takes long), then the page
+#   web/build emulator        only QEMU 11.2: as WebAssembly for the page, and for this computer, to start the Pi before it is saved
+#   web/build page            only the page, .work/web-out/: after a new card, or a change in this folder. After one in patches/: web/build
+#   web/build serve [PORT]    shows it on this computer: http://127.0.0.1:6640/
+#   web/build test [zero]     tries it in a Chrome without a window (web/test.mjs); zero: its start from zero, a minute or two;
+#                             test plain: from a server that does not send the headers for threads; test broken: and that breaks off downloads
+#
+# It needs docker, curl, awk and patch, and Python for "serve" and "test"; for "test" also node and Chrome.
+# CARD=path of the card image, if it is not .work/out/rpi-vnc-openwrt.img
+set -euo pipefail
+web=$(cd "$(dirname "$0")" && pwd)
+top=$(dirname "$web")
+work=${RPI_VNC_WORK:-$top/.work}
+mine=$work/web out=$work/web-out
+sister=$(realpath "$work/cat-lab")/web/machine                 # Cat Lab OS without an operating system: its page is where this one comes from
+size=1280x720                                                  # of the monitor. machine.js has the same numbers
+
+limits=(--rm --user "$(id -u):$(id -g)" --cpus "${CPUS:-4}" -e HOME=/tmp)
+in_tools() { docker run "${limits[@]}" --name "owrt-web-$$" --network none --memory 2g --memory-swap 2g -v "$web:/web:ro" -v "$mine:/work" "$@"; }
+
+# ---- the emulator
+
+saver() {                                                      # for this computer: the machine of the page, 1 GB of memory and one processor core
+  local new=$mine/saver
+  [ ! "$new/qemu" -nt "$sister/patches/page.patch" ] || return 0
+  mkdir -p "$new"
+  docker build -t rpi-vnc-openwrt-stage:qemu --target qemu "$top/tools"
+  awk '/^diff / { on = $3 ~ /^a\/hw\/arm\// } on' "$sister/patches/page.patch" > "$new/pi.patch"
+  docker build -t rpi-vnc-openwrt-stage:saver -f - "$new" << 'END'
+FROM rpi-vnc-openwrt-stage:qemu
+COPY pi.patch /src/
+RUN cd /src && patch -d qemu-11.2.0 -p1 < pi.patch && cd build && nice make -j4 qemu-system-aarch64 && strip -o /qemu qemu-system-aarch64
+END
+  docker run --rm rpi-vnc-openwrt-stage:saver cat /qemu > "$new/qemu.new"
+  chmod +x "$new/qemu.new"
+  mv "$new/qemu.new" "$new/qemu"
+}
+
+wasm() {                                                       # for the page: as in the sister project, with our patches/
+  local here=$sister work=$mine/qemu box tree=$mine/qemu/build/jit patch
+  box=rpi-vnc-baremetal-wasm:$(sha256sum < "$sister/Dockerfile" | cut -c1-12)
+  patch=$(cat "$web"/patches/*.patch | sha256sum | cut -d' ' -f1)
+  mkdir -p "$work/dl"
+  eval "$(sed -n '/^fetch()/,/^}/p; /^sources()/,/^}/p; /^licences()/,/^}/p' "$sister/build-qemu.sh")"
+  in_box() {
+    docker run "${limits[@]}" --name "owrt-web-$$" --memory 5g --memory-swap 5g -e JOBS="${CPUS:-4}" -v "$work:/work" -v "$sister:/page:ro" \
+      -v "$sister/../../tools:/tools:ro" "$box" nice -n 15 bash /page/in-box.sh "$1"
+  }
+  sources
+  in_box deps
+  [ "$(cat "$tree/state-made-with" 2> /dev/null)" = "$patch" ] || [ ! -e "$tree/state-made-with" ] || rm "$tree/made-with"     # another patch: unpack QEMU again
+  in_box prepare
+  if [ ! -e "$tree/state-made-with" ]; then
+    cat "$web"/patches/*.patch | patch -d "$tree" -p1
+    echo "$patch" > "$tree/state-made-with"
+  fi
+  in_box compile
+  docker run --rm -v "$work/build:/build:ro" "$box" bash -ec "$(declare -f licences); licences jit" > "$mine/LICENCES-emulator.txt"
+}
+
+# ---- the page
+
+take() {                                                       # in the tool box: what this machine needs of /card.img, to /work/card
+  set -euo pipefail
+  local start size
+  mkdir -p /work/card && cd /work/card
+  read -r start size < <(sfdisk -d /card.img | sed -nE 's/^[^ ]+1 : start= *([0-9]+), size= *([0-9]+),.*/\1 \2/p')
+  local boot=/card.img@@$((start * 512))
+  mcopy -n -o -i "$boot" ::kernel8.img ::bcm2711-rpi-4-b.dtb ::overlays/disable-bt.dtbo ::cmdline.txt ::vnc.txt ::COPYING.txt ::COPYING.linux ::LICENCES.txt .
+  # What the firmware of a real Pi does with the device tree and with the words for Linux
+  fdtoverlay -i bcm2711-rpi-4-b.dtb -o tree.dtb disable-bt.dtbo
+  fdtput -t bx tree.dtb "$(fdtget tree.dtb /aliases ethernet0)" local-mac-address 00 00 5e 00 53 01
+  case $(fdtget tree.dtb /aliases serial0) in */serial@7e201000) sed 's/serial0/ttyAMA0/' cmdline.txt ;; *) sed 's/serial0/ttyS0/' cmdline.txt ;; esac > words.txt
+  # The settings of the page are those of the card, but its desktop stays: a visitor wants to try it
+  sed -i 's/^desktop = no\(\r\?\)$/desktop = yes\1/' vnc.txt
+  grep -q '^desktop = yes' vnc.txt
+  # The card of the page. Two things must not leave a card for a real Pi: the firmware on the first partition, which QEMU does not need (it
+  # starts Linux by itself), and in the system the program of the Wi-Fi chip, which this machine does not have
+  cp /card.img card.img
+  dd if=/dev/zero of=card.img bs=512 seek="$start" conv=notrunc status=none count="$size"
+  mformat -i "card.img@@$((start * 512))" -F -c 1 -T "$size" -h 16 -s 63 -H "$start" -N 4f575254 -v CATLAB ::
+  mcopy -i "card.img@@$((start * 512))" vnc.txt ::
+  dd if=/card.img of=system bs=512 skip=$((start + size)) status=none
+  unsquashfs -pf - system | LC_ALL=C sed '1,/^# START OF DATA/{/^\/\?lib\/firmware\/cypress\/./d}' \
+    | mksquashfs - system.new -pf - -noappend -no-xattrs -comp xz -b 256k -no-progress -quiet -mkfs-time 0
+  local list='unsquashfs -d . -lln'                            # nothing else is gone
+  diff <($list system | grep -v ' \./lib/firmware/cypress') <($list system.new | grep -v ' \./lib/firmware/cypress$')
+  truncate -s "$(stat -c %s system)" system.new
+  dd if=system.new of=card.img bs=512 seek=$((start + size)) conv=notrunc status=none
+}
+
+small() {                                                      # in the tool box: the large files, for their way to the browser
+  set -euo pipefail
+  cd /work
+  node /web/pack.mjs /out/pi.gz card/card.img card/state
+  node /web/pack.mjs /out/card.gz card/card.img
+  gzip -9nc card/kernel8.img > /out/kernel8.img.gz
+  gzip -9nc card/tree.dtb > /out/tree.dtb.gz
+  gzip -9nc qemu/out-jit/qemu-system-aarch64.wasm > /out/qemu-system-aarch64.wasm.gz
+}
+
+page() {
+  local image box
+  image=$(realpath "${CARD:-$work/out/rpi-vnc-openwrt.img}") box=$(cat "$work/tools-tag")
+  mkdir -p "$mine" "$out"
+  in_tools -v "$image:/card.img:ro" "$box" bash -c "$(declare -f take); take"
+  [ "$(stat -c %s "$mine/card/card.img")" = $((64 << 20)) ] || { echo "the card has another size than CARD in machine.js" >&2; exit 1; }
+  in_tools -v "$mine/saver/qemu:/qemu:ro" "$box" node /web/save-state.mjs /qemu /work/card $size > "$mine/card/log" || { tail -5 "$mine/card/log"; exit 1; }
+  in_tools -v "$out:/out" "$box" bash -c "$(declare -f small); small"
+  cp "$web"/{index.html,machine.css,machine.js,come.js,unpack.js,network.js,cable.js,ticker.js,hands.js,command.js,headers.js,icon.png,SOURCE.txt} "$sister/../viewer/demo.js" \
+    "$mine"/card/{first.png,start.txt,words.txt,COPYING.txt,COPYING.linux,LICENCES.txt} "$mine/LICENCES-emulator.txt" "$mine/qemu/out-jit/qemu-system-aarch64.js" "$out"
+  (cd "$out" && du -ch --apparent-size -- *.gz *.js | tail -1; sha256sum -- *.gz)
+}
+
+serve() { echo "http://127.0.0.1:${1:-6640}/"; exec python3 -I "$web/serve.py" "$out" "${1:-6640}"; }
+
+try() {
+  python3 -I "$web/serve.py" "$out" 6641 $(case ${1:-} in plain | broken) echo "$1" ;; esac) 2> /dev/null &
+  trap "kill $!" EXIT
+  node --experimental-websocket "$web/test.mjs" "$mine/test" http://127.0.0.1:6641/ "$@"
+}
+
+case "${1:-all}" in
+  all) saver; wasm; page ;;
+  emulator) saver; wasm ;;
+  page) page ;;
+  serve) serve "${2:-}" ;;
+  test) try "${@:2}" ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
+esac

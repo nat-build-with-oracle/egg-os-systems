@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# wasi-pi: WebAssembly programs on a Raspberry Pi 3 A+, without Linux. Everything lands in .work/.
+#
+#   ./build                        all that the emulator needs: the kernel, a card, the examples, the official tests
+#   ./build tools                  the tool box (docker): that of ../net-boot-pi, and what makes and checks WebAssembly
+#   ./build compare [ENGINE ...]   how the engine was chosen: builds each one without an operating system, runs the same programs and the official tests on it.
+#                                  Tables in .work/out/compare/. See compare/README.md
+#   ./build dice [WAY ...]         after it: random programs in each engine. Do they answer what Wasmtime answers?
+#   ./build test [NAME ...]        what needs no Pi, on this computer: the memory of a program, its files (side by side with Linux), and the official tests of WASI
+#   ./build kernel [ENGINE]        .work/out/kernel8.img. ENGINE: another one than wasm3, as an object or a library that does what src/engine.h says
+#   ./build card                   .work/net-boot/out/net-boot-pi.img: the card of ../net-boot-pi, for the emulated Pi
+#   ./build examples               examples/ to .work/out/programs/
+#   ./build cores                  the wall around a program: "programs" that do what no program could, in the emulator without a network
+#   ./build shell [COMMAND ...]    in the tool box
+#
+# It needs docker, git and patch, and an x86-64 processor.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${WASI_PI_WORK:-$lab/.work}
+net=$lab/../net-boot-pi
+flow=$lab/../flow-os-pi
+export NET_BOOT_WORK=$work/net-boot NET_BOOT_KEYS=$work/keys       # keys for trying only. Those for a real board stay where ../net-boot-pi has them
+mkdir -p "$work/out"
+
+name() { sha256sum | cut -c1-12; }
+tools() {
+  local base
+  [ -z "${tools_tag:-}" ] || return 0
+  base=$("$net/build" tools-name)
+  tools_tag=wasi-pi-tools:$({ echo "$base"; cat "$lab/tools/Dockerfile"; } | name)
+  docker image inspect "$tools_tag" > /dev/null 2>&1 || docker build -t "$tools_tag" --memory 3g --memory-swap 3g --build-arg BASE="$base" - < "$lab/tools/Dockerfile"
+}
+
+in_tools() {                                                   # as the calling user, without a network, unless "network" says something else. No swap: a fault may stop the container, not this computer
+  tools
+  # shellcheck disable=SC2086
+  docker run --rm -i --network "${network:-none}" --user "$(id -u):$(id -g)" --memory "${memory:-3g}" --memory-swap "${memory:-3g}" --cpus "${cpus:-8}" ${options:-} \
+    -v "$lab:/lab:ro" -v "$work:/work" -v "$net:/net:ro" -v "$flow:/flow:ro" "$tools_tag" "$@"
+}
+
+fetch() {                                                      # fetch FOLDER URL COMMIT
+  [ ! -f "$1/.git/fetched-$3" ] || return 0
+  [ -d "$1/.git" ] || git init -q "$1"
+  git -C "$1" fetch -q --depth 1 "$2" "$3"
+  git -C "$1" -c advice.detachedHead=false checkout -q "$3"
+  touch "$1/.git/fetched-$3"
+}
+
+suite() { fetch "$work/sources/wasi-testsuite" https://github.com/WebAssembly/wasi-testsuite de056c60895ff589996da758c91200cda41feebe; }                     # branch prod/testsuite-base: with the finished programs
+get() {                                                        # get NAME: a source of the comparison
+  local e url commit
+  while read -r e url commit; do [ "$e" != "$1" ] || fetch "$work/sources/$e" "$url" "$commit"; done < "$lab/compare/sources"
+}
+
+circle() {                                                     # that of net-boot-pi, with its corrections: the same commit, one core
+  tools
+  "$net/build" circle
+  circle=/work/net-boot/$("$net/build" shell sh -c 'basename "$CIRCLE"' < /dev/null)
+}
+
+wasm3() {                                                      # its sources with our patches/, in a copy: $wasm3, in .work/
+  local to p
+  get wasm3
+  wasm3=engine/wasm3-$({ git -C "$work/sources/wasm3" rev-parse HEAD; cat "$lab"/patches/*.patch; } | name)
+  to=$work/$wasm3
+  [ ! -f "$to/patched" ] || return 0
+  mkdir -p "$to"
+  cp "$work"/sources/wasm3/source/*.[ch] "$to"
+  for p in "$lab"/patches/*.patch; do patch -s -d "$to" -p2 < "$p"; done
+  touch "$to/patched"
+}
+# What of wasm3 the board has: 8 MB of the processor's stack for a program (src/shared.h) less 128 KB, blocks in each other up to 8000 deep, no saving of a paused program, one thread
+wasm3_settings="-std=gnu11 -DM3_THREAD_LOCAL= -DM3_HAS_THREAD_LOCAL=0 -Dd_m3HasSnapshots=0 -Dd_m3MaxNativeStack=8257536 -Dd_m3ValCtrlDepth=8000"
+
+engine() {                                                     # wasm3 behind src/engine.h: .work/engine/engine.a. As its own CMakeLists.txt builds a release; why by clang, says compare/engines/wasm3/build
+  mkdir -p "$work/engine" "$work/sources"
+  wasm3
+  in_tools bash -ec 'cd /work/engine; from=/work/$1
+    flags="-mcpu=cortex-a53 -mfix-cortex-a53-835769 -ffunction-sections -fdata-sections $2"
+    clang="clang --target=aarch64-none-elf -isystem $(dirname "$(command -v aarch64-none-elf-gcc)")/../aarch64-none-elf/include"
+    for f in bind code compile core env function info module parse validate; do
+      $clang $flags -O3 -fomit-frame-pointer -fno-stack-check -fno-stack-protector -fno-asynchronous-unwind-tables -c $from/m3_$f.c -o m3_$f.o &
+    done
+    aarch64-none-elf-gcc $flags -O2 -Wall -Wextra -isystem $from -I/lab/src -c /lab/src/engine.c -o engine.o
+    for job in $(jobs -p); do wait $job; done
+    aarch64-none-elf-ar rcs engine.new engine.o m3_*.o; cmp -s engine.new engine.a || cp engine.new engine.a' - "$wasm3" "$wasm3_settings"
+}
+
+kernel() {                                                     # kernel ENGINE: an object or a library, as the tool box sees it. Lands in .work/out/kernel8.img
+  local at=$work/kernel f
+  circle
+  mkdir -p "$at/pi" "$at/core"
+  put() { cmp -s "$1" "$at/$2" || cp "$1" "$at/$2"; }          # not newer, if it is the same
+  put "$flow/src/pi/ralink.cpp" ralink-patched.cpp
+  for f in ralink.h ralink-reg.h ralink-air.cpp; do put "$flow/src/pi/$f" "$f"; done
+  put "$flow/src/pi/screen.cpp" pi/screen.cpp; put "$flow/src/core/pace.h" core/pace.h
+  in_tools bash -ec 'cd /work/kernel
+    make -s -j8 -f /lab/src/Makefile LAB=/lab NET=/net FLOW=/flow CIRCLEHOME='"$circle"' ENGINE="$1" > make.log 2>&1 || { cat make.log; exit 1; }
+    ! grep -E "warning|error" make.log
+    end=$((16#$(aarch64-none-elf-nm kernel8.elf | sed -n "s/ . _end$//p")))
+    [ "$end" -lt $((0x80000 + (2 << 20))) ] || { echo "the kernel is too large for Circle: it ends at $end"; exit 1; }
+    /flow/tools/a53.py kernel8.elf
+    /flow/tools/a53.py side.elf
+    cp kernel8.img /work/out/kernel8.img; ls -l /work/out/kernel8.img side.bin' - "$1"
+}
+
+# The wall around a program: a kernel that knows no network, with "programs" that do what no program could. In the emulator, a few seconds
+cores() {
+  circle
+  mkdir -p "$work/cores"
+  in_tools bash -ec 'cd /work/cores
+    aarch64-none-elf-gcc -mcpu=cortex-a53 -mfix-cortex-a53-835769 -std=gnu11 -O2 -Wall -Wextra -I/lab/src -c /lab/test/engine-fake.c -o fake.o
+    make -s -j8 -f /lab/src/Makefile LAB=/lab NET=/net FLOW=/flow CIRCLEHOME='"$circle"' MAIN=cores ENGINE=fake.o > make.log 2>&1 || { cat make.log; exit 1; }
+    ! grep -E "warning|error" make.log; /flow/tools/a53.py kernel8.elf; /flow/tools/a53.py side.elf; ls -l kernel8.img side.bin
+    : > serial.log; timeout 40 qemu-system-aarch64 -M raspi3ap -kernel kernel8.img -serial file:serial.log -display none & 
+    for i in $(seq 380); do sleep .1; ! grep -q "^done" serial.log 2> /dev/null || break; done; kill %1; cat serial.log; grep -q "^all of them" serial.log'
+}
+
+examples() {                                                   # .work/out/programs/*.wasm. Options of its own stand in a line of the file: "// with: "
+  mkdir -p "$work/out/programs" "$work/out/test"
+  in_tools bash -ec 'make() { cd "$1"; to=$2
+    shopt -s nullglob
+    for f in *.c *.cpp; do cc=clang; [ "${f##*.}" = c ] || cc=clang++
+      /opt/wasi-sdk/bin/$cc --target=wasm32-wasip1 -O2 -Wall -Wextra -Wl,--strip-all -o $to/"${f%.*}.wasm" "$f" $(sed -n "s|^// with: ||p" "$f") & done
+    for f in *.wat; do wasm-tools parse -o $to/"${f%.wat}.wasm" "$f" & done
+    for f in *.rs; do [ "$f" = pi.rs ] || rustc --edition 2021 -O --target wasm32-wasip1 -C strip=symbols -o $to/"${f%.rs}.wasm" "$f" & done
+    for job in $(jobs -p); do wait "$job"; done; }
+    make /lab/examples /work/out/programs; make /lab/test/programs /work/out/test; ls -l /work/out/programs'
+}
+
+on_this_computer() {
+  mkdir -p "$work/test" "$work/sources"
+  suite
+  wasm3
+  options="--init --ulimit stack=33554432 --tmpfs /tmp:exec,mode=1777 --workdir /work/test" in_tools /lab/test/computer /lab /work/sources/wasi-testsuite "/work/$wasm3" "$wasm3_settings" "$@"
+}
+
+compare() {
+  local e
+  mkdir -p "$work/compare" "$work/sources" "$work/cargo"
+  while read -r e url commit; do fetch "$work/sources/$e" "$url" "$commit"; done < "$lab/compare/sources"
+  [ $# -gt 0 ] || set -- $(cd "$lab/compare/engines" && ls)
+  for e in "$@"; do                                            # the only step with a network: what a Cargo.lock names, with its checksums. Nothing of it runs here
+    [ ! -x "$lab/compare/engines/$e/fetch" ] || network=bridge in_tools bash -c 'export CARGO_HOME=/work/cargo; exec "/lab/compare/engines/$1/fetch"' - "$e"
+  done
+  memory=6g cpus=${CPUS:-8} options="-e JOBS=${CPUS:-8} -e WALL -e WRONG" in_tools python3 -B /lab/compare/run.py "$@"      # WALL, WRONG: engines/warp/build, engines/wasm3/build
+}
+
+dice() { memory=6g cpus=${CPUS:-8} options="-e JOBS=${CPUS:-8} -e PATIENCE" in_tools python3 -B /lab/compare/dice.py "$@"; }
+
+case "${1:-all}" in
+  all) engine; kernel /work/engine/engine.a; "$net/build"; examples; mkdir -p "$work/sources"; suite ;;
+  card) "$net/build" ;;
+  tools) tools ;;
+  tools-name) tools >&2; echo "$tools_tag" ;;
+  compare) shift; compare "$@" ;;
+  dice) shift; dice "$@" ;;
+  test) shift; on_this_computer "$@" ;;
+  cores) cores ;;
+  examples) examples ;;
+  kernel) [ $# -gt 1 ] || engine; kernel "${2:-/work/engine/engine.a}" ;;
+  shell) shift; in_tools "${@:-bash}" ;;
+  *) sed -n '2,18p' "$0"; exit 2 ;;
+esac

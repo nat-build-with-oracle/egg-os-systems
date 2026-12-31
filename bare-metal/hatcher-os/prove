@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""What the README claims about Hatcher OS, in emulated Raspberry Pis 3 A+ with a Mosquitto beside each. In the emulator only: nothing here says what a real board does.
+
+  ./prove               all parts, four Pis at a time (AT_ONCE=4), about six minutes. Builds first what is new
+  ./prove talk cable    these parts
+
+What each Pi said, what went over the broker, and pictures of the monitor: .work/prove/
+A BAD on white: first look whether its disk stood still then: LC_ALL=C sar -u -s HH:MM:SS, iowait. Such a run says nothing, neither good nor bad (issue #48)"""
+import concurrent.futures, os, pathlib, re, shutil, subprocess, sys, time
+sys.dont_write_bytecode = True
+LAB = pathlib.Path(__file__).resolve().parent; sys.path.insert(0, str(LAB / "tools"))
+import pi as ours
+
+OUT, ME = ours.WORK / "prove", ours.ME
+PARTS = ["home", "install", "board", "why", "orders", "cable", "silent", "talk", "gone", "late", "long"]     # the long ones first
+APPS = ["hatcher-os", "chick", "deaf", "falls", "hang", "forged"]                  # for the shelf. The last two do nothing, and in the plan of "forged" one digit of the signature is wrong
+VERSION = (LAB / "VERSION").read_text().strip()
+
+
+def one(part, key):
+    pi = ours.load(part); far = ours.Broker(pi); bad = shots = n = 0; waits = None
+
+    def tell(good, what):
+        nonlocal bad; bad += not good; print("ok  " if good else "BAD ", f"{part}: {what}", flush=True); return good
+    def shot():
+        nonlocal shots; shots += 1; time.sleep(.4); return pi.picture(f"{part}-{shots}.png").name
+    def wait(test, seconds=40):                         # how long it took, or None
+        begin = time.time()
+        while time.time() < begin + seconds:
+            if test(): return time.time() - begin + .001
+            time.sleep(.05)
+    def said(words, seconds=40, times=1): return wait(lambda: pi.serial().count(words) >= times, seconds)
+    def heard(topic, text, since=0, seconds=10): return wait(lambda: text in far.said(topic, since), seconds)
+    def online(times=1, seconds=60): return said("broker: connected", seconds, times)
+    def starts(): return pi.serial().count("hatcher-os v")
+    def press(down): pi.qmp("qom-set", path="/machine/peripheral/hat", property="button", value=down)
+    def click(): press(True); time.sleep(.2); press(False); time.sleep(.2)
+    def new(): pi.new("server = 10.0.5.2", f"system = {'hatcher-os-lab' if part == 'why' else 'hatcher-os'}", key)
+    def start(): new(); pi.server(); far.start(); pi.power(True, "1280x720", *ours.HAT); pi.plug(); return online()
+    def facts(k): return k.get("online") == "1" and re.fullmatch(r"10\.0\.5\.\d+", k.get("address", "")) and k.get("version") == f"hatcher-os {VERSION}" and {"started", "started/chip", "power"} <= set(k)
+
+    try:
+        pi.rm()
+        if part == "talk":
+            tell(start(), "loaded by net-boot-pi over the cable, and connected"); s = pi.serial(); tell("signature are right" in s, "the loader has checked the signature")
+            time.sleep(1); k = far.kept(); tell(facts(k) and set(k) == {"online", "address", "version", "started", "started/chip", "power"}, f"retained, for whoever comes later: {k}")
+            tell(far.say(f"{ME}/say", "hello from black") is None and heard("echo", "hello from black"), f"say: it is on the monitor, and comes back as echo ({shot()})")
+            thai = "สวัสดี แมว 🐱\nline 2\t!"; far.say(f"{ME}/say", thai); tell(wait(lambda: thai.encode() in far.log.read_bytes().split(b"/echo\t", 2)[-1], 5), "Thai comes back byte for byte. On the monitor there is a ? for each letter that is not in its font")
+            click(); click(); tell(wait(lambda: far.said("button") == ["down 1", "up 1", "down 2", "up 2"], 5), f"the button of the HAT, twice: {far.said('button')} ({shot()})")
+            log = far.said("log"); numbers = [int(x.split()[0]) for x in log]; tell(numbers == list(range(len(log))) and any("dhcp: IP address is x.x.x.x" in x for x in log), f"each of the {len(log)} lines of its log arrives, in order, and addresses are taken out")
+            everything = far.log.read_text(errors="replace"); tell(not re.search(r"\b10\.0\.5\.\d+", "\n".join(log)) and "5E:00:53" not in everything.upper(), "no line of the log has an address in it")
+            asked = re.findall(r"pi-00530a \d (\S+)", far.notes); tell(sorted(asked) == [f"{ME}/cmd/+", f"{ME}/install/state", f"{ME}/say"], f"it listens to nothing else: {asked}")
+            tell(all(t.startswith(ME + "/") for _, t, _ in far.heard), "and says nothing outside of its own place"); time.sleep(17); tell(starts() == 1 and online(1, 1) and pi.serial().count("broker:") == 1, "quiet for longer than the keep-alive and the watchdog: still the same connection")
+        elif part == "gone":
+            start(); time.sleep(1); far.stop(); t = said("broker: it has ended the connection", 15); tell(t, f"the broker goes: noticed after {t or 0:.1f} s"); n = len(far.heard); click(); time.sleep(12); picture = shot()
+            tell("button down 1, not sent" in pi.serial(), f"the button meanwhile: not sent, and it says so ({picture})"); lines = pi.serial().count("broker:"); tell(lines == 3, f"it goes on trying, without filling its log: {lines} lines about the broker")
+            far.start(); t = online(2, 15); tell(t, f"the broker is back, with nothing in its memory: connected again after {t or 0:.1f} s"); time.sleep(1); k = far.kept(); tell(facts(k), f"and all facts are there again: {sorted(k)}")
+            tell(not far.said("button", n), "what could not be sent does not arrive late"); far.say(f"{ME}/say", "again"); tell(heard("echo", "again", n) and starts() == 1, f"they talk, and the program has run all the time ({shot()})")
+        elif part == "cable":
+            start(); time.sleep(1); n = len(far.heard); pi.cable(False); t = said("broker: the cable is out", 5); tell(t, f"the cable comes out: noticed after {t or 0:.1f} s ({shot()})")
+            t = wait(lambda: "0" in far.said("online", n), 30); tell(t, f"the broker tells the others that it is gone (last will), {t or 0:.0f} s later"); pi.cable(True); t = online(2, 30); time.sleep(1); tell(t and facts(far.kept()), f"in again: connected after {t or 0:.1f} s, online is 1")
+            n = len(far.heard); pi.cable(False); time.sleep(.5); pi.cable(True); t = online(3, 30); time.sleep(1); tell(t and far.kept().get("online") == "1", f"out for half a second only: connected after {t or 0:.1f} s, and the will of the connection before does not stand there: online is 1")
+            pi.unplug(); t = said("cable: no adapter", 5); tell(t and said("broker: the cable is out", 5, 3), f"the whole adapter comes out: it says so ({shot()})"); pi.plug(); t = online(4, 40); time.sleep(1); tell(t and facts(far.kept()), f"in again: connected after {t or 0:.1f} s")
+            pi.inside("ip", "link", "set", "tap0", "down", user="0"); t = said("broker: it is silent", 20); tell(t, f"a cable comes out behind a switch, so the Pi sees nothing of it: noticed after {t or 0:.1f} s"); time.sleep(5); pi.inside("ip", "link", "set", "tap0", "up", user="0"); t = online(5, 40); tell(t, f"in again: connected after {t or 0:.1f} s")
+            far.say(f"{ME}/say", "still there?"); tell(heard("echo", "still there?") and starts() == 1, f"and the program has run all the time ({shot()})")
+        elif part == "late":
+            new(); pi.inside("mcopy", "-n", "-o", "-i", "/pi/card.img@@4M", "/serve/hatcher-os/kernel", "::kernel8.img"); pi.dhcp(False); pi.power(True, "1280x720", *ours.HAT); tell(said("hatcher-os v"), "from the card itself, without the loader, and with nothing at the USB port"); tell(said("cable: no adapter", 10) and "broker:" not in pi.serial(), f"it says that there is no adapter ({shot()})")
+            pi.plug(); pi.cable(False); tell(said("cable: not connected", 10), f"an adapter without a cable: it says so ({shot()})"); n = pi.serial().count("cable: connected"); pi.cable(True); tell(said("cable: connected", 10, n + 1), "a cable"); time.sleep(4); tell("dhcp: IP address" not in pi.serial() and "broker:" not in pi.serial(), f"without DHCP it has no address ({shot()})")
+            pi.dhcp(True); t = said("dhcp: IP address is", 60); tell(t, f"DHCP begins to work: an address after {t or 0:.0f} s"); tell(said("broker: that computer has no broker", 15), f"no broker there ({shot()})")
+            far.start(); t = online(1, 15); time.sleep(1); tell(t and facts(far.kept()) and starts() == 1, f"then the broker: connected after {t or 0:.1f} s, and all facts are there")
+        elif part == "orders":
+            start(); time.sleep(1); n = len(far.heard); odd = ["nonsense", "REBOOT", "reboot ", "x" * 200, "รีบูต"]
+            for o in odd: far.say(f"{ME}/cmd/{o}", "now"); time.sleep(.1)
+            tell(wait(lambda: len(far.said("answer", n)) >= len(odd), 5) and all(a.endswith(": refused, I do not know it") for a in far.said("answer", n)), f"{len(odd)} orders that there are not: each refused, and answered"); far.say("pi/ffffff/cmd/reboot", "now"); time.sleep(2)
+            tell(starts() == 1 and pi.serial().count("net-boot-pi v") == 1, f"none of them restarts it, and one for another Pi neither ({shot()})")
+            tell("nonsense" not in pi.serial() and not any("nonsense" in x for x in far.said("log")), "the log says that there was such an order, and not what somebody has written")
+            far.say(f"{ME}/cmd/reboot", "now"); tell(heard("answer", "reboot: now", n) and said("net-boot-pi v", 20, 2), "reboot: answered, and the loader is back"); tell("0" in far.said("online", n), "it has said goodbye before: online was 0"); tell(online(2) and starts() == 2, "loaded again, connected again")
+            time.sleep(1); k = far.kept(); tell("order: reboot, after " in k.get("started", ""), f"and says why it started: {k.get('started')}"); tell(any(x.startswith(f"hatcher-os {VERSION} had run for ") for x in far.said("before")) and any("restart: reboot" in x for x in far.said("before")), f"the last {len(far.said('before')) - 1} lines of the run before arrive, too")
+            n = len(far.heard); far.say(f"{ME}/cmd/reboot", "now", "-r"); tell(online(3) and starts() == 3, "somebody sends the same order as a retained one: it restarts, once"); tell(heard("answer", "reboot: refused, because it is retained", n), "when it comes back, the broker gives it the same order again: refused")
+            time.sleep(15); tell(starts() == 3 and online(3, 1), "and it does not go round and round"); n = len(far.heard); far.say(f"{ME}/cmd/reboot", "", "-r"); tell(heard("answer", "reboot: refused, because it is empty", n), "somebody clears the retained one. That comes as an empty order: refused"); time.sleep(2); tell(starts() == 3, "and it does not restart"); far.say(f"{ME}/cmd/reboot", "now"); tell(online(4) and starts() == 4, "a new one, not retained, is still obeyed")
+        elif part in ("install", "home", "board"):      # the shelf, its keeper and the server lie in a folder of this part, as they would on black
+            black = pi.RUN.with_name(f"{pi.NAME}-black"); shutil.rmtree(black, ignore_errors=True); pi.WORK = black; env = {**os.environ, "SHELF": str(black / "serve"), "MOSQUITTO": f"docker exec -i {far.name}"}
+            def shelf(*c): r = subprocess.run([LAB / "shelf", *map(str, c)], env=env, capture_output=True, text=True); return (r.stdout + r.stderr).strip()
+            def keeper(): return subprocess.Popen([LAB / "shelf", "keep"], env=env, stdout=open(pi.RUN / "keeper.log", "a"), stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            def order(name, *more): nonlocal n; n = len(far.heard); far.say(f"{ME}/cmd/install", name, *more); return time.time()
+            def state(words, seconds=60): return wait(lambda: any(re.fullmatch(words, x) for x in far.said("install/state", n)), seconds)
+            def reports(app, seconds=60): return wait(lambda: any(x.startswith(app + " v") for x in far.said("version", n)), seconds)
+            def asks(): return (pi.RUN / "server.log").read_text(errors="replace").count("GET /egg/plan")
+            def fails(app, why, seconds, started):
+                begin = order(app); t = state(rf"{app}: {why}\. hatcher-os has the place again", seconds); a = time.time() - begin; tell(t, f"{app}: {far.said('install/state', n)[-1:]}, {a:.0f} s after the order"); picture = shot()
+                r = wait(lambda: any(x.startswith("hatcher-os v") for x in far.said("version", n)), 90); back = time.time() - begin; time.sleep(1); s = far.kept().get("started", ""); tell(r and re.fullmatch(started, s) and re.search(r"hatcher-os \S+ +has the place, ran last", shelf("list")), f"{app}: Hatcher OS is back {back:.0f} s after the order ({picture}), and says: {s}"); time.sleep(2)
+            for a in APPS: shelf("put", ours.WORK / "signed" / a / "serve/egg")
+            shelf("put", ours.WORK / "signed/quiet/serve/egg", "--says", "quiet v0"); shelf("put", ours.WORK / "signed/chick/serve/egg", "--as", "second")
+            shelf("place", "hatcher-os"); n = 0; pi.new("server = 10.0.5.2", "system = egg", key); pi.server(); far.start(); waits = keeper(); pi.power(True, "1280x720", *ours.HAT); pi.plug()
+            tell(online() and "hatcher-os v" in (l := shelf("list")) and re.search(r"hatcher-os \S+ +has the place, ran last", l), f"Hatcher OS has the place. On the shelf: {', '.join(x.split()[0] for x in l.splitlines())}"); time.sleep(2)
+        if part == "install":
+            begin = order("chick"); t = reports("chick"); tell(t, f"install chick: it reports {time.time() - begin:.0f} s after the order"); time.sleep(1); s = far.kept().get("started", ""); tell(re.fullmatch(r"order: install, after \d+ s of hatcher-os", s), f"and says why it started: {s}")
+            click(); tell(heard("egg", "it has hatched, 1 so far", n), f"its button: the egg hatches ({shot()})"); tell(state(r"chick: runs, v\S+", 40), f"black says: {far.said('install/state', n)} ({shot()})"); c = pi.serial().count("net-boot-pi v")
+            n = len(far.heard); odd = ["flow-os", "../../../etc/passwd", "egg", ".apps", "http://10.0.5.2/x", "chick hatcher-os", "CHICK", " ", "x" * 5000, "ลูกเจี๊ยบ"]
+            for o in odd: far.say(f"{ME}/cmd/install", o)
+            time.sleep(6); a = far.said("install/state", n); tell(a == [f"refused: there is no such app. There are: {', '.join(sorted([*APPS, 'second']))}"] * len(odd) and pi.serial().count("net-boot-pi v") == c and "chick" in shelf("list").split("has the place")[0].splitlines()[-1], f"{len(odd)} names that are not on the shelf: each refused, and nothing restarts")
+            order(""); tell(heard("answer", "install: refused, because it is empty", n), "an empty order, as when somebody clears a retained one: refused by the Pi"); time.sleep(1); tell(not far.said("install/state", n), "and black says nothing to it")
+            order("quiet"); tell(state("refused: quiet does not report, so only a hand can bring it", 5), f"an app that does not report: {far.said('install/state', n)}")
+            shelf("place", "quiet"); order("hatcher-os"); tell(state("refused: a hand has brought quiet, which obeys no order", 5) and pi.serial().count("net-boot-pi v") == c, f"an order while a hand has given the place to such an app: {far.said('install/state', n)}, and nothing restarts"); shelf("place", "chick")
+            far.say("pi/ffffff/cmd/install", "hatcher-os"); tell(wait(lambda: any(t == "pi/ffffff/install/state" and x == "refused: that Pi is not here" for _, t, x in far.heard), 5), "one for a Pi that is not here: refused")
+            begin = order("hatcher-os", "-r"); t = reports("hatcher-os"); tell(t, f"the order for Hatcher OS, sent as a retained one: it is back {time.time() - begin:.0f} s later"); tell(heard("answer", "install: refused, because it is retained", n), "when it connects, the broker gives it the same order again: refused"); tell(state(r"hatcher-os: runs, v\S+", 40), "black: it runs")
+            waits.kill(); waits.wait(); n = len(far.heard); c = pi.serial().count("net-boot-pi v"); waits = keeper(); tell(state("refused: the order was retained", 10), "the program on black starts anew and gets the order again: refused, too"); time.sleep(3); tell(pi.serial().count("net-boot-pi v") == c, "and nothing restarts"); far.say(f"{ME}/cmd/install", "", "-r")
+            for app, pause in (("chick", 0), ("hatcher-os", 3)):
+                time.sleep(1); order(app); state(f"{app}: has the place, the Pi restarts", 10); time.sleep(pause); waits.kill(); waits.wait(); time.sleep(3); waits = keeper(); tell(state(rf"{app}: runs, v\S+", 60), f"the program on black gets killed {'before it has told the Pi to restart' if not pause else 'while the Pi restarts'}, and starts again: {far.said('install/state', n)}")
+            waits.kill(); waits.wait(); order("chick"); tell(heard("answer", "install: nobody on black has answered", n), f"nobody on black who does it: the Pi says so ({shot()})")
+        elif part == "board":                           # what tries a real Pi has to be right, too. Whatever it asks for is done here, as somebody at the board would
+            r = subprocess.run([LAB / "board", "ffffff"], env=env, capture_output=True, text=True); tell(r.returncode and "online are: 00530a" in r.stderr, f"a Pi that is not here: {r.stderr.strip()}")
+            p = subprocess.Popen([LAB / "board", "--shelf", "second", "--hands"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True); l = ""
+            for l in p.stdout:
+                if l.startswith(("ok  ", "BAD ")): tell(l.startswith("ok"), l[4:].strip())
+                elif "press the button" in l: time.sleep(1); picture = shot(); tell(heard("echo", "Please press the button of the HAT once"), f"what to do stands on its monitor ({picture})"); click()
+                elif "pull the LAN cable" in l: pi.cable(False); time.sleep(20); pi.cable(True)
+                elif "switch the power off" in l: pi.power(False); time.sleep(2); pi.power(True, "1280x720", *ours.HAT); pi.plug()
+            tell(p.wait() == 0 and l.startswith("all ok"), f"the script itself says: {l.strip()}")
+            a = asks(); fails("forged", "did not report in time", 120, r"order: install, after \d+ s of hatcher-os"); s = pi.serial(); tell("has not signed this plan" in s, f"forged: a wrong signature, and all sums right. The loader refuses it, and has asked the server {asks() - a} times in all, by itself")
+        elif part == "home":
+            fails("falls", "started, and did not stay", 60, r"(order: install, after \d+ s of falls|crash of falls after .*)"); fails("hang", "did not report in time", 120, r"watchdog: \d starts failed\. Before: order: install, after \d+ s of hatcher-os"); fails("deaf", "did not report in time", 120, r"stuck: new here, and no way to the broker, after 1[23]\d s of deaf")
+        elif part == "why":                             # the lab's version, which can be told to hang and to crash. The chip and the firmware: tools/chip.patch
+            def why(what, words, chip, times):
+                t = online(times, 90); time.sleep(1); k = far.kept(); s, c = k.get("started", ""), k.get("started/chip", "")
+                tell(t and re.fullmatch(words, s) and c.startswith(f"reset {chip}, now 0, ") and starts() == times, f"{what}: \"{s}\". The chip: {c}")
+            start(); why("the power comes", "power", 1000, 1)
+            far.say(f"{ME}/cmd/reboot", "now"); why("an order", r"order: reboot, after \d+ s of hatcher-os", 20, 2)
+            press(True); time.sleep(4); press(False); why("the button, held", r"button: held for 3 s, after \d+ s of hatcher-os", 20, 3)
+            far.say(f"{ME}/cmd/lab-crash"); time.sleep(.6); picture = shot(); why(f"a crash ({picture})", r"crash of hatcher-os after \d+ s: .{10,}", 20, 4)
+            far.say(f"{ME}/cmd/lab-hang"); begin = time.time(); said("net-boot-pi v", 40, 5); t = time.time() - begin; why(f"it hangs, and the watchdog comes after {t:.0f} s", r"watchdog: hatcher-os hung after \d+ s", 20, 5)
+            far.say(f"{ME}/cmd/lab-stuck"); begin = time.time(); said("net-boot-pi v", 60, 6); t = time.time() - begin; why(f"only the connection hangs: noticed after {t:.0f} s", r"stuck: the connection to the broker, after \d+ s of hatcher-os", 20, 6)
+            pi.qmp("system_reset"); why("the power goes for so short that the memory stays", r"power, gone for a moment only: hatcher-os had run for \d+ s", 1000, 7)
+            def weak(on): pi.qmp("qom-set", path="/machine/soc/peripherals/property", property="weak", value=on)
+            def power(words): return wait(lambda: any(re.fullmatch(words, x) for x in far.said("power", n)), 6)
+            n = len(far.heard); weak(True); tell(power("LOW now, 1 time so far"), f"a weak supply: {far.said('power', n)} ({shot()})"); weak(False); tell(power(r"good, was low 1 time, last at \d+ s"), f"strong again: {far.said('power', n)[-1:]}")
+            time.sleep(3); weak(True); weak(False); tell(power(r"good, was low 2 times, last at \d+ s"), f"a dip of a millisecond, between two looks: {far.said('power', n)[-1:]} ({shot()})")
+        elif part == "long":
+            start(); time.sleep(1); n = len(far.heard); far.say(f"{ME}/say", "A" * 20000); tell(heard("echo", "A" * 256, n), "20000 letters: it shows the first and sends 256 back"); far.say(f"{ME}/say", "B" * 200000 + "end"); far.say(f"{ME}/say"); far.say(f"{ME}/say", bytes(range(256)))
+            tell(wait(lambda: len(far.said("echo", n)) >= 4 or far.log.read_bytes().count(b"/echo\t") >= 4, 5) and pi.serial().count("broker:") == 1, f"200000 letters, none at all, and every byte that there is: still the same connection ({shot()})")
+            far.say(f"{ME}/say", "C" * 20000, "-r"); far.do("mosquitto_pub", "-h", "127.0.0.1", "-t", "pi/other", "-n"); far.pi.cable(False); time.sleep(1); far.pi.cable(True); tell(online(2, 30), "a retained one of 20000 letters stands there when it connects"); time.sleep(3); tell(pi.serial().count("broker:") == 3 and heard("echo", "C" * 256, n), "it takes it, and stays")
+            n, lines, sent, begin = len(far.heard), pi.serial().count("broker:"), far.sent(), time.time(); far.do("mosquitto_pub", "-h", "127.0.0.1", "-t", f"{ME}/say", "-l", input=b"".join(b"line %d\n" % i for i in range(20000)))
+            def quiet(): e = len(far.said("echo", n)); time.sleep(1.5); return e == len(far.said("echo", n))
+            wait(quiet, 90); echoes = far.said("echo", n); got = far.sent() - sent; order = [int(e.split()[1]) for e in echoes]
+            tell(len(echoes) == got > 1000 and order == sorted(set(order)) and starts() == 1, f"20000 messages at once: the broker gives it {got} of them and throws the others away. It answers {len(echoes)}, in their order, in {time.time() - begin:.0f} s ({shot()})")
+            far.say(f"{ME}/say", "after that", "-q", "1"); tell(heard("echo", "after that", n) and pi.serial().count("broker:") == lines, "still the same connection")
+        elif part == "silent":
+            new(); pi.server(); fake = lambda what: pi.inside("python3", "-Ic", f"import socket, time\ns = socket.create_server(('10.0.5.2', 1883))\nwhile True:\n    c, _ = s.accept(); {what}", detach=True)
+            fake("time.sleep(60)"); pi.power(True, "1280x720", *ours.HAT); pi.plug(); tell(said("broker: it does not greet us", 60), f"something at the port of the broker takes the connection and says nothing: it gives up after 8 s ({shot()})")
+            pi.inside("pkill", "-f", "create_server"); time.sleep(.5); fake("c.send(b'HTTP/1.1 400 Bad Request\\r\\n\\r\\n')"); tell(said("broker: what it says is not MQTT", 30), "something that is no broker answers: it says so"); pi.inside("pkill", "-f", "create_server"); time.sleep(.5)
+            far.start(); t = online(1, 20); tell(t, f"then the real one: connected after {t or 0:.1f} s"); time.sleep(1); n = len(far.heard); pi.sh("docker", "pause", far.name); t = said("broker: it is silent", 20); tell(t, f"the broker stands still, but its connection does not end: noticed after {t or 0:.1f} s ({shot()})")
+            time.sleep(6); pi.sh("docker", "unpause", far.name); t = online(2, 30); time.sleep(1); far.say(f"{ME}/say", "awake"); tell(t and heard("echo", "awake", n) and far.kept().get("online") == "1" and starts() == 1, f"it goes on: connected after {t or 0:.1f} s")
+    except BaseException as e: tell(False, f"it stopped: {e!r}")
+    finally:
+        if waits: waits.kill()
+        for f in ("serial.log", "server.log", "qemu.log", "mqtt.log", "keeper.log"):
+            if (pi.RUN / f).exists(): shutil.copy(pi.RUN / f, OUT / f"{part}-{f}")
+        for f in pi.RUN.glob(f"{part}-*.png"): shutil.copy(f, OUT)
+        far.stop(); pi.rm(); shutil.rmtree(pi.RUN.with_name(f"{pi.NAME}-black"), ignore_errors=True)
+    return bad
+
+
+def main(parts):
+    if parts[:1] == ["one"]: sys.exit(bool(one(*parts[1:])))
+    if unknown := set(parts) - set(PARTS): sys.exit(f"no such part: {unknown}\n{__doc__}")
+    for what in ("system", "lab", "loader"): subprocess.run([LAB / "build", what], check=True, stdin=subprocess.DEVNULL)       # each makes only what is new
+    if OUT.exists(): shutil.rmtree(OUT)
+    OUT.mkdir(parents=True); key = ours.pack("hatcher-os", "hatcher-os-lab"); begin = time.time()
+    for a, who in (("hang", b"@(#)app hang v0"), ("forged", b"@(#)app forged v0"), ("quiet", b"")): (ours.WORK / f"out/{a}.img").write_bytes(bytes.fromhex("00000014") + who.ljust(65532, b"\0"))      # "b .": it hangs at once
+    for a in (*APPS, "quiet"): ours.signed(a)
+    forged = ours.WORK / "signed/forged/serve/egg/plan"; head, sign, digits = forged.read_text().partition("\nsignature "); forged.write_text(head + sign + "%x" % (int(digits[0], 16) ^ 1) + digits[1:])
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("AT_ONCE", 4))) as at_once: bad = sum(at_once.map(lambda p: subprocess.run([sys.executable, __file__, "one", p, key]).returncode != 0, parts or PARTS))
+    print(f"{'all ok' if not bad else f'{bad} parts BAD'}, in the emulator, {time.time() - begin:.0f} s; see {OUT}"); sys.exit(bool(bad))
+
+
+main(sys.argv[1:])

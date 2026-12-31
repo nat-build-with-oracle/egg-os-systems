@@ -1,0 +1,58 @@
+Each bar of the orb has one height, sharp sides and a short glow at its end; look->shorter makes it shorter, not paler
+--- a/src/core/flow.c
++++ b/src/core/flow.c
+@@ -604,7 +604,7 @@
+     const int from = piece * (ANGLES / 16), to = from + ANGLES / 16;
+     uint32_t loudest = 0;
+     for (int i = piece * (FINE / 16); i < (piece + 1) * (FINE / 16); i++) {
+-        const uint16_t *at = f->bins[i];
++        const uint16_t *at = f->bins[((2 * (i * 96 / FINE) + 1) * FINE / 192)];         // a bar is as loud as its middle: with many heights in it, its end looks torn
+         int32_t j = at[0] >> 8, x = at[0] & 255, v = s[j] * (256 - x) + s[j < 255 ? j + 1 : j] * x;
+         if (f->kind != PORTHOLE) {                             // the app has half as many values: the larger one of each two
+             int32_t a, b;
+@@ -800,11 +800,12 @@
+     for (int i = 0; i < 385; i++) f->root[i][0] = (uint32_t)(16777216 / sqrt((i + 128) / 512.0) + 0.5);
+     for (int i = 0; i < 384; i++) f->root[i][1] = f->root[i][0] - f->root[i + 1][0];
+     for (int i = 0; i < 4096; i++) f->sine[i] = (int16_t)floor(sin((i + 0.5) * TAU / 4096) * 16384 + 0.5);
++    const double soft = fmin(fmax(0.10, 92 / (double)f->side), 0.32);                 // the sides of a bar: as sharp as pixels allow
+     for (int i = 0; i < 2048; i++) {
+         double wave = 1 + sin((i + 0.5) * TAU / 2048), off = fabs(2 * (i + 0.5) / 2048 - 1);
+         f->stroke[i] = (uint16_t)(0.3 * wave * 16 * (SKIES - 1) + 0.5);
+         f->brush[i] = (uint16_t)(0.2 * wave * 16 * (SKIES - 1) + 0.5);
+-        f->slot[i][0] = (uint16_t)(smoothstep(0.60, 0.28, off) * 512 + 0.5);
++        f->slot[i][0] = (uint16_t)(smoothstep(0.44 + soft / 2, 0.44 - soft / 2, off) * 512 + 0.5);
+         f->slot[i][1] = (uint16_t)(smoothstep(1, 0, off) * 0.35 * 65535 + 0.5);
+     }
+     for (int i = 0; i < LIGHTS; i++) {
+@@ -881,10 +882,10 @@
+         f->disc_from = (int32_t)((RIM - 0.02) * u);
+         f->disc_end = (int32_t)((RIM + 0.08) * u + 1);
+         f->rim_bell = (uint32_t)(55 / bell_end * BELL / u * 65536);
+-        f->tip_bell = (uint32_t)(42 / bell_end * BELL / u * 65536);
++        f->tip_bell = (uint32_t)(84 / bell_end * BELL / u * 65536);
+         f->shock_bell = (uint32_t)(28 / bell_end * BELL / u * 65536);
+         f->rim_far = (int32_t)(3.0 / 55 * u);
+-        f->tip_far = (int32_t)(3.0 / 42 * u);
++        f->tip_far = (int32_t)(3.0 / 84 * u);
+         f->shock_far = (int32_t)(3.0 / 28 * u);
+     }
+     if (sharp != f->sharp)
+@@ -942,7 +943,7 @@
+         f->sky[i] = part[0] + PART(part[1] * crest + ALL(256), 9) + PART(part[2] * fleck + ALL(256), 9);
+     }
+ 
+-    f->longest = (uint32_t)(mix(0.20, 0.32, box) * (1 + 0.55 * power) * u * 32768 / 32512);
++    f->longest = (uint32_t)(mix(0.20, 0.32, box) * (1 - 0.9 * limit(look->shorter)) * (1 + 0.55 * power) * u * 32768 / 32512);
+     f->gate = (uint32_t)(gate * 1024 * 32768 / 32512);
+     f->bar_in = (rgb)((1 - flip) * gate * 256 + 0.5);
+     f->bar_out = (rgb)(flip * gate * 256 + 0.5);
+--- a/src/core/flow.h
++++ b/src/core/flow.h
+@@ -20,6 +20,7 @@
+     float box;                                                 // 0: flowengine's porthole. 1: the "voice box" of the Swift app
+     float power;                                               // 0..1: held key, flames (Swift app: "Super Saiyan")
+     const unsigned char *spectrum;                             // 256 bins; needed until the last piece of the frame is done
++    float shorter;                                             // 0: the bars are as long as always, 1: a tenth of that
+     float smaller;                                             // 0: as large as always. 0.2: all of it a fifth smaller, so there is room for the flames
+     float rest, breath;                                        // 0..1, of the voice box while nobody speaks, see sound_rest: how far its
+                                                                // ripple is gone, and how much larger its glow is

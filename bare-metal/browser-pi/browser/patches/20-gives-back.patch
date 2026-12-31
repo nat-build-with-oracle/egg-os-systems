@@ -1,0 +1,15 @@
+When the next page begins, the memory of the one before goes back to the system. glibc keeps what was freed in pieces, because its heap shrinks from the end only.
+The browser asks for it by itself only near 768 MB (PAGE_LIMIT), which a board with 512 MB never reaches.
+diff --git a/pkg/app/cdp_nav.blood b/pkg/app/cdp_nav.blood
+index f4308e2..a7d3d7d 100644
+--- a/pkg/app/cdp_nav.blood
++++ b/pkg/app/cdp_nav.blood
+@@ -162,6 +162,8 @@ priv fn replace_document(mut c: Cdp, mut p: web.Page, url: str, loader: str) {
+         let saved = p.restore_history(old, keep)
+         if !saved { c.restoring = false; p.fresh_document(url) }
+     } else if !keep || !p.park_history(old, url) { p.fresh_document(url) }
++    // Freed in pieces, the old documents would stay with the process: the heap shrinks from its end only.
++    let _ = std.mem.trim_heap()
+     c.parkable = c.restoring
+     p.top = p.host.at
+     c.frames[0].doc = p.top

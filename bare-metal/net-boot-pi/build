@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# net-boot-pi: a boot loader for a Raspberry Pi 3 A+ without Linux. From the sources to the image of an SD card, one command.
+#
+#   ./build            tools + circle + loader + card
+#   ./build tools      the tool box (docker): that of ../flow-os-pi, and a few programs more
+#   ./build circle     Circle with our corrections (patches/)
+#   ./build loader     .work/out/kernel8.img
+#   ./build card       .work/out/net-boot-pi.img
+#   ./build card-upgrade [--look-only | --flag-played] [--name NAME]    the system that brings a newer loader onto the card in the Pi, signed (src/card-upgrade.h). It needs .work/in/new-loader.img (tools/LOADER)
+#   ./build test       what reads bytes from the network, on this computer, with wrong ones as well
+#   ./build names FOLDER WORK             two classes or functions of one name, in what another system here has compiled: tools/names.py
+#   ./build key        a pair of keys for signing, once: ~/.config/net-boot-pi/key.pem
+#   ./build pack SYSTEM [OPTION ...]      a system for the server, in .work/serve/SYSTEM. See tools/pack.py
+#   ./build serve SYSTEM [OPTION ...]     the same, then the server for the real network, until Ctrl-C. LISTEN=ADDRESS PORT=6480
+#   ./build old-card "server = ..." ...   .work/out/net-boot-pi-old.img: the same with the loader of 28 December, .work/in/old-loader.img. Also not for git
+#   ./build mine "server = ..." ...       .work/out/net-boot-pi-mine.img: the card with these lines in its boot.txt. Not for git, not for other people
+#   ./build shell [COMMAND ...]           in the tool box
+#
+# Everything lands in .work/. It needs docker, git and patch, and an x86-64 processor.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${NET_BOOT_WORK:-$lab/.work}
+flow=$lab/../flow-os-pi
+template=$lab/../../template/board-os-template
+keys=${NET_BOOT_KEYS:-$HOME/.config/net-boot-pi}
+
+circle_url=https://github.com/rsta2/circle
+circle_commit=20bc3101116de089a9a6deb6d5d909725cbf26be         # 51.1.1
+# One core only: the other three stay where the firmware has parked them, and the next system finds them there
+circle_options="-r 3 -p /opt/arm/bin/aarch64-none-elf- -d NO_CALIBRATE_DELAY -d NO_BUSY_WAIT -d MAX_TASKS=32$(printf ' -d EXCLUDE_USB_%s' \
+  STORAGE GAMEPAD PRINTER BLUETOOTH MIDI SERIAL TOUCHSCREEN AUDIO)"
+
+name() { sha256sum | cut -c1-12; }
+base=rpi-flow-tools:$(cd "$flow/tools" && { cat Dockerfile qemu.patch; find qemu -type f | LC_ALL=C sort | xargs sha256sum; } | name)
+tools_tag=net-boot-tools:$({ echo "$base"; cat "$lab/tools/Dockerfile"; } | name)
+hostap_url=https://github.com/rsta2/hostap                     # the submodule addon/wlan/hostap of that commit
+hostap_commit=966cab4a3bc958e7ff304a46d91a6172a1bfecaf
+circle=circle-$({ echo "$circle_commit $circle_options $hostap_commit"; cat "$lab"/patches/*.patch; } | name)
+
+tools() {
+  docker image inspect "$tools_tag" > /dev/null 2>&1 && return
+  docker image inspect "$base" > /dev/null 2>&1 || RPI_FLOW_WORK=$work/flow-tools "$flow/build" tools
+  docker build -t "$tools_tag" --memory 3g --memory-swap 3g --build-arg BASE="$base" - < "$lab/tools/Dockerfile"
+}
+
+in_tools() {                                                   # as the calling user, without a network. No swap: a fault may stop the container, not this computer
+  tools
+  # shellcheck disable=SC2086
+  docker run --rm -i --network none --user "$(id -u):$(id -g)" --memory 3g --memory-swap 3g --cpus 8 ${options:-} \
+    -v "$lab:/lab:ro" -v "$work:/work" -v "$template:/template:ro" -v "$flow:/flow:ro" -e CIRCLE="/work/$circle" "$tools_tag" "$@"
+}
+
+circle() {
+  local at=$work/$circle
+  [ ! -f "$at/ready" ] || return 0
+  if [ ! -f "$at/patched" ]; then
+    [ -d "$at/.git" ] || git init -q "$at"
+    git -C "$at" fetch -q --depth 1 "$circle_url" "$circle_commit"
+    git -C "$at" -c advice.detachedHead=false checkout -q "$circle_commit"
+    local hostap=$at/addon/wlan/hostap
+    [ -d "$hostap/.git" ] || git init -q "$hostap"
+    git -C "$hostap" fetch -q --depth 1 "$hostap_url" "$hostap_commit"
+    git -C "$hostap" -c advice.detachedHead=false checkout -q "$hostap_commit"
+    for p in "$lab"/patches/*.patch; do patch -s -d "$at" -p1 < "$p"; done
+    touch "$at/patched"
+  fi
+  # shellcheck disable=SC2086
+  in_tools bash -c 'cd "$CIRCLE" && { ./configure -f "$@" && ./makeall --nosample -j8 && make -C addon/SDCard -j8 && make -C addon/fatfs -j8 && cd addon/wlan && ./makeall --nosample -j8; } > "$CIRCLE/make.log" 2>&1 \
+    || { tail -30 "$CIRCLE/make.log"; exit 1; }' - $circle_options
+  touch "$at/ready"
+}
+
+# Circle gives a program 2 MB from 0x80000 on, with what it holds in the memory, and does not say when it is more: then its stack lies in it
+fits='fits() { local end=$((16#$(/opt/arm/bin/aarch64-none-elf-nm kernel8.elf | sed -n "s/ B _end$//p"))); [ $end -le $((0x280000)) ] || { echo "too large by $((end - 0x280000)) bytes"; return 1; }; }'
+
+loader() {
+  circle
+  mkdir -p "$work/loader" "$work/out"
+  local f
+  put() { cmp -s "$1" "$work/loader/$2" || cp "$1" "$work/loader/$2"; }        # not newer, if it is the same
+  put "$flow/src/pi/ralink.cpp" ralink-patched.cpp
+  for f in ralink.h ralink-reg.h ralink-air.cpp; do put "$flow/src/pi/$f" "$f"; done        # beside them: their "pi.h" has to be ours
+  in_tools bash -c "$fits"'; cd /work/loader && make -s -j8 -f /lab/src/Makefile LAB=/lab CIRCLEHOME="$CIRCLE" > make.log 2>&1 || { cat make.log; exit 1; }
+    grep -i warning make.log; /flow/tools/a53.py kernel8.elf && fits && python3 -IB /lab/tools/names.py . /work && cp kernel8.img /work/out/kernel8.img && ls -l /work/out/kernel8.img'
+}
+
+card_upgrade() {                                               # the loader once more, with new files and the loader for the card in it
+  local what=card-upgrade f new old name=card-upgrade only= at
+  [ "${1:-}" != --look-only ] || { only=LOOK_ONLY=1 what=card-look; shift; }            # it refuses "try" and "go"
+  [ "${1:-}" != --flag-played ] || { only=FLAG_PLAYED=1 what=card-played; shift; }        # for the emulator only: it takes the word for one start for confirmed
+  at=$work/$what
+  [ "${1:-}" != --name ] || { name=$2; shift 2; }
+  { read -r new _; read -r old _; } < "$lab/tools/LOADER"
+  echo "$new  $work/in/new-loader.img" | sha256sum -c --quiet || { echo "$work/in/new-loader.img is not the one of tools/LOADER"; exit 1; }
+  circle; mkdir -p "$at" "$work/out"
+  for f in ralink.h ralink-reg.h ralink-air.cpp; do cmp -s "$flow/src/pi/$f" "$at/$f" || cp "$flow/src/pi/$f" "$at/$f"; done
+  cmp -s "$flow/src/pi/ralink.cpp" "$at/ralink-patched.cpp" || cp "$flow/src/pi/ralink.cpp" "$at/ralink-patched.cpp"
+  cmp -s "$work/in/new-loader.img" "$at/new-loader.img" || cp "$work/in/new-loader.img" "$at/new-loader.img"
+  in_tools bash -c "$fits"'; cd "/work/$3" && make -s -j8 -f /lab/src/Makefile LAB=/lab CIRCLEHOME="$CIRCLE" CARD_UPGRADE=1 NEW_LOADER="$1" OLD_LOADER="$2" $4 > make.log 2>&1 || { cat make.log; exit 1; }
+    grep -i warning make.log; /flow/tools/a53.py kernel8.elf && fits && python3 -IB /lab/tools/names.py . /work && cp kernel8.img "/work/out/$3.img" && ls -l "/work/out/$3.img"' - "$new" "$old" "$what" "$only"
+  pack file "/work/out/$what.img" --name "$name" --watchdog on "$@"
+}
+
+key() {
+  [ ! -f "$keys/key.pem" ] || { echo "there is one already: $keys/key.pem"; public; return; }
+  mkdir -p "$keys"; chmod 700 "$keys"
+  options="-v $keys:/keys" in_tools bash -c 'umask 077; openssl genpkey -algorithm ed25519 -out /keys/key.pem'
+  public
+}
+public() { [ ! -f "$keys/key.pem" ] || echo "key = $(options="-v $keys:/keys:ro" in_tools bash -c 'openssl pkey -in /keys/key.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32')"; }
+
+pack() {
+  local more=()
+  [ ! -f "$keys/key.pem" ] || more=(--key /keys/key.pem)
+  case "${1:-}" in egg|hang|button) circle ;; small-linux) "$lab/tools/get-linux.sh" "$work" "$template" ;;
+    mqtt) "$lab/tools/get-linux.sh" "$work" "$template"; "$lab/tools/get-mqtt.sh" "$work" "$template" "board-os-tools:$(sha256sum < "$template/scripts/toolbox/Dockerfile" | cut -c1-12)" ;; esac
+  mkdir -p "$work/serve"
+  options="-v $keys:/keys:ro" in_tools python3 -B /lab/tools/pack.py "${more[@]}" "$@"
+}
+
+mkdir -p "$work" "$keys"
+case "${1:-all}" in
+  all) tools; loader; in_tools /lab/tools/make-card.sh ;;
+  tools|circle|loader|key) "$1" ;;
+  loader-silent|loader-late|loader-guess)                      # for ./prove, .work/out/kernel8-KIND.img: the adapter's driver does not hear what the adapter says about its cable. late: for one second only. guess: the same, and silence counts as a cable, as up to v26.12.29-alpha.1040
+    kind=${1#loader-}; circle; mkdir -p "$work/$kind"; for f in ralink-patched.cpp ralink.h ralink-reg.h ralink-air.cpp; do cp "$work/loader/$f" "$work/$kind/"; done
+    deaf='s/bNotification == NETWORK_CONNECTION/bNotification == 0xFF/'; late='s/bNotification == NETWORK_CONNECTION/& \&\& CTimer::Get ()->GetTicks () - pThis->m_nConfiguredTicks >= HZ/'; guess='s/m_Link (LinkNotSaid)/m_Link (LinkUp)/'
+    case $kind in silent) how=("$deaf") ;; late) how=("$late") ;; guess) how=("$late" "$guess") ;; esac; cp "$work/$circle/lib/usb/usbcdcethernet.cpp" "$work/$kind/deaf.cpp"
+    for s in "${how[@]}"; do before=$(sha256sum < "$work/$kind/deaf.cpp"); sed -i "$s" "$work/$kind/deaf.cpp"; [ "$before" != "$(sha256sum < "$work/$kind/deaf.cpp")" ] || { echo "nothing to change: $s" >&2; exit 1; }; done
+    options="-e KIND=$kind" in_tools bash -c 'cd "/work/$KIND" && make -s -j8 -f /lab/src/Makefile LAB=/lab CIRCLEHOME="$CIRCLE" DEAF=1 > make.log 2>&1 || { cat make.log; exit 1; }; cp kernel8.img "/work/out/kernel8-$KIND.img"' ;;
+  tools-name) tools >&2; echo "$tools_tag" ;;
+  card) in_tools /lab/tools/make-card.sh ;;
+  test) in_tools /lab/test/run.sh ;;
+  names)                                                       # FOLDER WORK, of any system here: is there a name twice? See tools/names.py
+    at=$(cd "$2" && pwd) of=$(cd "$3" && pwd); options="-v $of:/other:ro" in_tools bash -c 'python3 -IB /lab/tools/names.py "/other/$1" /other' - "${at#"$of"/}" ;;
+  pack) shift; pack "$@" ;;
+  card-upgrade) shift; card_upgrade "$@" ;;
+  serve)
+    shift; pack "$@"; name=$1; [ "$1" != file ] || name=$(sed 's/.*--name \([^ ]*\).*/\1/' <<< "$*")
+    listen=${LISTEN:-$(python3 -Ic 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])')}
+    printf '\nfor boot.txt on the card:\nserver = %s:%s\nsystem = %s\n' "$listen" "${PORT:-6480}" "$name"; public
+    exec python3 -IB "$lab/tools/server.py" "$work/serve" --listen "$listen" --port "${PORT:-6480}" ;;
+  old-card)                                                    # a way home for a Pi whose card has the old loader
+    shift; in_tools python3 -B /lab/tools/mine.py --old "$@" ;;
+  mine)
+    shift; in_tools python3 -B /lab/tools/mine.py "$@" ;;
+  shell) shift; in_tools "${@:-bash}" ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
+esac

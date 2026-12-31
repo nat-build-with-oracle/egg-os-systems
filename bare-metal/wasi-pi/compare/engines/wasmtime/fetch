@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# The packages that Cargo.lock names, with their checksums. Nothing gets built here
+exec cargo fetch --locked --manifest-path /lab/compare/engines/wasmtime/Cargo.toml --target x86_64-unknown-linux-gnu --target aarch64-unknown-none

@@ -1,0 +1,138 @@
+The bell: how the threads of QEMU wake each other in a web page. It comes after page.patch; util/ only, nothing about the Raspberry Pi.
+
+- util/event_notifier-posix.c: an event notifier is a flag in the shared memory, not a pipe.
+- util/qemu-timer.c: whoever waits for one sleeps until the bell rings, or until the next timer.
+
+--- a/util/event_notifier-posix.c
++++ b/util/event_notifier-posix.c
+@@ -15,11 +15,88 @@
+ #include "qemu/cutils.h"
+ #include "qemu/event_notifier.h"
+ #include "qemu/main-loop.h"
++#include "qemu/timer.h"
+ 
+ #ifdef CONFIG_EVENTFD
+ #include <sys/eventfd.h>
+ #endif
+ 
++#ifdef EMSCRIPTEN
++/*
++ * In a web page a pipe costs a trip to the browser's own thread for each byte, and Emscripten has no ppoll() at all: QEMU's main loop
++ * went round and round without a rest. So here an event notifier is a flag in the shared memory, with a number that no file has, and who
++ * waits for one of them waits for the bell that all of them ring: qemu_poll_ns().
++ */
++#include <emscripten/threading.h>
++#include <limits.h>
++#define NOTIFIERS 1024
++#define FIRST 0x40000000
++static int used[NOTIFIERS], flag[NOTIFIERS];
++static int bell;
++
++int event_notifier_init(EventNotifier *e, int active)
++{
++    for (int i = 0; i < NOTIFIERS; i++) {
++        if (!qatomic_xchg(&used[i], 1)) {
++            qatomic_set(&flag[i], !!active);
++            e->rfd = e->wfd = FIRST + i;
++            e->initialized = true;
++            return 0;
++        }
++    }
++    return -EMFILE;
++}
++
++void event_notifier_cleanup(EventNotifier *e)
++{
++    if (e->initialized) {
++        qatomic_set(&used[e->rfd - FIRST], 0);
++        e->rfd = e->wfd = -1;
++        e->initialized = false;
++    }
++}
++
++int event_notifier_set(EventNotifier *e)
++{
++    if (!e->initialized) {
++        return -1;
++    }
++    qatomic_xchg(&flag[e->rfd - FIRST], 1);
++    qatomic_inc(&bell);
++    emscripten_futex_wake(&bell, INT_MAX);
++    return 0;
++}
++
++int event_notifier_test_and_clear(EventNotifier *e)
++{
++    return e->initialized && qatomic_xchg(&flag[e->rfd - FIRST], 0);
++}
++
++int page_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);
++
++int page_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
++{
++    const int64_t end = timeout < 0 ? INT64_MAX : get_clock() + timeout;
++    for (;;) {
++        const int before = qatomic_read(&bell);
++        int64_t left;
++        int ready = 0;
++        smp_mb();
++        for (guint i = 0; i < nfds; i++) {
++            unsigned at = fds[i].fd - FIRST;
++            fds[i].revents = at < NOTIFIERS && qatomic_read(&flag[at]) ? fds[i].events & G_IO_IN : 0;
++            ready += !!fds[i].revents;
++        }
++        left = end - get_clock();
++        if (ready || left <= 0) {
++            return ready;
++        }
++        /* glib has a pipe of its own to wake this thread, which we do not see: so never sleep for long */
++        emscripten_futex_wait(&bell, before, MIN(left, 100 * SCALE_MS) / 1e6);
++    }
++}
++#else
++
+ #ifdef CONFIG_EVENTFD
+ /*
+  * Initialize @e with existing file descriptor @fd.
+@@ -95,6 +172,8 @@
+     e->initialized = false;
+ }
+ 
++#endif /* EMSCRIPTEN */
++
+ int event_notifier_get_fd(const EventNotifier *e)
+ {
+     assert(e->initialized);
+@@ -114,6 +193,8 @@
+     return e->initialized;
+ }
+ 
++#ifndef EMSCRIPTEN
++
+ int event_notifier_set(EventNotifier *e)
+ {
+     static const uint64_t value = 1;
+@@ -153,3 +234,4 @@
+ 
+     return value;
+ }
++#endif /* !EMSCRIPTEN */
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -324,9 +324,15 @@
+ /* qemu implementation of g_poll which uses a nanosecond timeout but is
+  * otherwise identical to g_poll
+  */
++#ifdef EMSCRIPTEN
++int page_poll_ns(GPollFD *fds, guint nfds, int64_t timeout);    /* event_notifier-posix.c */
++#endif
++
+ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
+ {
+-#ifdef CONFIG_PPOLL
++#ifdef EMSCRIPTEN
++    return page_poll_ns(fds, nfds, timeout);
++#elif defined(CONFIG_PPOLL)
+     if (timeout < 0) {
+         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
+     } else {

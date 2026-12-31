@@ -1,0 +1,102 @@
+# rpi-flow-baremetal: a Raspberry Pi 4 or 3 A+ that is the Flow orb and nothing else, without an operating system below it.
+# Every recipe is a line around ./build, ./run or ./prove. Without just (https://just.systems), call those.
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# the image, from the sources to .work/out/rpi-flow-baremetal.img (or one step: tools, circle, kernel, card, clean)
+build *step:
+    ./build "$@"
+
+# a new emulated Pi 4, until the orb moves; then a link to it. A 3 A+: just up --board 3a+
+up *options:
+    ./run up "$@"
+    @./run view
+
+# a link to its screen, with keyboard and mouse, and your own microphone for it
+view:
+    ./run view
+
+# what runs
+ps:
+    ./run ps
+
+# a command for the Pi's own shell: just sh help
+sh +command:
+    ./run sh "$@"
+
+# the same shell over the network, with ssh; or only one command: just ssh log
+ssh *command:
+    ./run ssh "$@"
+
+# its microphone hears a tone
+tone hz="440" seconds="3":
+    ./run tone "$@"
+
+# its microphone hears a WAV file
+say file="test/moon.wav":
+    ./run say "$@"
+
+# a new emulated Pi that writes down what it hears, together with engines of tools/speech/start.sh: just speech gpu ane
+speech +engines:
+    ./run new
+    ./run speech "$@"
+    ./run power on
+    @./run view
+
+# pull a USB device out, or plug it in: mic, keyboard, tablet, mouse
+unplug what:
+    ./run unplug "$@"
+plug what:
+    ./run plug "$@"
+
+# the network cable of a Pi 4: out, in
+cable what:
+    ./run cable "$@"
+
+# the Wi-Fi access point: just air up off, just air state
+air +what:
+    ./run air "$@"
+
+# its screen as a picture
+shot file="shown.png":
+    ./run shot "$@"
+
+# all that came out of its serial port, or only the lines with a word
+log *word:
+    ./run log "$@"
+
+# pull the plug, or put it back: off, on
+power what:
+    ./run power "$@"
+
+# change flow.txt on its card while the power is off: just set "look = voice"
+set +settings:
+    ./run set "$@"
+
+# stop it and throw its card away
+rm:
+    ./run rm
+
+# the tests of src/core and of the emulated chip on this computer, then the fuzzers for a while (seconds)
+test seconds="20":
+    ./build test "$@"
+
+# the next version of the system: the day and the time. "just calver --apply" writes it into the file VERSION
+calver *args:
+    tools/calver.py "$@"
+
+# the 3.5 mm socket of an emulated 3 A+: what comes out of its pins, and what the HAT hears meanwhile. After "build"
+jack *hat:
+    test/jack-pi.py "$@"
+
+# the loudspeaker at the HAT V2.0 of an emulated 3 A+, with "voice = hat": how many millivolt it gets, and what the microphones hear meanwhile. After "build"
+hat-voice:
+    test/hat-voice.py
+
+# everything again, on new cards; writes .work/proof/ (or only some parts: just prove sound air)
+prove *parts:
+    ./prove "$@"

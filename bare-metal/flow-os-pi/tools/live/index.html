@@ -1,0 +1,672 @@
+<!doctype html>
+<!-- The screen of the emulated Pi, and a microphone for it. The whole page is this file; from the server beside it come noVNC, a font and
+     the sockets, and nothing comes from anywhere else (server.py sends a policy that forbids it). -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#030817">
+<title>Flow on the Pi</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='%231447ad' stroke='%23ffd142' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23ffd142'/%3E%3C/svg%3E">
+<style>
+@font-face { font-family: Letters; src: url(letters) format("truetype"); font-display: swap; }
+:root {
+    color-scheme: dark;
+    /* The orb's own colours, from flowengine's shader. The others are steps between them */
+    --deep: #050d26; --ultra: #1447ad; --cyan: #52b8ff; --gold: #ffd142;
+    --night: #030817; --line: #2b3f7c; --quiet: #a6b6dd; --text: #ecf0fc; --wrong: #ffa283;
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+::selection { background: var(--gold); color: var(--deep); }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+
+/* The screen gets all the height that the controls leave; when that is too little, the page becomes higher than the window */
+body {
+    display: grid; grid-template: minmax(min(56vw, 280px), 1fr) auto auto / minmax(0, 1fr);
+    min-height: 100dvh; overflow-x: hidden; isolation: isolate;
+    padding: max(26px, env(safe-area-inset-top)) max(30px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom))
+        max(30px, env(safe-area-inset-left));
+    background: var(--night) radial-gradient(85% 75% at 50% 34%, #0b1d52 0, #071232 48%, var(--night) 100%) no-repeat;
+    color: var(--text); font: 15px/1.5 Letters, ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    -webkit-text-size-adjust: 100%;
+}
+
+/* The screen: as large as the window allows, with a thin dark edge like a monitor. No pixel of it is covered */
+#stage { position: relative; z-index: -1; container-type: size; }              /* its shadow lies below all words */
+#stage > * { position: absolute; inset: 0; margin: auto; }
+#screen > div { overflow: visible !important; }                /* noVNC would cut the edge off */
+#screen canvas { border-radius: 3px; box-shadow: 0 0 0 8px #01030b, 0 0 0 9px var(--line), 0 30px 60px 8px #0009; }
+#screen canvas:focus { box-shadow: 0 0 0 8px #01030b, 0 0 0 10px var(--gold), 0 30px 60px 8px #0009; }
+#screen canvas:not(:focus) { cursor: pointer !important; }     /* a click on it takes it */
+#aura { border-radius: 12px; box-shadow: 0 0 80px 14px var(--gold); opacity: 0; will-change: opacity; }        /* the voice, as light */
+
+#rest {
+    display: grid; place-content: center; justify-items: center; gap: 6px; padding: 16px; text-align: center;
+    width: min(100cqw, 100cqh * 16 / 9); height: min(100cqh, 100cqw * 9 / 16);
+    border: 1px solid var(--line); border-radius: 12px; background: #050d2699;
+}
+#rest svg { width: min(32cqh, 18cqw, 200px); margin-bottom: 1cqh; animation: breath 4s ease-in-out infinite; }
+#rest strong { font-size: 20px; font-weight: 400; }
+#rest span { max-width: 52ch; color: var(--quiet); }
+@keyframes breath { 50% { opacity: .45; } }
+
+#hint { min-height: 1.5em; margin-top: 18px; text-align: center; }
+#hint, #note { color: var(--quiet); font-size: 13px; text-wrap: balance; }
+#console {
+    display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 14px 56px;
+    width: min(100%, 1200px); margin: 14px auto 0;
+}
+#you { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 12px 14px; align-items: center; }
+#note { grid-column: 1 / -1; text-align: center; }
+#note a { color: inherit; text-underline-offset: 3px; }
+button, select {
+    width: 100%; height: 48px; border: 1px solid var(--line); border-radius: 12px; color: var(--text); font: inherit; cursor: pointer;
+}
+button {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    border-color: var(--gold); background: var(--gold); color: var(--deep);
+}
+button svg { width: 20px; height: 20px; }
+button:hover { background: #ffdd75; }
+button:active { transform: scale(.985); }
+[aria-disabled=true], select:disabled { cursor: not-allowed; opacity: .6; }
+[data-mic=live] button, [data-mic=lost] button, [data-mic=gone] button { background: #ffd14214; color: var(--gold); }
+[data-mic=live] button:hover, [data-mic=lost] button:hover, [data-mic=gone] button:hover { background: #ffd1422e; }
+.stop, [data-mic=live] .mic, [data-mic=lost] .mic, [data-mic=gone] .mic { display: none; }
+[data-mic=live] .stop, [data-mic=lost] .stop, [data-mic=gone] .stop { display: block; }
+select {
+    appearance: none; padding: 0 40px 0 16px; text-overflow: ellipsis;
+    background: #0a1638 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' fill='none' stroke='%23a6b6dd' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.5 1.5 6 6l4.5-4.5'/%3E%3C/svg%3E") no-repeat right 16px center / 12px;
+}
+select:hover:enabled { border-color: var(--quiet); }
+#meter { width: 100%; height: 36px; }
+#how { min-height: 3em; display: flex; align-items: center; text-wrap: pretty; }
+[data-mic=refused] #how, [data-mic=gone] #how, [data-mic=lost] #how { color: var(--wrong); }
+
+#pi { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px 28px; align-content: center; }
+#pi dt { color: var(--quiet); font-size: 13px; }
+#pi dd { overflow-wrap: anywhere; }
+#silent { align-self: center; color: var(--quiet); text-wrap: pretty; }
+
+@media (hover: none) {                                         /* a finger needs no explanation */
+    #hint { display: none; }
+    #console { margin-top: 26px; }
+}
+@media (max-width: 900px) {                                    /* a narrow window: what the Pi says comes below the microphone */
+    body { padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); }
+    #console { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 559px) {                                    /* a phone: everything one below the other */
+    body { padding-top: max(20px, env(safe-area-inset-top)); }
+    #console { margin-top: 20px; row-gap: 10px; }              /* so a phone of 360 x 640 needs no scrolling */
+    #you { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    #how { min-height: 1.5em; justify-content: center; text-align: center; text-wrap: balance; }
+    #silent { text-align: center; text-wrap: balance; }
+}
+@media (max-height: 520px) and (min-width: 560px) {            /* a phone on its side: beside each other */
+    body {
+        grid-template: "stage you" auto "stage pi" 1fr "hint pi" auto "note pi" auto / minmax(0, 1fr) 290px;
+        column-gap: 26px; padding-block: max(20px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-bottom));
+    }
+    #console { display: contents; }
+    #stage { grid-area: stage; }
+    #hint { grid-area: hint; }
+    #you { grid-area: you; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+    #pi, #silent { grid-area: pi; align-self: start; margin-top: 12px; }
+    #note { grid-area: note; margin-top: 16px; }
+    #meter { height: 26px; }
+}
+@media (prefers-reduced-motion: reduce) { #rest svg { animation: none; } #aura { display: none; } }
+</style>
+</head>
+<body data-mic="idle">
+<section id="stage" aria-label="The screen of the Pi">
+    <div id="aura"></div>
+    <div id="screen"></div>
+    <div id="rest">
+        <svg viewBox="0 0 120 120" fill="none" aria-hidden="true">
+            <radialGradient id="sky">
+                <stop stop-color="#ffd142"/><stop offset=".16" stop-color="#1447ad"/><stop offset="1" stop-color="#050d26"/>
+            </radialGradient>
+            <circle cx="60" cy="60" r="48" fill="url(#sky)" stroke="#ffd142" stroke-width="2.5"/>
+        </svg>
+        <strong id="rest-title">Looking for the Pi</strong>
+        <span id="rest-words">Its screen appears here in a moment.</span>
+    </div>
+</section>
+
+<p id="hint"></p>
+
+<section id="console" aria-label="Your microphone">
+    <div id="you">
+        <button id="speak" type="button">
+            <svg class="mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="9" y="2.5" width="6" height="12" rx="3"/>
+                <path d="M5 11.5a7 7 0 0 0 14 0M12 18.5v3M8.5 21.5h7" stroke-linecap="round"/>
+            </svg>
+            <svg class="stop" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="6" width="12" height="12" rx="2"/>
+            </svg>
+            <span id="speak-words">Use my microphone</span>
+        </button>
+        <select id="which" aria-label="Which microphone" disabled><option>Microphones, once allowed</option></select>
+        <canvas id="meter" role="meter" aria-label="How loud you are" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-60"></canvas>
+        <p id="how" role="status">Your voice moves the orb on the Pi.</p>
+    </div>
+    <dl id="pi" hidden>
+        <div><dt>Cable</dt><dd id="cable"></dd></div>
+        <div><dt>Pi’s microphone</dt><dd id="ear"></dd></div>
+        <div><dt>Wi-Fi</dt><dd id="wifi"></dd></div>
+        <div><dt>Picture</dt><dd id="fps"></dd></div>
+    </dl>
+    <p id="silent">Asking the Pi how it is…</p>
+    <p id="note"><span id="who">Whoever opens this page controls the emulated Pi.</span> <a href="log" target="_blank" rel="noopener">Its log</a></p>
+</section>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const beside = path => new URL(path, location.href).href.replace(/^http/, 'ws');
+const TAKEN = 4001, OFF = 4004;                                // why the server ends a WebSocket, see server.py
+const QUIET = 10000;                                           // ms without a word from the server: this connection is dead
+
+function put(id, words) {                                      // only what is new: a screen reader says each change
+    if ($(id).textContent !== words) $(id).textContent = words;
+}
+
+
+// ---- The screen: noVNC, again and again until the Pi is there
+
+async function watch() {
+    const {default: RFB} = await import('./novnc/core/rfb.js');
+    look();
+
+    function look() {
+        const socket = new WebSocket(beside('screen')), place = $('screen');
+        let end, heard = performance.now();
+        socket.addEventListener('close', e => { end = e; });   // noVNC keeps the reason to itself
+        socket.addEventListener('message', () => { heard = performance.now(); });
+        const viewer = new RFB(place, socket), canvas = place.querySelector('canvas');
+        viewer.scaleViewport = true;
+        viewer.compressionLevel = 6;                           // QEMU cuts what moves into 15 pieces then, not into 150
+        viewer.background = 'none';
+        viewer.showDotCursor = true;                           // the Pi draws its own pointer, a moment later: the dot shows the hand
+        canvas.tabIndex = 0;
+        canvas.setAttribute('role', 'application');
+        canvas.setAttribute('aria-label', 'The screen of the Pi. It gets all keys; shift and escape together give them back');
+        const size = new ResizeObserver(() => {
+            Object.assign($('aura').style, {width: canvas.clientWidth + 'px', height: canvas.clientHeight + 'px'});
+        });
+        size.observe(canvas);
+        canvas.addEventListener('focus', hint);
+        canvas.addEventListener('blur', () => {
+            window.dispatchEvent(new Event('blur'));           // makes noVNC release all keys that are down: the Pi would never hear of it
+            hint();
+        });
+        viewer.addEventListener('connect', () => {
+            $('rest').hidden = !($('aura').hidden = false);
+            hint();
+        });
+        const over = () => {
+            clearInterval(clock);
+            size.disconnect();
+            $('rest').hidden = !($('aura').hidden = true);
+            put('rest-title', end?.code === OFF ? 'The Pi is off' : 'No connection');
+            put('rest-words', end?.code === OFF ? 'Its screen appears here as soon as it is on.'
+                                                : 'The computer that runs the Pi does not answer. This page keeps trying.');
+            hint();
+        };
+        viewer.addEventListener('disconnect', () => {
+            over();
+            setTimeout(look, 1000);
+        });
+        // This computer slept, or the phone was out of reach: the connection is dead, and the browser does not say so, not even after
+        // close(). But the server says something every 4 seconds. noVNC waits 3 seconds more before it tells us that it is over
+        const clock = setInterval(() => {
+            if (performance.now() - heard < QUIET) return;
+            over();
+            viewer.disconnect();
+        }, 1000);
+    }
+}
+
+const mine = () => document.activeElement?.parentElement?.parentElement === $('screen');      // the screen has the keyboard
+
+function hint() {
+    put('hint', !$('rest').hidden ? '' : mine() ? 'Keyboard and mouse go to the Pi now. Shift+Esc gives them back.'
+                                                : 'Click the screen to use the keyboard and mouse of the Pi.');
+}
+
+for (const kind of ['mousemove', 'wheel'])                     // a mouse that only passes by should not wake up the pointer over there
+    $('screen').addEventListener(kind, e => mine() || e.stopPropagation(), true);
+$('screen').addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !e.shiftKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    document.activeElement.blur();
+}, true);
+
+watch().catch(e => {
+    put('rest-title', 'The viewer did not load');
+    put('rest-words', `${e.message}. Reload the page.`);
+});
+
+
+// ---- The microphone. Its way: worklet (cuts the sound into packets) -> worker (sends them) -> server.py -> the emulated Go Mic
+
+const RATE = 48000, PACKET = 480;                              // samples in a second; in a packet, 10 ms
+const PLAIN = {
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: {ideal: 2}, sampleRate: {ideal: RATE},
+};
+let voice = null;                                              // while the microphone is in use: all that has to be stopped again
+let wanted;                                                    // the microphone that the person has chosen
+try { wanted = localStorage.microphone; } catch { /* a browser without memory: then it counts until the page is closed */ }
+
+const LABELS = {
+    idle: 'Use my microphone', asking: 'Waiting for your yes', live: 'Stop', lost: 'Stop', gone: 'Stop', taken: 'Take it back',
+    refused: 'Try again',
+};
+
+const mode = () => document.body.dataset.mic;
+
+function say(mode, words) {
+    document.body.dataset.mic = mode;
+    put('how', words);
+    put('speak-words', LABELS[mode]);
+    $('speak').setAttribute('aria-disabled', mode === 'asking');               // not "disabled": the keyboard would lose it
+}
+
+async function start() {
+    if (!navigator.mediaDevices) return say('refused', reason({name: 'SecurityError'}));
+    const me = voice = {page: crypto.randomUUID(), lost: [], still: 0, soundAt: performance.now()};
+    say('asking', 'Your browser asks. Choose “Allow”.');
+    try {
+        await plug();
+        if (voice !== me) return;                              // pulled out while this was made ready, and then stopped
+        me.worker = new Worker(asFile(inWorker));
+        me.worker.onmessage = e => voice === me && news(e.data);
+        const {port1, port2} = new MessageChannel();           // straight from the worklet to the worker: this thread draws the screen
+        me.node.port.postMessage({way: port1}, [port1]);
+        me.worker.postMessage({way: port2, to: beside(`mic?page=${me.page}`), quiet: QUIET}, [port2]);
+        stayAwake();
+        redraw();
+        if (mode() === 'gone') return;                         // it waits for that microphone, and takes no other one
+        say('live', 'Connecting you with the Pi.');
+        if (me.device && $('which').value !== me.device) await change();       // chosen while all this was being made ready
+    } catch (e) {
+        if (voice !== me) return;                              // stopped in the meantime. Perhaps the next try is on its way already
+        stop();
+        say('refused', reason(e));
+    }
+}
+
+function stop() {
+    voice?.stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
+    voice?.worker?.terminate();
+    voice?.sound?.close();
+    voice?.awake?.release();
+    voice = null;
+    $('meter').setAttribute('aria-valuenow', -60);
+}
+
+async function microphones() {                                 // the entry "default" is one of the others once more: this one comes first
+    const all = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId);
+    const real = all.filter(d => d.deviceId !== 'default' && d.deviceId !== 'communications');
+    const usual = all.find(d => d.deviceId === 'default')?.groupId;
+    return real.length ? real.sort((a, b) => (b.groupId === usual) - (a.groupId === usual)) : all;
+}
+
+const best = list => list.find(d => d.deviceId === wanted) || list.find(d => /samson|go ?mic/i.test(d.label));
+
+async function plug() {                                        // the best microphone into the graph, in place of the one before. True: done
+    const me = voice, turn = me.turn = {}, close = s => s?.getTracks().forEach(t => { t.onended = null; t.stop(); });
+    const old = () => voice !== me || me.turn !== turn;        // stopped, or another one was chosen in the meantime
+    const open = d => navigator.mediaDevices.getUserMedia({audio: d ? {...PLAIN, deviceId: {exact: d.deviceId}} : PLAIN});
+    let stream, list;
+    try {
+        close(me.stream);
+        const first = best(await microphones());
+        stream = await open(first);
+        list = await microphones();                            // only now, after the person has said yes, they have names
+        const choice = best(list);
+        if (!old() && choice && choice.deviceId !== first?.deviceId) {
+            close(stream);
+            stream = await open(choice);
+        }
+    } catch (e) {
+        if (!old()) throw e;
+    }
+    if (old()) return close(stream);
+    me.stream = stream;
+    const track = stream.getAudioTracks()[0], now = track.getSettings();
+    me.device = (list.find(d => d.deviceId === now.deviceId) || list.find(d => d.groupId === now.groupId))?.deviceId;
+    fill(list);
+    track.onended = async () => {                              // pulled out, or the person has taken the permission back
+        levels.fill(loud = 0);
+        say('gone', 'The microphone is gone. Plug it in again, or choose another one.');
+        const left = await microphones();
+        if (mode() !== 'gone') return;
+        fill(left);
+        if (!left.length) say('gone', 'The microphone is gone. Plug it in, or allow it again.');
+    };
+    me.source?.disconnect();
+    await (me.ready ??= build(me));                            // once: a second one would send its silence in between
+    if (old()) return close(stream);
+    me.source = me.sound.createMediaStreamSource(stream);
+    me.source.connect(me.node);
+    return true;
+}
+
+async function build(me) {
+    for (const wish of [{sampleRate: RATE}, {}]) {             // Firefox takes only the rate at which the computer plays: we convert it
+        const sound = new AudioContext({latencyHint: 'interactive', ...wish});
+        try {
+            sound.createMediaStreamSource(me.stream);
+            await sound.audioWorklet.addModule(asFile(inWorklet));
+            me.sound = sound;
+            break;
+        } catch (e) {
+            sound.close();
+            if (e.name !== 'NotSupportedError' || !wish.sampleRate) throw e;
+        }
+    }
+    me.node = new AudioWorkletNode(me.sound, 'packets', {processorOptions: {RATE, PACKET}});
+    me.node.port.onmessage = e => hear(e.data);
+    me.node.connect(me.sound.destination);                     // silence; some browsers run only what ends in a loudspeaker
+    me.wake = () => {                                          // after a phone call. It may take until the next click: do not wait for it
+        if (['suspended', 'interrupted'].includes(me.sound.state)) me.sound.resume().catch(() => { /* it tells us when it can */ });
+    };
+    me.sound.onstatechange = me.wake;
+    me.wake();
+    if (voice !== me) me.sound.close();                        // stopped in the meantime
+}
+addEventListener('click', () => voice?.wake?.(), true);
+
+function fill(list) {                                          // it shows the one in use, or the one that the button would take
+    const now = voice?.device ?? (best(list) || list[0])?.deviceId;
+    const all = list.map((d, i) => new Option(d.label || `Microphone ${i + 1}`, d.deviceId, false, d.deviceId === now));
+    if (!all.some(o => o.selected)) {                          // the one in use is gone. If another one stood there, nobody could choose it
+        all.unshift(new Option(list.length ? 'Choose another one' : 'No microphone', '', false, true));
+        all[0].disabled = all[0].hidden = true;
+    }
+    $('which').replaceChildren(...all);
+    $('which').disabled = !list.length;
+}
+
+function news(it) {                                            // from the worker
+    if (it.closed === TAKEN) {
+        stop();
+        say('taken', 'Another page speaks to the Pi now.');
+    } else if ([1002, 1003, 1009].includes(it.closed)) {
+        stop();
+        say('refused', `The server does not understand this page (${it.closed}). Reload it.`);
+    } else if (it.closed) {
+        const me = voice;
+        if (mode() !== 'gone') say('lost', 'The connection broke off. Trying again.');
+        setTimeout(() => voice === me && me.worker.postMessage({to: beside(`mic?page=${me.page}&again`), quiet: QUIET}), 1000);
+    } else {
+        report(it);
+    }
+}
+
+function report(it) {                                          // twice in a second the server says how it goes: it counts in samples
+    const me = voice, now = performance.now(), before = me.before?.taken <= it.taken ? me.before : {taken: 0, dropped: 0};
+    const flows = it.taken > before.taken, stuck = it.dropped > before.dropped;                // some went in; some did not find a place
+    it.good = it.plugged && (flows || !stuck) && it.listens !== false;         // nothing came at all: that is only the network
+    me.before = it;
+    me.still = flows || stuck || !it.plugged ? 0 : me.still + 1;
+    $('meter').setAttribute('aria-valuenow', Math.round(loud * 60 - 60));
+    me.lost.push(it.good && before.good ? it.dropped - before.dropped + it.unsent : 0);        // what nobody would have heard is not lost
+    if (me.lost.length > 16) me.lost.shift();
+    const lost = Math.round(me.lost.reduce((sum, n) => sum + n) / RATE * 1000);                // in the last 8 seconds, in ms
+    if (mode() === 'gone') return;
+    say('live', !it.plugged ? 'You are live, but the Pi is off. It hears you as soon as it is back.'
+        : me.still > 4 ? 'You are live, but no sound leaves this browser. Click the page once, or reload it.'
+        : me.still ? 'Connecting you with the Pi.'
+        : !flows && it.listens ? 'You are live, but another program speaks to the Pi now. You are next.'
+        : !it.good ? 'You are live, but nothing on the Pi listens to its microphone now.'
+        : now - me.soundAt > 3000 ? 'You are live, but this microphone gives nothing but silence. Is it muted?'
+        : lost > 50 ? `You are live, with gaps: ${lost} ms got lost on the way.`
+        : 'You are live. The Pi hears you.');
+}
+
+function reason(e) {
+    switch (e.name) {
+    case 'SecurityError':
+        return 'Only a page with https may hear you. Open the address that begins with https://.';
+    case 'NotAllowedError':
+        return /system/i.test(e.message) ? 'The computer says no. On a Mac: System Settings, Privacy & Security, Microphone.'
+            : /dismiss/i.test(e.message) ? 'The question went away without an answer. Try again and choose “Allow”.'
+            : 'The browser says no. Allow the microphone at the sign beside the address.';
+    case 'NotFoundError':
+        return 'There is no microphone. Plug one in and try again.';
+    case 'NotReadableError':
+        return 'It does not start. Does another program use it? Close that, or plug it in anew.';
+    case 'OverconstrainedError':
+        return 'That microphone is not there any more. Try again, or choose another one.';
+    default:
+        return `It did not work: ${e.message || e.name}`;
+    }
+}
+
+async function stayAwake() {                                   // a phone that goes to sleep stops listening
+    try {
+        const awake = await navigator.wakeLock?.request('screen');
+        if (voice) voice.awake = awake; else awake?.release();
+    } catch { /* it may refuse, on low battery */ }
+}
+
+$('speak').onclick = () => {
+    if (mode() === 'asking') return;
+    if (!['live', 'lost', 'gone'].includes(mode())) return start();
+    stop();
+    say('idle', 'Your voice moves the orb on the Pi.');
+    refresh();
+};
+$('which').onchange = async () => {
+    wanted = $('which').value;
+    try { localStorage.microphone = wanted; } catch { /* see above */ }
+    if (voice && mode() !== 'asking') await change();          // start() looks at the choice itself
+};
+async function refresh() {                                     // something was plugged in or pulled out, or the microphone is free again
+    const list = await microphones();
+    if (mode() === 'gone' && (best(list) || list.some(d => d.deviceId === voice.device))) await change();
+    else if (list.length || voice) fill(list);                 // else the person has allowed nothing yet
+}
+navigator.mediaDevices?.addEventListener('devicechange', refresh);
+document.addEventListener('visibilitychange', () => voice && !document.hidden && stayAwake());
+if (navigator.mediaDevices) refresh();                         // allowed on another day
+
+async function change() {                                      // to another microphone, without a new connection
+    const me = voice;
+    try {
+        if (await plug()) say('live', 'Connecting you with the Pi.');          // if there is a connection, we hear of it at once
+    } catch (e) {
+        if (voice !== me) return;
+        stop();
+        say('refused', reason(e));
+    }
+}
+
+
+// ---- How loud: the last seconds as bars, and light behind the screen
+
+const [LINE, GOLD, WRONG] = ['--line', '--gold', '--wrong'].map(name => getComputedStyle(document.documentElement).getPropertyValue(name));
+const levels = new Float32Array(200);
+let loud = 0, shown = 0, drawn = 0, planned = 0;
+const redraw = () => { planned ||= requestAnimationFrame(draw); };
+
+function hear({peak, packet}) {                                // from the worklet, 33 times in a second
+    if (packet) return voice?.worker?.postMessage({packet}, [packet]);         // it has not got its own way to the worker
+    if (peak) voice && (voice.soundAt = performance.now());
+    loud = Math.max(0, 1 + 20 * Math.log10(peak || 1e-9) / 60);                 // 0: -60 dB and less, 1: as loud as it gets
+    levels.copyWithin(0, 1);
+    levels[levels.length - 1] = loud;
+}
+
+function draw(now) {
+    planned = 0;
+    const c = $('meter'), g = c.getContext('2d'), w = c.clientWidth, h = c.clientHeight, dots = devicePixelRatio;
+    if (c.width !== Math.round(w * dots) || c.height !== Math.round(h * dots)) {
+        c.width = Math.round(w * dots);
+        c.height = Math.round(h * dots);
+    }
+    g.setTransform(dots, 0, 0, dots, 0, 0);
+    g.clearRect(0, 0, w, h);
+    for (let i = 0, x = w - 3; x >= 0; i++, x -= 6) {          // the newest on the right
+        const v = levels.at(-1 - i) ?? 0, tall = 3 + v * (h - 3);
+        g.fillStyle = v > .995 ? WRONG : v ? GOLD : LINE;
+        g.beginPath();
+        g.roundRect(x, (h - tall) / 2, 3, tall, 1.5);
+        g.fill();
+    }
+    if (!voice) loud = 0, levels.fill(0);
+    shown += (loud - shown) * (1 - Math.exp((drawn - now) / 60));              // follows in about 60 ms, as the orb does
+    drawn = now;
+    $('aura').style.opacity = shown < .01 ? 0 : shown * shown * .75;
+    if (voice || shown >= .01) redraw();
+}
+new ResizeObserver(redraw).observe($('meter'));
+
+
+// ---- What the Pi says of itself
+
+async function ask() {
+    let said;
+    try {
+        said = await (await fetch('state', {signal: AbortSignal.timeout(8000)})).json();
+    } catch {
+        said = {why: 'the server of this page is not there'};
+    }
+    setTimeout(ask, 1000);                                     // first of all: whatever it says now, the next time it may be better
+    const pi = said.pi;                                        // its words are those of src/pi/state.cpp
+    $('pi').hidden = !pi;
+    $('silent').hidden = !!pi;
+    if (pi) {
+        const {ethernet: cable, wifi, mic, screen, speech} = pi, fps = screen?.fps;
+        $('cable').parentElement.hidden = cable?.there === false;                // a Raspberry Pi 3 A+ has no socket for one
+        put('cable', cable?.address || (cable?.up ? 'asks for an address' : 'not plugged in'));
+        put('wifi', !wifi?.wanted ? 'off' : `${wifi.name} ${wifi.address || (wifi.state || '').toLowerCase()}`);
+        put('ear', mic?.there ? mic.name : 'not plugged in');
+        put('fps', Number.isFinite(fps) ? `${fps.toFixed(fps < 9.95 ? 1 : 0)} fps` : 'none');
+        // Who else gets the voice: those that write it down, but not the Pi itself, which is the first of them if it can
+        const others = (speech?.on && speech.by || []).map(w => w.name).filter((name, i) => i || name !== 'Pi');
+        put('who', 'Whoever opens this page controls the emulated Pi. ' + (others.length
+            ? `It sends your voice to computers that write it down: ${others.join(', ')}.`
+            : 'Your voice goes only to it; only its command “record” stores it.'));
+    } else {
+        put('silent', `The Pi does not say how it is (${said.why}).`);
+    }
+}
+ask();
+
+
+// ---- These two run in threads of their own, as files that are made from their text here
+
+const asFile = f => f.url ??= URL.createObjectURL(new Blob([`(${f})()`], {type: 'text/javascript'}));
+
+function inWorker() {
+    let socket, clock, heard, unsent = 0;
+    const send = packet => {
+        if (socket.readyState !== 1) return;
+        if (socket.bufferedAmount < 192 * 250) socket.send(packet);            // if 250 ms wait here, the network is too slow
+        else unsent += packet.byteLength / 4;
+    };
+    const over = ({code}) => {
+        clearInterval(clock);
+        socket.onmessage = socket.onclose = null;
+        socket.close();
+        postMessage({closed: code});
+    };
+    onmessage = ({data: {way, to, quiet, packet}}) => {
+        if (packet) return send(packet);
+        if (way) way.onmessage = e => send(e.data);
+        socket = new WebSocket(to);
+        socket.onmessage = e => {
+            heard = performance.now();
+            if (!e.data) return;
+            postMessage({...JSON.parse(e.data), unsent});
+            unsent = 0;
+        };
+        socket.onclose = over;
+        heard = performance.now();                             // the server reports twice in a second: see "watch"
+        clock = setInterval(() => performance.now() - heard > quiet && over({code: 1006}), 500);
+    };
+}
+
+function inWorklet() {
+    registerProcessor('packets', class extends AudioWorkletProcessor {
+        constructor({processorOptions: {RATE, PACKET}}) {
+            super();
+            this.port.onmessage = e => { this.way = e.data.way; };
+            this.size = PACKET * 2;
+            this.packet = new Int16Array(this.size);
+            this.n = this.count = this.peak = 0;
+            this.step = sampleRate / RATE;                     // samples that come in for one that goes out
+            if (this.step !== 1) this.prepare();
+        }
+
+        // Another sample rate: each new sample is made of the 48 around it (or more, to make the rate smaller), with the weights of a
+        // windowed sinc. The weights are ready for 512 places between two samples; for a place between these, a straight line does.
+        prepare() {
+            const cut = this.step > 1 ? .95 / this.step : 1, reach = this.reach = Math.ceil(24 / cut), wide = 2 * reach;
+            const bessel = x => { let sum = 1, part = 1; for (let k = 1; k < 30; k++) sum += part *= (x / 2 / k) ** 2; return sum; };
+            this.weights = new Float32Array(513 * wide);
+            for (let p = 0; p <= 512; p++) {
+                const row = this.weights.subarray(p * wide, (p + 1) * wide);
+                let sum = 0;
+                for (let k = 0; k < wide; k++) {
+                    const u = k - reach + 1 - p / 512, v = Math.PI * cut * u, edge = 1 - (u / reach) ** 2;
+                    sum += row[k] = (v ? Math.sin(v) / v : 1) * (edge > 0 ? bessel(9 * Math.sqrt(edge)) : 0);
+                }
+                for (let k = 0; k < wide; k++) row[k] /= sum;
+            }
+            this.past = [new Float32Array(wide + 128), new Float32Array(wide + 128)];
+            this.at = reach + 128;                             // where in "past" the next sample belongs, before the first block has come
+        }
+
+        between(past) {
+            const wide = 2 * this.reach, i = Math.floor(this.at), p = (this.at - i) * 512, row = Math.floor(p), part = p - row;
+            const from = i - this.reach + 1, a = row * wide, b = a + wide, w = this.weights;
+            let sum = 0;
+            for (let k = 0; k < wide; k++) sum += past[from + k] * (w[a + k] + (w[b + k] - w[a + k]) * part);
+            return sum;
+        }
+
+        put(left, right) {
+            for (const v of [left, right]) {
+                const whole = Math.round(v * 32768);
+                this.packet[this.n++] = whole > 32767 ? 32767 : whole < -32768 ? -32768 : whole;
+                this.peak = Math.max(this.peak, Math.abs(v));
+            }
+            if (this.n < this.size) return;
+            const packet = this.packet.buffer;
+            if (this.way) this.way.postMessage(packet, [packet]); else this.port.postMessage({packet}, [packet]);
+            this.packet = new Int16Array(this.size);
+            this.n = 0;
+            if (++this.count % 3 === 0) {
+                this.port.postMessage({peak: this.peak});
+                this.peak = 0;
+            }
+        }
+
+        process([[left, right = left]]) {                      // one channel: both ears get it
+            if (!left) return true;                            // nothing is plugged in at the moment
+            if (this.step === 1) {
+                for (let i = 0; i < left.length; i++) this.put(left[i], right[i]);
+                return true;
+            }
+            const n = left.length, wide = 2 * this.reach;
+            [left, right].forEach((block, c) => {
+                this.past[c].copyWithin(0, n);
+                this.past[c].set(block, wide);
+            });
+            for (this.at -= n; Math.floor(this.at) + this.reach < wide + n; this.at += this.step)
+                this.put(this.between(this.past[0]), this.between(this.past[1]));
+            return true;
+        }
+    });
+}
+</script>
+</body>
+</html>

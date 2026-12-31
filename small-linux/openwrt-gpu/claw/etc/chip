@@ -1,0 +1,15 @@
+#!/bin/sh
+# Before the recorder: it opens /dev/fb0 at once and keeps it, so the driver of the graphics chip, which brings another one, has to be there first. Ten seconds at most, then it goes on
+# without. /proc, /sys and /dev are the recorder's to make: here only for a moment
+export PATH=/bin
+mount -t devtmpfs dev /dev; mount -t sysfs sys /sys
+say() { echo "<5>claw: CHIP: $*" > /dev/kmsg; }
+for m in $(cat /etc/chip.modules); do why=$(insmod "/lib/modules/$m.ko" 2>&1) || say "driver $m: $why"; done
+mount -t squashfs -o ro,loop /chip.sq /openwrt 2> /dev/null || say "the packed part does not open"
+# The largest programs, each where it always was. Its place is an empty file, so whoever wants it before finds nothing to start
+mount -t squashfs -o ro,nodev,nosuid,loop /more.sq /more 2> /dev/null || say "the packed programs do not open"
+for f in $(cat /etc/more); do mount -o bind "/more/$f" "/$f" || say "not in its place: $f"; done
+n=0; until [ -e /sys/class/graphics/fb0 ] || [ $n -ge 100 ]; do n=$((n + 1)); usleep 100000; done
+name=$(cat /sys/class/graphics/fb0/name 2> /dev/null)
+case $name in *vc4*) : > /etc/chip.there; say "the monitor belongs to the graphics chip, after $n tenths of a second" ;; *) say "no graphics chip, the monitor is: ${name:-none}" ;; esac
+umount /sys; umount /dev

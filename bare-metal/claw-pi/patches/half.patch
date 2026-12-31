@@ -1,0 +1,55 @@
+diff -ruN a/src/core/flow.c b/src/core/flow.c
+--- a/src/core/flow.c
++++ b/src/core/flow.c
+@@ -216,6 +216,7 @@
+ {
+     const struct look_up l = look_up(f);
+     const int often = apart == 8 ? 3 : apart / 2;
++    const int half = f->cell == 8;                             // the coarsest quality: for a Pi that has no time to lose. Else each pixel has a colour of its own
+     ink += a * KNOT;
+     for (int g = a; g < b; g++) {
+         rgb light = k[g].light, rays = k[g].rays;
+@@ -228,6 +229,16 @@
+             const uint32_t ds = (uint32_t)((int32_t)(p[1].stroke * 65536u - s) >> often);
+             const uint32_t du = (uint32_t)((int32_t)(p[1].brush * 65536u - u) >> often);
+             const uint32_t dw = (uint32_t)((int32_t)(p[1].rays * 65536u - w) >> often);
++            if (half && apart >= 4) {                          // every second pixel, and what is between two of them
++                rgb now = colour(&l, s, u, w, shade, light, rays);
++#pragma GCC unroll 4
++                for (int j = 0; j < apart; j += 2) {
++                    s += 2 * ds, u += 2 * du, w += 2 * dw, light += 2 * more_light, rays += 2 * more_rays, shade += 2 * more_shade;
++                    const rgb next = colour(&l, s, u, w, shade, light, rays);
++                    ink[0] = now, ink[1] = PART(now + next, 1), ink += 2, now = next;
++                }
++                continue;
++            }
+ #pragma GCC unroll 8
+             for (int j = 0; j < apart; j++) {
+                 *ink++ = colour(&l, s, u, w, shade, light, rays);
+@@ -548,14 +559,24 @@
+ 
+ static void band(const struct flow *f, struct hand *h, int y0, int y1)
+ {
++    int was_first = 0, was_last = 0;
+     for (int y = y0; y < y1; y++) {
+         rgb *ink = h->ink;
+         int from, to;
+         span(f, y, f->sky_end, &from, &to);
+         if (f->kind == VOICEBOX) inside(f, h, y, from, to);
+         else if (f->cell > 1) {
+-            outside(f, h, y, 0, from);
+-            outside(f, h, y, to, f->groups);
++            // The dim sky around it hardly changes from a row to the next: every second row leaves there what the one before has made, but not where something shines
++            int a = 0, b = f->groups;
++            if (f->cell == 8 && f->kind == PORTHOLE) {
++                int first, last;
++                span(f, y, (float)f->shine_to / (float)f->units, &first, &last);
++                first = least(first, from), last = most(last, to);
++                if (y > y0 && (y & 1)) a = least(first, was_first), b = most(last, was_last);
++                was_first = first, was_last = last;
++            }
++            outside(f, h, y, a, from);
++            outside(f, h, y, to, b);
+             inside(f, h, y, from, to);
+         } else {
+             inside(f, h, y, 0, f->groups);

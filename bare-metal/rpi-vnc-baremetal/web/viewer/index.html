@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' ws: wss:">
+<title>Cat Lab OS in your browser</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+<main>
+  <header>
+    <img src="cat.png" width="60" height="93" alt="">
+    <h1>Cat Lab OS</h1>
+    <p>The same viewer code as on the Raspberry Pi, compiled to WebAssembly. Network, USB and the server are played by this page.</p>
+  </header>
+
+  <section id="monitor" aria-label="The monitor">
+    <canvas id="screen" width="1280" height="720" tabindex="0" role="application" aria-label="Screen of Cat Lab OS. Esc gives the keyboard back to the page." aria-describedby="focus"></canvas>
+    <p id="off" hidden><span>The power is off</span></p>
+    <button id="leave" type="button" hidden>Leave full screen</button>
+  </section>
+  <p id="focus"><span>Loading</span> <button id="release" type="button" hidden>Release keyboard</button></p>
+  <textarea id="soft" aria-label="Text for the screen" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" tabindex="-1"></textarea>
+
+  <div id="controls" role="group" aria-label="Controls">
+    <button id="desk" type="button" title="Ctrl+Alt+D: to the desktop">Desktop</button>
+    <button id="cable" type="button">Pull the cable out</button>
+    <button id="server" type="button">Switch the server off</button>
+    <button id="panel" type="button" title="Ctrl+Alt+S">Panel on or off</button>
+    <button id="power" type="button">Power off</button>
+    <button id="typing" type="button">Keyboard</button>
+    <button id="full" type="button">Full screen</button>
+  </div>
+
+  <div id="below">
+    <section>
+      <h2 id="log-title">Serial port</h2>
+      <pre id="log" tabindex="0" role="region" aria-labelledby="log-title"></pre>
+    </section>
+    <section>
+      <h2>What you are looking at</h2>
+      <dl>
+        <dt>Runs here as on the Pi</dt>
+        <dd>The start screen, the desktop with its windows, the search for a server, the VNC protocol, the unpacking and scaling of the picture, keyboard layouts, mouse and panel.</dd>
+        <dt>Played by the page</dt>
+        <dd>The monitor, the USB devices, the cable and its delays, and the demo computer. Its VNC server speaks the real protocol, byte for byte.</dd>
+        <dt>The kittens</dt>
+        <dd>The one in ink is AI-drawn after the logo of Cat Lab. The large pictures are AI-generated, too.</dd>
+        <dt>Desktop and remote screen</dt>
+        <dd>Ctrl+Alt+D goes back to the desktop. The connection stays, so "Show it" is there at once.</dd>
+        <dt>Numbers in the panel</dt>
+        <dd>Ctrl+Alt+S shows them. CPU and RAM are those of this program in your browser, not of a Pi. The temperature always says 0: a browser has no thermometer.</dd>
+      </dl>
+    </section>
+  </div>
+
+  <details>
+    <summary>Settings on the SD card</summary>
+    <form id="card">
+      <label for="file">vnc.txt, as on the real card. For example: <code>keyboard = us,th</code> or <code>stats = yes</code>. With <code>desktop = no</code> the remote screen comes by itself</label>
+      <textarea id="file" rows="14" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+      <label for="relay">Your own VNC server instead of the demo computer: the address of a WebSocket (websockify), like <code>ws://192.0.2.20:6080</code>. In vnc.txt, leave <code>server = find</code>, and fill in the password. Empty: the demo computer</label>
+      <input id="relay" inputmode="url" spellcheck="false" autocapitalize="off" autocomplete="off">
+      <button type="submit">Save and start again</button>
+    </form>
+  </details>
+
+  <footer>
+    <p>Cat Lab OS is free software under the GNU General Public License, version 3 or later: <a href="https://github.com/Soul-Brews-Studio/rpi-vnc-baremetal">source</a>, <a href="licences.txt">licences of all its parts</a>. It is not a product of Raspberry Pi Ltd and is not endorsed by them; "Raspberry Pi" is their trademark.</p>
+  </footer>
+</main>
+<script type="module" src="page.js"></script>
+</html>

@@ -1,0 +1,260 @@
+The TLV320AIC3104 gives sound out, too: the left line output, with a fixed limit for the amplifier behind it, muted until somebody unmutes it. And the
+output of the I2S device may have chunks of another size than its input.
+
+diff --git a/include/circle/sound/i2ssoundbasedevice.h b/include/circle/sound/i2ssoundbasedevice.h
+--- a/include/circle/sound/i2ssoundbasedevice.h
++++ b/include/circle/sound/i2ssoundbasedevice.h
+@@ -55,6 +55,8 @@ public:
+ 	/// \param pI2CMaster	pointer to the I2C master object (0 if no I2C DAC init required)
+ 	/// \param ucI2CAddress I2C slave address of the DAC or codec\n
+ 	///			(0 for auto probing 0x4C, 0x4D, 0x1A and 0x18)
++	/// \param nTXChunkSize	size of the chunks for GetChunk(), if it is not nChunkSize. There are two
++	///			buffers for the output, so its interrupt may be late by one of them
+ 	/// \param DeviceMode	which transfer direction to use?
+ 	/// \param nHWChannels	number of hardware channels (2 or 8 (Raspberry Pi 5 only))
+ 	CI2SSoundBaseDevice (CInterruptSystem *pInterrupt,
+@@ -64,7 +66,8 @@ public:
+ 			     CI2CMaster       *pI2CMaster  = 0,
+ 			     u8		       ucI2CAddress = 0,
+ 			     TDeviceMode       DeviceMode  = DeviceModeTXOnly,
+-			     unsigned	       nHWChannels = 2);
++			     unsigned	       nHWChannels = 2,
++			     unsigned	       nTXChunkSize = 0);
+ 
+ 	virtual ~CI2SSoundBaseDevice (void);
+ 
+diff --git a/include/circle/sound/tlv320aic3104soundcontroller.h b/include/circle/sound/tlv320aic3104soundcontroller.h
+--- a/include/circle/sound/tlv320aic3104soundcontroller.h
++++ b/include/circle/sound/tlv320aic3104soundcontroller.h
+@@ -28,6 +28,21 @@
+ ///	  supplied by MICBIAS, as on the ReSpeaker 2-Mics Pi HAT V2.0. The codec needs a clock of\n
+ ///	  24.576 MHz at MCLK and generates the clocks of the I2S interface from it (master mode).
+ 
++/// \note The output is the left line output only, because an amplifier for a loudspeaker is behind it on\n
++///	  this board, which cannot be switched off (TPA2005D1 with 5 V and a gain of 2). Its data sheet\n
++///	  wants 6.4 ohms at least. The analog volume of this output is fixed to -12.5 dB, before it is\n
++///	  opened, so that a loudspeaker with 4 ohms never gets more than 1 V, whatever is sent. There is no\n
++///	  control for it but LINE_OUT_STEPS, when it is compiled. The output is muted, until SetControl(ControlMute, JackLineOut, ..., 0) is called.
++
++// How much the line output is reduced, in steps of 0.5 dB. 13 (-6.5 dB, 1.9 V at the loudspeaker) is the end: with 4 ohms
++// that is 0.47 A of the 0.78 A of the amplifier, and it is below its 6.4 ohms already.
++#ifndef LINE_OUT_STEPS
++	#define LINE_OUT_STEPS	25
++#endif
++#if LINE_OUT_STEPS < 13 || LINE_OUT_STEPS > 117
++	#error LINE_OUT_STEPS must be 13 to 117
++#endif
++
+ class CTLV320AIC3104SoundController : public CSoundController	/// Sound controller for TLV320AIC3104
+ {
+ public:
+@@ -37,7 +52,7 @@ public:
+ 	/// \param pI2CMaster	  Pointer to the I2C master object
+ 	/// \param uchI2CAddress I2C slave address of the codec (0 for default)
+ 	/// \param nSampleRate	  Sample rate in Hz (must be 48000)
+-	/// \param bOutSupported Sound output will be used (not supported, must be FALSE)
++	/// \param bOutSupported Sound output will be used, too
+ 	/// \param bInSupported  Sound input will be used (must be TRUE)
+ 	/// \param bMaster	  The codec generates the clocks of the I2S interface (must be TRUE)
+ 	/// \note Probe() fails, if something is not supported.
+@@ -54,6 +69,11 @@ public:
+ 
+ 	boolean Probe (void) override;
+ 
++	u32 GetOutputProperties (void) const override
++	{
++		return m_bOutSupported ? PropertyDirectionSupported : 0;
++	}
++
+ 	u32 GetInputProperties (void) const override
+ 	{
+ 		return PropertyDirectionSupported;
+@@ -79,6 +99,8 @@ private:
+ 	boolean ReadReg (u8 uchReg, u8 *pValue);
+ 	boolean WriteReg (u8 uchReg, u8 uchValue);
+ 
++	boolean OpenLineOut (void);
++
+ 	static void Wait (unsigned nMilliSeconds);
+ 
+ private:
+@@ -92,6 +114,7 @@ private:
+ 	boolean m_bPowered;
+ 
+ 	u8 m_uchInVolume[2];
++	u8 m_uchOutVolume;
+ };
+ 
+ #endif
+diff --git a/lib/sound/i2ssoundbasedevice.cpp b/lib/sound/i2ssoundbasedevice.cpp
+--- a/lib/sound/i2ssoundbasedevice.cpp
++++ b/lib/sound/i2ssoundbasedevice.cpp
+@@ -105,7 +105,8 @@ CI2SSoundBaseDevice::CI2SSoundBaseDevice (CInterruptSystem *pInterrupt,
+ 					  CI2CMaster       *pI2CMaster,
+ 					  u8                ucI2CAddress,
+ 					  TDeviceMode       DeviceMode,
+-					  unsigned	    nHWChannels)
++					  unsigned	    nHWChannels,
++					  unsigned	    nTXChunkSize)
+ :	CSoundBaseDevice (SoundFormatSigned24_32, 0, nSampleRate),
+ 	m_nSampleRate (nSampleRate),
+ 	m_nChunkSize (nChunkSize),
+@@ -115,7 +116,8 @@ CI2SSoundBaseDevice::CI2SSoundBaseDevice (CInterruptSystem *pInterrupt,
+ 	m_DeviceMode (DeviceMode),
+ 	m_Clock (GPIOClockPCM, GPIOClockSourcePLLD),
+ 	m_bError (FALSE),
+-	m_TXBuffers (TRUE, ARM_PCM_FIFO_A, DREQSourcePCMTX, nChunkSize, pInterrupt),
++	m_TXBuffers (TRUE, ARM_PCM_FIFO_A, DREQSourcePCMTX, nTXChunkSize ? nTXChunkSize : nChunkSize,
++		     pInterrupt),
+ 	m_RXBuffers (FALSE, ARM_PCM_FIFO_A, DREQSourcePCMRX, nChunkSize, pInterrupt,
+ 		     RX_BUFFERS (nChunkSize)),
+ 	m_bControllerInited (FALSE),
+diff --git a/lib/sound/tlv320aic3104soundcontroller.cpp b/lib/sound/tlv320aic3104soundcontroller.cpp
+--- a/lib/sound/tlv320aic3104soundcontroller.cpp
++++ b/lib/sound/tlv320aic3104soundcontroller.cpp
+@@ -29,6 +29,14 @@
+ #define VOLUME_DB(db)		((u8) ((db) * 2))	// 0.5 dB per step
+ #define VOLUME_MAX_DB		59
+ 
++#define OUT_VOLUME_MUTE		0x80		// in the DAC register 43
++#define OUT_VOLUME_DB(db)	((u8) (-(db) * 2))	// 0.5 dB per step, 0 dB is the loudest
++#define OUT_VOLUME_MIN_DB	-63
++
++// Left DAC to left line output, normally with -12.5 dB: 2.0 V (peak) * 0.237 * 2 (amplifier) = 0.95 V at most.
++// This protects amplifier and loudspeaker.
++#define LINE_OUT_ROUTE		(0x80 | LINE_OUT_STEPS)
++
+ CTLV320AIC3104SoundController::CTLV320AIC3104SoundController (CI2CMaster *pI2CMaster,
+ 							      u8 uchI2CAddress,
+ 							      unsigned nSampleRate,
+@@ -42,7 +50,8 @@ CTLV320AIC3104SoundController::CTLV320AIC3104SoundController (CI2CMaster *pI2CMa
+ 	m_bInSupported (bInSupported),
+ 	m_bMaster (bMaster),
+ 	m_bPowered (FALSE),
+-	m_uchInVolume {VOLUME_DB (0), VOLUME_DB (0)}
++	m_uchInVolume {VOLUME_DB (0), VOLUME_DB (0)},
++	m_uchOutVolume (OUT_VOLUME_MUTE)
+ {
+ }
+ 
+@@ -50,6 +59,14 @@ CTLV320AIC3104SoundController::~CTLV320AIC3104SoundController (void)
+ {
+ 	if (m_bPowered)
+ 	{
++		if (m_bOutSupported)
++		{
++			WriteReg (0, 0);
++			WriteReg (43, m_uchOutVolume | OUT_VOLUME_MUTE);
++			Wait (5);		// the volume goes down in small steps
++			WriteReg (86, 0);	// line output off
++		}
++
+ 		// The software reset switches the ADCs and the microphone supply off, stops the clocks
+ 		// and sets the I2S pins to high impedance (p. 22, 48)
+ 		WriteReg (0, 0);
+@@ -101,8 +118,7 @@ boolean CTLV320AIC3104SoundController::IsPresent (void)
+ 
+ boolean CTLV320AIC3104SoundController::Probe (void)
+ {
+-	if (   m_bOutSupported			// TODO
+-	    || !m_bInSupported
++	if (   !m_bInSupported
+ 	    || !m_bMaster
+ 	    || m_nSampleRate != 48000)
+ 	{
+@@ -181,7 +197,7 @@ boolean CTLV320AIC3104SoundController::Probe (void)
+ 		return FALSE;
+ 	}
+ 
+-	// Microphones and ADCs, here the clocks start. All outputs stay off.
++	// Microphones and ADCs, here the clocks start. All outputs are still off.
+ 	if (   !WriteReg (25, 0x80)		// MICBIAS = 2.5V (p. 58)
+ 	    || !WriteReg (15, m_uchInVolume[0])	// (p. 54)
+ 	    || !WriteReg (16, m_uchInVolume[1])
+@@ -191,14 +207,39 @@ boolean CTLV320AIC3104SoundController::Probe (void)
+ 		return FALSE;
+ 	}
+ 
++	if (   m_bOutSupported
++	    && !OpenLineOut ())
++	{
++		return FALSE;
++	}
++
+ 	// The I2S device must not see the first clocks. One incomplete frame would swap left and right.
+ 	Wait (10);
+ 
+ 	return TRUE;
+ }
+ 
++// The order matters: the volume of the output is reduced and read back, before the output is opened
++boolean CTLV320AIC3104SoundController::OpenLineOut (void)
++{
++	u8 uchRoute;
++
++	return    WriteReg (43, m_uchOutVolume)		// left DAC muted (p. 64)
++	       && WriteReg (7, 0x08)			// left DAC plays left data, right DAC off (p. 50)
++	       && WriteReg (82, LINE_OUT_ROUTE)		// left DAC to LEFT_LOP/M (p. 71)
++	       && ReadReg (82, &uchRoute)
++	       && uchRoute == LINE_OUT_ROUTE
++	       && WriteReg (37, 0x80)			// left DAC on (p. 62)
++	       && WriteReg (86, 0x09);			// LEFT_LOP/M on, not muted, 0 dB (p. 72)
++}
++
+ boolean CTLV320AIC3104SoundController::EnableJack (TJack Jack)
+ {
++	if (IsOutputJack (Jack))
++	{
++		return m_bOutSupported && (Jack == JackDefaultOut || Jack == JackLineOut);
++	}
++
+ 	return    Jack == JackDefaultIn
+ 	       || Jack == JackMicrophone;
+ }
+@@ -223,6 +264,23 @@ const CSoundController::TControlInfo CTLV320AIC3104SoundController::GetControlIn
+ 		}
+ 	}
+ 
++	if (   m_bOutSupported
++	    && (Jack == JackDefaultOut || Jack == JackLineOut)
++	    && (Channel == ChannelAll || Channel == ChannelLeft))
++	{
++		switch (Control)
++		{
++		case ControlMute:
++			return { TRUE, 0, 1 };
++
++		case ControlVolume:
++			return { TRUE, OUT_VOLUME_MIN_DB, 0 };
++
++		default:
++			break;
++		}
++	}
++
+ 	return { FALSE, 0, 0 };
+ }
+ 
+@@ -237,6 +295,22 @@ boolean CTLV320AIC3104SoundController::SetControl (TControl Control, TJack Jack,
+ 		return FALSE;
+ 	}
+ 
++	if (IsOutputJack (Jack))
++	{
++		if (Control == ControlMute)
++		{
++			m_uchOutVolume &= ~OUT_VOLUME_MUTE;
++			m_uchOutVolume |= nValue ? OUT_VOLUME_MUTE : 0;
++		}
++		else
++		{
++			m_uchOutVolume &= OUT_VOLUME_MUTE;
++			m_uchOutVolume |= OUT_VOLUME_DB (nValue);
++		}
++
++		return WriteReg (43, m_uchOutVolume);	// goes there in small steps too
++	}
++
+ 	for (unsigned i = 0; i < 2; i++)
+ 	{
+ 		if (   Channel != ChannelAll

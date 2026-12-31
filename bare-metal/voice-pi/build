@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# voice-pi: a Raspberry Pi 3 A+ without Linux. Hold the button of its HAT and speak, and the sound is on black. ../net-boot-pi brings it over the network.
+#
+#   ./build            tools + circle + system: .work/out/voice-pi.img
+#   ./build tools      the tool box (docker): that of ../net-boot-pi, as it is
+#   ./build circle     Circle, made by ../net-boot-pi with its patches
+#   ./build system     .work/out/voice-pi.img, the kernel. SERVER=10.0.5.2 PORT=6415: where tools/receive.py listens. These are the ones of the emulator
+#   ./build loader     the card of net-boot-pi, for the emulator
+#   ./build test       the way from 48000 to 16000, and the receiver, on this computer
+#   ./build shell [COMMAND ...]           in the tool box
+#
+# Everything lands in .work/, and nothing is changed in the folders of the neighbours. It needs docker, git and patch.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${VOICE_WORK:-$lab/.work}
+flow=$lab/../flow-os-pi netboot=$lab/../net-boot-pi hatcher=$lab/../hatcher-os
+server=${SERVER:-10.0.5.2} port=${PORT:-6415}
+[[ $server =~ ^[A-Za-z0-9.-]{1,60}$ && $port =~ ^[0-9]{1,5}$ ]] || { echo "SERVER is a name or an address, PORT a number" >&2; exit 1; }
+export NET_BOOT_WORK=$work NET_BOOT_KEYS=$work/keys             # its own keys, for the emulator. Those of a real card are somewhere else
+mkdir -p "$work/out" "$work/system"
+
+tools() { "$netboot/build" tools; }
+tools_name() { "$netboot/build" tools-name; }
+
+in_tools() {                                                   # as the calling user, without a network and without swap
+  local tag; tag=$(tools_name)
+  docker run --rm -i --network none --user "$(id -u):$(id -g)" --memory 3g --memory-swap 3g --cpus 8 \
+    -v "$lab:/lab:ro" -v "$work:/work" -v "$flow:/flow:ro" -v "$netboot:/netboot:ro" -v "$hatcher:/hatcher:ro" "$tag" "$@"
+}
+
+circle() { "$netboot/build" circle; }
+
+system() {
+  circle
+  local at=$work/system home
+  home=$("$netboot/build" shell printenv CIRCLE < /dev/null)
+  cmp -s "$lab/src/hat.cpp" "$at/hat.cpp" || cp "$lab/src/hat.cpp" "$at/hat.cpp"
+  [ "$(cat "$at/server" 2> /dev/null)" = "$server:$port" ] || { find "$at" -name 'send.*' -delete; echo "$server:$port" > "$at/server"; }
+  in_tools bash -c 'cd /work/system && make -s -j8 -f /lab/src/Makefile LAB=/lab NETBOOT=/netboot FLOW=/flow HATCHER=/hatcher CIRCLEHOME="$1" SERVER="$2" PORT="$3" > make.log 2>&1 || { cat make.log; exit 1; }
+    grep -i warning make.log; /flow/tools/a53.py kernel8.elf && cp kernel8.img /work/out/voice-pi.img && cd /work/out && ls -l voice-pi.img && sha256sum voice-pi.img' - "$home" "$server" "$port"
+}
+
+case "${1:-all}" in
+  all) tools; system ;;
+  tools|circle|system) "$1" ;;
+  tools-name) tools_name ;;
+  loader) "$netboot/build" all ;;
+  test) in_tools /lab/test/run.sh ;;
+  shell) shift; in_tools "${@:-bash}" ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
+esac

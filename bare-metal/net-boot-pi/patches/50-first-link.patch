@@ -1,0 +1,88 @@
+The first word of a USB network adapter about its cable (issue #200). Until it has said anything the link was taken for up: green, then red, and a question to DHCP that got lost.
+
+--- a/include/circle/usb/usbcdcethernet.h
++++ b/include/circle/usb/usbcdcethernet.h
+@@ -86,7 +86,10 @@
+ 	DMA_BUFFER (u8, m_NotifyBuffer, NotifySize);
+ 	unsigned m_nNotifyErrors;		// one after the other
+ 	unsigned m_nNotifyErrorTicks;		// when the last one came
+-	volatile boolean m_bCableOut;		// some devices never tell, then it counts as plugged in
++	enum TLink { LinkNotSaid, LinkUp, LinkDown };
++	enum { LinkSaidWithin = 5 };		// seconds. Some devices never tell, then it counts as plugged in
++	volatile TLink m_Link;
++	unsigned m_nConfiguredTicks;
+ 
+ 	volatile unsigned m_nBusy;		// so many are waiting for the device
+ 
+--- a/lib/usb/usbcdcethernet.cpp
++++ b/lib/usb/usbcdcethernet.cpp
+@@ -80,7 +80,8 @@
+ 	m_pEndpointNotify (0),
+ 	m_nNotifyErrors (0),
+ 	m_nNotifyErrorTicks (0),
+-	m_bCableOut (FALSE),
++	m_Link (LinkNotSaid),
++	m_nConfiguredTicks (0),
+ 	m_nBusy (0),
+ 	m_nDeviceNumber (0)
+ {
+@@ -187,6 +188,12 @@
+ 	s_nDeviceNumbers |= 1U << m_nDeviceNumber;
+ 	CDeviceNameService::Get ()->AddDevice (DevicePrefix, m_nDeviceNumber, this, FALSE);
+ 
++	m_nConfiguredTicks = CTimer::Get ()->GetTicks ();
++	if (m_pNotifyDesc == 0)
++	{
++		m_Link = LinkUp;		// it has no way to tell
++	}
++
+ 	AddNetDevice ();
+ 
+ 	if (m_pNotifyDesc != 0)
+@@ -194,7 +201,10 @@
+ 		m_pEndpointNotify = new CUSBEndpoint (GetDevice (), m_pNotifyDesc);
+ 		assert (m_pEndpointNotify != 0);
+ 
+-		WaitForNotification ();		// it works without, too
++		if (!WaitForNotification ())	// it works without, too
++		{
++			m_Link = LinkUp;
++		}
+ 	}
+ 
+ 	return TRUE;
+@@ -304,7 +314,15 @@
+ 
+ boolean CUSBCDCEthernetDevice::IsLinkUp (void)
+ {
+-	return !GetDevice ()->IsRemoved () && !m_bCableOut;
++	if (GetDevice ()->IsRemoved ())
++	{
++		return FALSE;
++	}
++
++	// An adapter needs about 3 seconds with the switch, and what is sent before is lost. So silence does not count as a cable at once.
++	return    m_Link == LinkUp
++	       || (   m_Link == LinkNotSaid
++	           && CTimer::Get ()->GetTicks () - m_nConfiguredTicks >= LinkSaidWithin*HZ);
+ }
+ 
+ boolean CUSBCDCEthernetDevice::SetMulticastFilter (const u8 Groups[][MAC_ADDRESS_SIZE])
+@@ -409,7 +427,7 @@
+ 		    && pNotification->bmRequestType == (REQUEST_IN | REQUEST_CLASS | REQUEST_TO_INTERFACE)
+ 		    && pNotification->bNotification == NETWORK_CONNECTION)
+ 		{
+-			pThis->m_bCableOut = pNotification->wValue == 0;
++			pThis->m_Link = pNotification->wValue == 0 ? LinkDown : LinkUp;
+ 		}
+ 
+ 		pThis->m_nNotifyErrors = 0;
+@@ -432,7 +450,7 @@
+ 	if (   !bGoOn
+ 	    || !pThis->WaitForNotification ())
+ 	{
+-		pThis->m_bCableOut = FALSE;		// nobody would tell when it comes back
++		pThis->m_Link = LinkUp;			// nobody would tell when it comes back
+ 	}
+ }
+ 

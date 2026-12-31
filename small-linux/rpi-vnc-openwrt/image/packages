@@ -1,0 +1,56 @@
+# What the card has of OpenWrt. The image builder begins with the list for a router; a line with "-" takes one of these away.
+
+# Nothing here listens for others, gives out addresses or passes on what comes from one side to the other
+-dropbear
+-dnsmasq
+-odhcpd-ipv6only
+-odhcp6c
+-firewall4
+-nftables
+-kmod-nft-offload
+-ppp
+-ppp-mod-pppoe
+-uclient-fetch
+-libustream-mbedtls
+-ca-bundle
+
+# The card is never written to: no tools for flash and partitions, no saved random numbers, no log
+-mtd
+-mkf2fs
+-e2fsprogs
+-partx-utils
+-urandom-seed
+-logd
+-procd-ujail
+
+# Parts of the board that a screen does not use
+-bcm27xx-utils
+-kmod-sound-arm-bcm2835
+-kmod-i2c-brcmstb
+-kmod-spi-bcm2835
+-kmod-spi-bcm2835-aux
+-kmod-usb-net-rtl8152
+-kmod-r8169
+
+# The Raspberry Pi Touch Display 2: the firmware leaves this one to Linux. OpenWrt does not have all of its drivers: see image/drivers
+kmod-drm-vc4
+kmod-i2c-bcm2835
+kmod-i2c-mux-pinctrl
+kmod-backlight
+kmod-regmap-i2c
+
+# Keyboard, mouse and touch screen on USB
+kmod-usb-hid
+kmod-hid-generic
+kmod-input-evdev
+
+# The network port. That of a Raspberry Pi 4 is in the kernel; those of a 3 Model B and B+ are on USB
+kmod-usb-net-smsc95xx
+kmod-usb-net-lan78xx
+
+# Wi-Fi: the driver and the program for the chip of a Raspberry Pi 4, 3 Model A+ and B+ come with the list of the board. This is the chip
+# of a 3 Model B. Only the side of a guest, not that of an access point.
+cypress-firmware-43430-sdio
+brcmfmac-nvram-43430-sdio
+-wpad-basic-mbedtls
+wpa-supplicant-mbedtls

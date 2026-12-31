@@ -1,0 +1,29 @@
+What is in this folder, and where its source is
+
+qemu-system-aarch64.wasm.gz, qemu-system-aarch64.js
+  QEMU 11.2.0, GNU GPL version 2 (some files: version 2 or later, LGPL, BSD, MIT). Source: https://download.qemu.org/qemu-11.2.0.tar.xz
+  (sha256 baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5), changed by these files:
+    of https://github.com/Soul-Brews-Studio/rpi-vnc-baremetal
+    tools/qemu.patch                       three corrections to the emulated Raspberry Pi 4 (network, PCI Express, USB)
+    web/machine/patches/page.patch         1 GB of memory, one processor core, wires to page.c
+    web/machine/patches/bell.patch         its threads wake each other through shared memory, not through pipes
+    web/machine/page.c                     picture, keys, mouse and network cable for the page. GPL version 2 or later
+    web/machine/patches/wasm-jit.patch     the code generator for WebAssembly by Kohei Tokunaga, sent to QEMU's list on 2026-01-26, MIT and
+                                           GPL version 2 or later; moved to QEMU 11.2.0 by us
+    of https://github.com/Soul-Brews-Studio/rpi-vnc-openwrt
+    web/patches/state.patch                a machine that goes on from a saved state. GPL version 2 or later
+    web/patches/speed.patch                reads the SD card in whole blocks, and keeps what it has read. GPL version 2 or later
+  web/build makes both files from that. In them, too: glib 2.84.0 (LGPL 2.1 or later), pcre2 10.44 (BSD), pixman 0.44.2 (MIT),
+  libffi 3.5.2 (MIT), zlib 1.4 (zlib), dtc's libfdt (GPL 2 or later, or BSD), Emscripten 5.0.2 with musl (MIT).
+  The whole texts of these licences: LICENCES-emulator.txt
+
+pi.gz, card.gz, kernel8.img.gz, tree.dtb.gz, words.txt
+  The SD card of rpi-vnc-openwrt, packed by web/pack.mjs: Linux and OpenWrt 25.12.7 (GNU GPL version 2, and others), and our viewer (GNU GPL
+  version 3 or later). LICENCES.txt has the whole list and the way to the sources. The texts are in COPYING.txt (version 3) and
+  LICENCES-emulator.txt (version 2); COPYING.linux is the note of Linux about its licence. The list names files "on the card" that are not here:
+  COPYING.GPL2.txt (LICENCES-emulator.txt has the same text), the firmware for the chips of a real Raspberry Pi, and the licences for that.
+  pi.gz has behind the card the memory of this Pi, as it was when its desktop was on the screen (web/save-state.mjs), and
+  start.txt what came out of its serial port until then. words.txt: what Linux is told at its start.
+
+index.html, machine.css, icon.png, first.png, and all .js except qemu-system-aarch64.js
+  This project and rpi-vnc-baremetal, GNU GPL version 3 or later: COPYING.txt. first.png is a picture of the Pi's own monitor.

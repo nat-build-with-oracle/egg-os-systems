@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# SIMDe 0.8.2: header files with which the fast interpreter does the vector instructions. WAMR's own cmake file fetches the same release
+set -euo pipefail
+to=/work/compare/engines/wamr/simde commit=71fd833d9666141edcd1d3c109a80e228303d8d7
+[ "$(git -C "$to" rev-parse HEAD 2> /dev/null)" != "$commit" ] || exit 0
+mkdir -p "$to"
+git init -q "$to"
+git -C "$to" fetch -q --depth 1 https://github.com/simd-everywhere/simde "$commit"
+git -C "$to" -c advice.detachedHead=false checkout -q "$commit"

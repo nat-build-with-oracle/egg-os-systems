@@ -1,0 +1,32 @@
+diff -ruN a/src/pi/cores.cpp b/src/pi/cores.cpp
+--- a/src/pi/cores.cpp
++++ b/src/pi/cores.cpp
+@@ -242,7 +242,8 @@
+         uint32_t *row = (uint32_t *)((char *)rows + (size_t)(y - y0) * pitch);
+         for (int x = front.bar; x < front.bar + width / 64; x++) row[x] = 0xffffff;
+     }
+-    if (front.pointer) dot(rows, pitch, width, y0, y1, front.x, front.y);
++    if (front.pointer && claw && !front.console) claw_arrow(rows, pitch, width, y0, y1, front.x, front.y);
++    else if (front.pointer) dot(rows, pitch, width, y0, y1, front.x, front.y);
+     live_rows(rows, pitch, width, y0, y1);
+ }
+ 
+@@ -404,6 +405,7 @@
+             together(part);
+             turn_look();
+         }
++        if (claw && !front.console) claw_points(page);
+         if (live_after()) CMultiCoreSupport::SendIPI(WRITER, IPI_USER);
+         if (still_draw(page) && claw) claw_orb(large, -1, NULL);
+         uint64_t end = clock_us();
+diff -ruN a/src/pi/usb.cpp b/src/pi/usb.cpp
+--- a/src/pi/usb.cpp
++++ b/src/pi/usb.cpp
+@@ -26,6 +26,7 @@
+ {
+     int down = pointer.buttons & ~was_buttons, steps = pointer.wheel - was_wheel;
+     pointer_seen = now();
++    if (claw && !look.console) return claw_pointed(down, steps);
+     if ((pointer.buttons ^ was_buttons) & 1) look.power = pointer.buttons & 1;         // the left one: held, like the Control key
+     if (down & 2) flip_look();                                 // the middle one
+     if (down & 4) flip_bars();

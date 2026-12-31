@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# rpi-vnc-baremetal: from the sources to the image for an SD card. One command, no hand steps.
+#
+#   ./build            tools + circle + kernel + card (each step is skipped when its result is already there)
+#   ./build tools      the docker image with the compiler and QEMU in it; QEMU gets compiled, once
+#   ./build circle     Circle, the C++ library for programs without an operating system, with our corrections (patches/)
+#   ./build kernel     our program, for each board: .work/out/kernel8-rpi4.img and kernel8-rpi3.img
+#   ./build card       .work/out/rpi-vnc-baremetal.img, with the program as the sources are now
+#   ./build test [N]   the tests of src/core, on this computer, then its fuzzers for N seconds (20)
+#   ./build clean      forget the built program and image, keep the rest
+#
+# Everything lands in .work/ next to this script. Nothing is installed on the host. It needs git, docker with buildx, and an x86 processor
+# with 64 bits (the compiler comes from Arm for that one). BUILD_MEMORY=4g: "tools" does not take more memory than that.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${RPI_VNC_WORK:-$lab/.work}
+
+circle_url=https://github.com/rsta2/circle
+circle_commit=20bc3101116de089a9a6deb6d5d909725cbf26be         # 51.1.1
+circle_options="-r 4 -p /opt/arm/bin/aarch64-none-elf- --kernel-max-size 8 -d NO_CALIBRATE_DELAY -d NO_BUSY_WAIT"
+hostap_url=https://github.com/rsta2/hostap                     # Wi-Fi, for the Pi 3 only: the submodule addon/wlan/hostap of that commit
+hostap_commit=966cab4a3bc958e7ff304a46d91a6172a1bfecaf
+
+# What a thing is made of decides its name, so a change of any of it makes a new one
+name() { sha256sum | cut -c1-12; }
+tools_tag=rpi-vnc-baremetal-tools:$(cat "$lab"/tools/{Dockerfile,qemu.patch,qemu/pi3.patch} "$lab"/tools/qemu/hw/sd/* "$lab"/tools/qemu/include/hw/sd/* | name)
+circle4=circle-$({ echo "$circle_commit $circle_options"; cat "$lab"/patches/*.patch; } | name)
+circle3=circle-$({ echo "$circle_commit ${circle_options/-r 4/-r 3} $hostap_commit"; cat "$lab"/patches/*.patch "$lab"/patches/pi3/*.patch; } | name)
+circle=$circle4
+
+for_pi() { circle=circle$1 circle=${!circle}; }                # for_pi 3: what comes next is for that board
+
+tools() {
+  if ! docker image inspect "$tools_tag" > /dev/null 2>&1; then
+    [ "$(uname -m)" = x86_64 ] || { echo "the tool box can only be made on a 64-bit x86 computer; this one is $(uname -m)" >&2; exit 1; }
+    docker buildx version > /dev/null 2>&1 || { echo "the tool box needs docker with buildx (docker buildx version should answer)" >&2; exit 1; }
+    docker build -t "$tools_tag" ${BUILD_MEMORY:+--resource memory="$BUILD_MEMORY" --resource memory-swap="$BUILD_MEMORY"} "$lab/tools"
+  fi
+  echo "$tools_tag" > "$work/tools-tag"
+}
+
+# Runs a command in the tool box, as the calling user, with the lab at /lab and .work at /work.
+in_tools() {
+  [ "$(cat "$work/tools-tag" 2> /dev/null)" = "$tools_tag" ] || tools
+  docker run --rm -i --user "$(id -u):$(id -g)" --memory 4g --memory-swap 4g --cpus "$(($(nproc) < 8 ? $(nproc) : 8))" \
+    -v "$lab:/lab:ro" -v "$work:/work" -e CIRCLE="/work/$circle" -e CIRCLE_PI3="/work/$circle3" -e COMMIT="$(commit)" "$tools_tag" "$@"
+}
+
+# What the card says about its source
+commit() {
+  local id
+  if ! id=$(git -C "$lab" rev-parse HEAD 2> /dev/null) || [ -n "$(git -C "$lab" rev-parse --show-prefix)" ]; then echo "unknown (not built in a git checkout)"
+  elif [ -n "$(git -C "$lab" status --porcelain)" ]; then echo "$id, changed"
+  else echo "$id"; fi
+}
+
+circle() {                                                     # circle 4, circle 3
+  for_pi "$1"
+  [ ! -f "$work/$circle/ready" ] || return 0
+  if [ ! -d "$work/$circle" ]; then                            # it gets its name when it is complete: a download may break off
+    local new=$work/$circle.new
+    rm -rf "$new"
+    git init -q "$new"
+    git -C "$new" fetch -q --depth 1 "$circle_url" "$circle_commit"
+    git -C "$new" checkout -q "$circle_commit"
+    git -C "$new" apply "$lab"/patches/*.patch
+    if [ "$1" = 3 ]; then
+      git init -q "$new/addon/wlan/hostap"
+      git -C "$new/addon/wlan/hostap" fetch -q --depth 1 "$hostap_url" "$hostap_commit"
+      git -C "$new/addon/wlan/hostap" checkout -q "$hostap_commit"
+      git -C "$new" apply "$lab"/patches/pi3/*.patch
+    fi
+    mv "$new" "$work/$circle"
+  fi
+  # shellcheck disable=SC2086
+  in_tools bash -c 'cd "$CIRCLE" && ./configure -f "$@" > /dev/null && ./makeall --nosample -j8 > make.log 2>&1 || { tail -30 make.log; exit 1; }' - ${circle_options/-r 4/-r $1}
+  # shellcheck disable=SC2016
+  [ "$1" = 4 ] || in_tools bash -c 'cd "$CIRCLE/addon" && { make -C SDCard -j8 && make -C fatfs -j8 && cd wlan && ./makeall --nosample -j8; } > ../make.log 2>&1 \
+    || { tail -30 "$CIRCLE/make.log"; exit 1; }'
+  touch "$work/$circle/ready"
+}
+
+kernel() {                                                     # kernel 4, kernel 3
+  circle "$1"
+  local made file=kernel8-rpi$1.img dir=kernel
+  [ "$1" = 4 ] || dir=kernel-pi$1
+  # make looks at the times of files only: what another Circle, compiler or Makefile has made must go
+  made="$circle $tools_tag $(name < "$lab/src/pi/Makefile")"
+  if [ "$(cat "$work/$dir/made-with" 2> /dev/null)" != "$made" ]; then
+    [ ! -d "$work/$dir" ] || rm -r "$work/$dir"
+    mkdir -p "$work/$dir"
+    echo "$made" > "$work/$dir/made-with"
+  fi
+  mkdir -p "$work/out"
+  in_tools bash -o pipefail -c 'cd /work/'$dir' && make -s -j8 -f /lab/src/pi/Makefile LAB=/lab CIRCLEHOME="$CIRCLE" ZLIB=/opt/zlib | { grep -v "^  [A-Z]" || :; }'
+  cmp -s "$work/$dir/$file" "$work/out/$file" || cp "$work/$dir/$file" "$work/out/"
+}
+kernels() { kernel 3; kernel 4; }
+
+# A Pi that runs keeps the card it was started with
+card() { in_tools /lab/tools/make-card.sh; }
+
+mkdir -p "$work"
+case "${1:-all}" in
+  tools) tools ;;
+  circle) circle 4; circle 3 ;;
+  kernel) kernels ;;
+  card) kernels; card ;;                                       # it names one commit for all that is on it
+  test) shift; in_tools /lab/test/all.sh "$@" ;;
+  shell) shift; in_tools "${@:-bash}" ;;
+  clean)
+    for d in "$work/kernel" "$work/kernel-pi3" "$work/out"; do
+      [ ! -d "$d" ] || rm -r "$d"
+    done ;;
+  all) tools; kernels; card ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
+esac

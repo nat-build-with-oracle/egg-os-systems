@@ -1,0 +1,722 @@
+A Raspberry Pi 3 Model A+ (machine raspi3ap) with the same Wi-Fi chip, HAT and microphone as the Raspberry Pi 4, and what QEMU 11.2.0 needs for it:
+- The pins of both boards have one model, with interrupts, and levels that something outside can hold. The older chip has other registers for the pull
+  resistors, and its Wi-Fi chip (GPIO 34 to 39) shares the SDHCI controller with the card slot (GPIO 48 to 53): the functions of the pins decide
+  who gets it.
+- The board has the I2S block with its DMA requests, and the Wi-Fi chip, always.
+- The USB controller (hw/usb/hcd-dwc2.c) keeps to its frames. Isochronous and interrupt transfers happen in an odd or an even frame, as the
+  driver asked for: at once if this frame is one, else in the next. An isochronous one is one packet. Before, all happened at once, and a driver
+  could get as much sound as it wanted. A frame counts as one, not as 83, so no driver has to know that this is no real controller.
+- On a busy computer the guest can stand still in the middle of its interrupt handler, for longer than a frame. For a guest that asks for the interrupt
+  of each frame the next one begins when it looks why it was interrupted, up to 100 ms late. Then the bus makes up for the time, one frame after the other.
+- USB: there are no frames before the port is enabled, nor after it was switched off. A device that leaves makes a disconnect interrupt, not a
+  connect one. Nobody at an address: the channel ends with an error, and does not stay busy for ever. An empty packet counts as a packet. A channel
+  that the guest stops does nothing any more. The interrupt line follows the registers also after a reset.
+- For tests: its property "glitch" lets so many answers of interrupt endpoints get lost, like that of qemu-xhci.
+
+diff --git a/hw/arm/bcm2835_peripherals.c b/hw/arm/bcm2835_peripherals.c
+index 5ab2bac..bdc742b 100644
+--- a/hw/arm/bcm2835_peripherals.c
++++ b/hw/arm/bcm2835_peripherals.c
+@@ -15,6 +15,7 @@
+ #include "hw/arm/bcm2835_peripherals.h"
+ #include "hw/misc/bcm2835_mbox_defs.h"
+ #include "hw/arm/raspi_platform.h"
++#include "hw/sd/bcm43455.h"
+ #include "system/system.h"
+ 
+ /* Peripheral base address on the VC (GPU) system bus */
+@@ -56,8 +57,18 @@ static void bcm2835_peripherals_init(Object *obj)
+     /* Thermal */
+     object_initialize_child(obj, "thermal", &s->thermal, TYPE_BCM2835_THERMAL);
+ 
++    /* Wi-Fi: soldered to the board, so it is always there */
++    s->wlan = qdev_new(TYPE_BCM43455);
++    object_property_add_child(obj, "wlan", OBJECT(s->wlan));
++    object_unref(OBJECT(s->wlan));
++    qemu_configure_nic_device(s->wlan, false, NULL);
++
++    /* I2S */
++    object_initialize_child(obj, "i2s", &s->i2s, TYPE_BCM2838_I2S);
++
+     /* GPIO */
+-    object_initialize_child(obj, "gpio", &s->gpio, TYPE_BCM2835_GPIO);
++    object_initialize_child(obj, "gpio", &s->gpio, TYPE_BCM2838_GPIO);
++    qdev_prop_set_bit(DEVICE(&s->gpio), "pi3", true);
+ 
+     object_property_add_const_link(OBJECT(&s->gpio), "sdbus-sdhci",
+                                    OBJECT(&s_base->sdhci.sdbus));
+@@ -254,8 +265,43 @@ static void bcm2835_peripherals_realize(DeviceState *dev, Error **errp)
+     memory_region_add_subregion(
+         &s_base->peri_mr, GPIO_OFFSET,
+         sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio), 0));
++    for (n = 0; n < ARRAY_SIZE(s->gpio.irq); n++) {
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->gpio), n,
++                           qdev_get_gpio_in_named(DEVICE(&s_base->ic),
++                                                  BCM2835_IC_GPU_IRQ,
++                                                  INTERRUPT_GPIO0 + n));
++    }
+ 
+     object_property_add_alias(OBJECT(s), "sd-bus", OBJECT(&s->gpio), "sd-bus");
++
++    if (!qdev_realize(s->wlan, BUS(&s->gpio.wlan), errp)) {
++        return;
++    }
++
++    /* I2S: the DMA has to wait for its FIFOs */
++    object_property_set_link(OBJECT(&s->i2s), "gpio", OBJECT(&s->gpio),
++                             &error_abort);
++    object_property_set_link(OBJECT(&s->i2s), "dma", OBJECT(&s_base->dma),
++                             &error_abort);
++    qdev_connect_clock_in(DEVICE(&s->i2s), "pcm-clk",
++                          qdev_get_clock_out(DEVICE(&s_base->cprman),
++                                             "pcm-out"));
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->i2s), errp)) {
++        return;
++    }
++    memory_region_add_subregion(&s_base->peri_mr, I2S_OFFSET,
++                sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->i2s), 0));
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->i2s), 0,
++                       qdev_get_gpio_in_named(DEVICE(&s_base->ic),
++                                              BCM2835_IC_GPU_IRQ,
++                                              INTERRUPT_I2SPCM));
++    s_base->dma.paced = BIT(BCM2835_DREQ_PCM_TX) | BIT(BCM2835_DREQ_PCM_RX);
++    qdev_connect_gpio_out_named(DEVICE(&s->i2s), "dreq", BCM2838_I2S_DREQ_TX,
++                                qdev_get_gpio_in_named(DEVICE(&s_base->dma),
++                                    "dreq", BCM2835_DREQ_PCM_TX));
++    qdev_connect_gpio_out_named(DEVICE(&s->i2s), "dreq", BCM2838_I2S_DREQ_RX,
++                                qdev_get_gpio_in_named(DEVICE(&s_base->dma),
++                                    "dreq", BCM2835_DREQ_PCM_RX));
+ }
+ 
+ void bcm_soc_peripherals_common_realize(DeviceState *dev, Error **errp)
+diff --git a/hw/gpio/bcm2838_gpio.c b/hw/gpio/bcm2838_gpio.c
+index 43217e3..3508ca7 100644
+--- a/hw/gpio/bcm2838_gpio.c
++++ b/hw/gpio/bcm2838_gpio.c
+@@ -21,6 +21,7 @@
+ #include "hw/sd/sd.h"
+ #include "hw/gpio/bcm2838_gpio.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
+ 
+ #define GPFSEL0   0x00
+ #define GPFSEL1   0x04
+@@ -49,6 +50,11 @@
+ #define GPAFEN0   0x88
+ #define GPAFEN1   0x8C
+ 
++/* Only in the older chip */
++#define GPPUD     0x94
++#define GPPUDCLK0 0x98
++#define GPPUDCLK1 0x9C
++
+ #define GPIO_PUP_PDN_CNTRL_REG0 0xE4
+ #define GPIO_PUP_PDN_CNTRL_REG1 0xE8
+ #define GPIO_PUP_PDN_CNTRL_REG2 0xEC
+@@ -142,6 +148,54 @@ static uint32_t gpfsel_get(BCM2838GpioState *s, uint8_t reg)
+     return value;
+ }
+ 
++/*
++ * Raspberry Pi 3: GPIO 48 to 53 lead from the card slot to the SDHOST
++ * controller (ALT0) or to the SDHCI controller (ALT3), GPIO 34 to 39 from the
++ * Wi-Fi chip to the SDHCI controller (ALT3). The firmware leaves the pins of
++ * the slot ready for use. QEMU has always had it so that their value after
++ * reset, which is that of inputs, stands for the SDHCI controller.
++ */
++static bool bcm2838_gpio_six_are(BCM2838GpioState *s, int first, int function)
++{
++    int i;
++
++    for (i = first; i < first + 6; i++) {
++        if (s->fsel[i] != function) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void bcm2838_gpio_move_cards(BCM2838GpioState *s)
++{
++    uint8_t slot = s->sd_fsel;
++    bool wlan;
++
++    if (bcm2838_gpio_six_are(s, 48, BCM2838_FSEL_ALT0)) {
++        slot = BCM2838_FSEL_ALT0;
++    } else if (bcm2838_gpio_six_are(s, 48, BCM2838_FSEL_ALT3) ||
++               bcm2838_gpio_six_are(s, 48, BCM2838_FSEL_GPIO_IN)) {
++        slot = 0;
++    }
++    wlan = slot == BCM2838_FSEL_ALT0 &&
++           bcm2838_gpio_six_are(s, 34, BCM2838_FSEL_ALT3);
++
++    /* What leaves the controller goes first */
++    if (s->wlan_on_sdhci && !wlan) {
++        sdbus_reparent_card(s->sdbus_sdhci, &s->wlan);
++    }
++    if (slot != s->sd_fsel) {
++        sdbus_reparent_card(slot ? s->sdbus_sdhci : s->sdbus_sdhost,
++                            slot ? s->sdbus_sdhost : s->sdbus_sdhci);
++    }
++    if (!s->wlan_on_sdhci && wlan) {
++        sdbus_reparent_card(&s->wlan, s->sdbus_sdhci);
++    }
++    s->sd_fsel = slot;
++    s->wlan_on_sdhci = wlan;
++}
++
+ static void gpfsel_set(BCM2838GpioState *s, uint8_t reg, uint32_t value)
+ {
+     int i;
+@@ -153,7 +207,10 @@ static void gpfsel_set(BCM2838GpioState *s, uint8_t reg, uint32_t value)
+         }
+     }
+ 
+-    /* GPIO 48 to 53 have no card slot on this board, so they move no card */
++    /* On a Raspberry Pi 4 the slot has a controller of its own */
++    if (s->pi3) {
++        bcm2838_gpio_move_cards(s);
++    }
+ 
+     bcm2838_gpio_update(s);
+     notifier_list_notify(&s->changed, NULL);
+@@ -289,9 +346,20 @@ static uint64_t bcm2838_gpio_read(void *opaque, hwaddr offset, unsigned size)
+     case GPIO_PUP_PDN_CNTRL_REG1:
+     case GPIO_PUP_PDN_CNTRL_REG2:
+     case GPIO_PUP_PDN_CNTRL_REG3:
++        if (s->pi3) {
++            value = 0x6770696f; /* "gpio": nothing is there */
++            break;
++        }
+         value = s->pup_cntrl_reg[(offset - GPIO_PUP_PDN_CNTRL_REG0)
+                                  / sizeof(s->pup_cntrl_reg[0])];
+         break;
++    case GPPUD:
++    case GPPUDCLK0:
++    case GPPUDCLK1:
++        if (s->pi3) {
++            break;              /* Nobody has asked for the resistors so far */
++        }
++        /* fall through */
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: %s: bad offset %"HWADDR_PRIx"\n",
+                       TYPE_BCM2838_GPIO, __func__, offset);
+@@ -368,6 +436,13 @@ static void bcm2838_gpio_write(void *opaque, hwaddr offset, uint64_t value,
+         s->pup_cntrl_reg[(offset - GPIO_PUP_PDN_CNTRL_REG0)
+                          / sizeof(s->pup_cntrl_reg[0])] = value;
+         break;
++    case GPPUD:
++    case GPPUDCLK0:
++    case GPPUDCLK1:
++        if (s->pi3) {
++            break;
++        }
++        /* fall through */
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: %s: bad offset %"HWADDR_PRIx"\n",
+                   TYPE_BCM2838_GPIO, __func__, offset);
+@@ -380,6 +455,9 @@ static void bcm2838_gpio_reset(DeviceState *dev)
+ 
+     memset(s->fsel, 0, sizeof(s->fsel));
+ 
++    if (s->pi3) {
++        bcm2838_gpio_move_cards(s);
++    }
+     s->sd_fsel = 0;
+ 
+     /* SDHCI is selected by default */
+@@ -423,6 +501,10 @@ static const VMStateDescription vmstate_bcm2838_gpio = {
+     }
+ };
+ 
++static const Property bcm2838_gpio_properties[] = {
++    DEFINE_PROP_BOOL("pi3", BCM2838GpioState, pi3, false),
++};
++
+ static void bcm2838_gpio_init(Object *obj)
+ {
+     BCM2838GpioState *s = BCM2838_GPIO(obj);
+@@ -430,6 +512,7 @@ static void bcm2838_gpio_init(Object *obj)
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+ 
+     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, DEVICE(s), "sd-bus");
++    qbus_init(&s->wlan, sizeof(s->wlan), TYPE_SD_BUS, DEVICE(s), "wlan-bus");
+ 
+     memory_region_init_io(&s->iomem, obj, &bcm2838_gpio_ops, s,
+                           "bcm2838_gpio", BCM2838_GPIO_REGS_SIZE);
+@@ -459,6 +542,7 @@ static void bcm2838_gpio_class_init(ObjectClass *klass, const void *data)
+ 
+     dc->vmsd = &vmstate_bcm2838_gpio;
+     dc->realize = &bcm2838_gpio_realize;
++    device_class_set_props(dc, bcm2838_gpio_properties);
+     device_class_set_legacy_reset(dc, bcm2838_gpio_reset);
+ }
+ 
+diff --git a/hw/usb/hcd-dwc2.c b/hw/usb/hcd-dwc2.c
+index cd3b611..1ef46b8 100644
+--- a/hw/usb/hcd-dwc2.c
++++ b/hw/usb/hcd-dwc2.c
+@@ -64,16 +64,17 @@
+ /* update irq line */
+ static inline void dwc2_update_irq(DWC2State *s)
+ {
+-    static int oldlevel;
++    uint32_t pending = s->gintsts | (s->frame_is_due ? GINTSTS_SOF : 0);
+     int level = 0;
+ 
+-    if ((s->gintsts & s->gintmsk) && (s->gahbcfg & GAHBCFG_GLBL_INTR_EN)) {
++    if ((pending & s->gintmsk) && (s->gahbcfg & GAHBCFG_GLBL_INTR_EN)) {
+         level = 1;
+     }
+-    if (level != oldlevel) {
+-        oldlevel = level;
+-        trace_usb_dwc2_update_irq(level);
+-        qemu_set_irq(s->irq, level);
++    trace_usb_dwc2_update_irq(level);
++    qemu_set_irq(s->irq, level);
++    if (!level && s->frame_is_due) {    /* nobody asks for it any more */
++        s->frame_is_due = false;
++        timer_mod(s->eof_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+     }
+ }
+ 
+@@ -145,24 +146,92 @@ static void dwc2_sof(DWC2State *s)
+     dwc2_raise_global_irq(s, GINTSTS_SOF);
+ }
+ 
+-/* Do frame processing on frame boundary */
+-static void dwc2_frame_boundary(void *opaque)
++/*
++ * A guest that asks for the interrupt of each frame plans the transfers of the
++ * next one in its handler, by the number of the present one. On a busy computer
++ * it can stand still anywhere in there, for longer than a frame lasts. Then the
++ * number must not change behind its back: it would plan too late, and a device
++ * that sends something in each frame loses it. So for such a guest a frame
++ * begins when it reads GINTSTS, to learn why it was interrupted, and nothing
++ * else is pending. If it is late the next one is due at once, until the time is
++ * made up for.
++ *
++ * For all others a frame begins in its time, or as soon as the guest has dealt
++ * with the interrupts of the last one. Nobody is waited for longer than that:
++ */
++#define FRAME_PATIENCE  (100 * SCALE_MS)
++#define FRAME_LOOK      (50 * SCALE_US)
++#define FRAME_PASSES    8
++
++static bool dwc2_periodic_type(uint32_t hcchar)
+ {
+-    DWC2State *s = opaque;
+-    int64_t now;
+-    uint16_t frcnt;
++    uint32_t type = get_field(hcchar, HCCHAR_EPTYPE);
++
++    return type == USB_ENDPOINT_XFER_ISOC || type == USB_ENDPOINT_XFER_INT;
++}
+ 
+-    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++static void dwc2_periodic(DWC2State *s);
++static void dwc2_frame_boundary(void *opaque);
+ 
+-    /* Frame boundary, so do EOF stuff here */
++static bool dwc2_guest_wants_frames(DWC2State *s)
++{
++    return (s->gintmsk & GINTSTS_SOF) && (s->gahbcfg & GAHBCFG_GLBL_INTR_EN);
++}
++
++static void dwc2_begin_frame(DWC2State *s)
++{
++    int64_t late = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->sof_time -
++                   s->usb_frame_time;
++
++    if (late >= FRAME_PATIENCE) {
++        s->sof_time += late;            /* those frames are lost */
++        late = 0;
++    }
++    s->frame_is_due = false;
++    s->frame_passed = 0;
+ 
+     /* Increment frame number */
+-    frcnt = (uint16_t)((now - s->sof_time) / s->fi);
+-    s->frame_number = (s->frame_number + frcnt) & 0xffff;
++    s->frame_number++;
+     s->hfnum = s->frame_number & HFNUM_MAX_FRNUM;
+ 
+     /* Do SOF stuff here */
+     dwc2_sof(s);
++    dwc2_periodic(s);
++    if (late >= s->usb_frame_time && dwc2_guest_wants_frames(s)) {
++        dwc2_frame_boundary(s);
++    }
++}
++
++/* Do frame processing on frame boundary */
++static void dwc2_frame_boundary(void *opaque)
++{
++    DWC2State *s = opaque;
++    int64_t due = s->sof_time + s->usb_frame_time;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (now - due < FRAME_PATIENCE) {
++        if (dwc2_guest_wants_frames(s)) {
++            s->frame_is_due = true;
++            timer_mod(s->eof_timer, due + FRAME_PATIENCE);
++            dwc2_update_irq(s);
++            return;
++        }
++        if ((s->gintsts & s->gintmsk) &&
++            (s->gahbcfg & GAHBCFG_GLBL_INTR_EN)) {
++            timer_mod(s->eof_timer, now + FRAME_LOOK);
++            return;
++        }
++    }
++    dwc2_begin_frame(s);
++}
++
++/* The guest reads GINTSTS */
++static void dwc2_guest_looks(DWC2State *s)
++{
++    if (s->frame_is_due && (!(s->gintsts & s->gintmsk) ||
++                            ++s->frame_passed > FRAME_PASSES)) {
++        dwc2_begin_frame(s);
++    }
+ }
+ 
+ /* Start sending SOF tokens on the USB bus */
+@@ -173,10 +242,17 @@ static void dwc2_bus_start(DWC2State *s)
+     dwc2_eof_timer(s);
+ }
+ 
++/* Is the bus alive: does the port send frames? */
++static bool dwc2_bus_runs(DWC2State *s)
++{
++    return timer_pending(s->eof_timer);
++}
++
+ /* Stop sending SOF tokens on the USB bus */
+ static void dwc2_bus_stop(DWC2State *s)
+ {
+     trace_usb_dwc2_bus_stop();
++    s->frame_is_due = false;
+     timer_del(s->eof_timer);
+ }
+ 
+@@ -289,6 +365,12 @@ static void dwc2_handle_packet(DWC2State *s, uint32_t devadr, USBDevice *dev,
+         tlen = p->len;
+     }
+ 
++    if (p->packet.status == USB_RET_SUCCESS && s->glitch &&
++        eptype == USB_ENDPOINT_XFER_INT && epdir) {
++        s->glitch--;                    /* a bad cable: this answer gets lost */
++        p->packet.status = USB_RET_IOERROR;
++    }
++
+     stsidx = -p->packet.status;
+     assert(stsidx < sizeof(pstatus) / sizeof(*pstatus));
+     actual = p->packet.actual_length;
+@@ -342,6 +424,9 @@ babble:
+                 done = true;
+             }
+         }
++        if (actual == 0) {
++            tpcnt = 1;                  /* an empty packet is one, too */
++        }
+ 
+         pcnt -= tpcnt < pcnt ? tpcnt : pcnt;
+         set_field(&hctsiz, pcnt, TSIZ_PKTCNT);
+@@ -351,8 +436,9 @@ babble:
+         hcdma += actual;
+         s->hreg1[index + 5] = hcdma;
+ 
+-        if (!pcnt || len == 0 || actual == 0) {
+-            done = true;
++        if (!pcnt || len == 0 || actual == 0 ||
++            eptype == USB_ENDPOINT_XFER_ISOC) {
++            done = true;                /* nobody asks for a lost sound again */
+         }
+     } else {
+         intr |= pintr[stsidx];
+@@ -457,7 +543,7 @@ static void dwc2_attach(USBPort *port)
+     s->fi = USB_FRMINTVL - 1;
+     s->hprt0 |= HPRT0_CONNDET | HPRT0_CONNSTS;
+ 
+-    dwc2_bus_start(s);
++    /* There are no frames before the port is enabled, which a reset does */
+     dwc2_raise_global_irq(s, GINTSTS_PRTINT);
+ }
+ 
+@@ -470,10 +556,14 @@ static void dwc2_detach(USBPort *port)
+ 
+     dwc2_bus_stop(s);
+ 
++    if (s->hprt0 & HPRT0_ENA) {
++        s->hprt0 |= HPRT0_ENACHG;
++        dwc2_raise_global_irq(s, GINTSTS_PRTINT);
++    }
+     s->hprt0 &= ~(HPRT0_SPD_MASK | HPRT0_SUSP | HPRT0_ENA | HPRT0_CONNSTS);
+-    s->hprt0 |= HPRT0_CONNDET | HPRT0_ENACHG;
+ 
+-    dwc2_raise_global_irq(s, GINTSTS_PRTINT);
++    /* CONNDET is only for a device that comes */
++    dwc2_raise_global_irq(s, GINTSTS_DISCONNINT);
+ }
+ 
+ static void dwc2_child_detach(USBPort *port, USBDevice *child)
+@@ -564,6 +654,8 @@ out:
+     return fr;
+ }
+ 
++static void dwc2_nobody_there(DWC2State *s, uint32_t index);
++
+ static void dwc2_work_bh(void *opaque)
+ {
+     DWC2State *s = opaque;
+@@ -587,9 +679,17 @@ static void dwc2_work_bh(void *opaque)
+         p = &s->packet[chan];
+         if (p->needs_service) {
+             dev = dwc2_find_device(s, p->devadr);
+-            ep = usb_ep_get(dev, p->pid, p->epnum);
+-            trace_usb_dwc2_work_bh_service(s->next_chan, chan, dev, p->epnum);
+-            dwc2_handle_packet(s, p->devadr, dev, ep, p->index, true);
++            if (dev == NULL) {          /* gone meanwhile */
++                p->needs_service = false;
++                if (dwc2_bus_runs(s)) {
++                    dwc2_nobody_there(s, p->index);
++                }
++            } else {
++                ep = usb_ep_get(dev, p->pid, p->epnum);
++                trace_usb_dwc2_work_bh_service(s->next_chan, chan, dev,
++                                               p->epnum);
++                dwc2_handle_packet(s, p->devadr, dev, ep, p->index, true);
++            }
+             found = true;
+         }
+         if (++chan == DWC2_NB_CHAN) {
+@@ -608,6 +708,28 @@ static void dwc2_work_bh(void *opaque)
+     s->working = false;
+ }
+ 
++/* The host stops a channel: what it was about to do must not happen later */
++static void dwc2_stop_chan(DWC2State *s, uint32_t index)
++{
++    DWC2Packet *p = &s->packet[index >> 3];
++
++    p->needs_service = false;
++    p->waits_for_frame = false;
++    if (p->async == DWC2_ASYNC_INFLIGHT) {
++        usb_cancel_packet(&p->packet);
++        usb_packet_cleanup(&p->packet);
++        p->async = DWC2_ASYNC_NONE;
++    }
++}
++
++/* Nobody answers at this address: three errors, then the channel gives up */
++static void dwc2_nobody_there(DWC2State *s, uint32_t index)
++{
++    s->hreg1[index] &= ~HCCHAR_CHENA;
++    s->hreg1[index + 2] |= HCINTMSK_XACTERR | HCINTMSK_CHHLTD;
++    dwc2_update_hc_irq(s, index);
++}
++
+ static void dwc2_enable_chan(DWC2State *s,  uint32_t index)
+ {
+     USBDevice *dev;
+@@ -628,10 +750,24 @@ static void dwc2_enable_chan(DWC2State *s,  uint32_t index)
+     pid = get_field(hctsiz, TSIZ_SC_MC_PID);
+     len = get_field(hctsiz, TSIZ_XFERSIZE);
+ 
++    if (!dwc2_bus_runs(s)) {
++        return;                         /* it waits, maybe for ever */
++    }
++    /*
++     * Isochronous and interrupt transfers ask for an odd or an even frame. If
++     * the present one is of that kind, they happen now, otherwise in the next.
++     */
++    if (dwc2_periodic_type(hcchar) &&
++        !!(hcchar & HCCHAR_ODDFRM) != (s->hfnum & 1)) {
++        p->waits_for_frame = true;
++        return;
++    }
++
+     dev = dwc2_find_device(s, devadr);
+ 
+     trace_usb_dwc2_enable_chan(index >> 3, dev, &p->packet, epnum);
+     if (dev == NULL) {
++        dwc2_nobody_there(s, index);
+         return;
+     }
+ 
+@@ -649,14 +785,32 @@ static void dwc2_enable_chan(DWC2State *s,  uint32_t index)
+      * size, we take that as a hint that this might be a network transfer,
+      * and do the transfer packet-by-packet.
+      */
+-    if (len > 1536) {
++    if (len > 1536 && eptype != USB_ENDPOINT_XFER_ISOC) {
+         p->small = false;
+     } else {
+         p->small = true;
+     }
+ 
+     dwc2_handle_packet(s, devadr, dev, ep, index, true);
+-    qemu_bh_schedule(s->async_bh);
++    if (p->needs_service) {
++        qemu_bh_schedule(s->async_bh);
++    }
++}
++
++/* A new frame: some isochronous and interrupt transfers have waited for it */
++static void dwc2_periodic(DWC2State *s)
++{
++    int chan;
++
++    for (chan = 0; chan < DWC2_NB_CHAN; chan++) {
++        DWC2Packet *p = &s->packet[chan];
++        bool odd = s->hcchar(chan) & HCCHAR_ODDFRM;
++
++        if (p->waits_for_frame && odd == (s->hfnum & 1)) {
++            p->waits_for_frame = false;
++            dwc2_enable_chan(s, chan << 3);
++        }
++    }
+ }
+ 
+ static const char *glbregnm[] = {
+@@ -680,6 +834,9 @@ static uint64_t dwc2_glbreg_read(void *ptr, hwaddr addr, int index,
+         return 0;
+     }
+ 
++    if (addr == GINTSTS) {
++        dwc2_guest_looks(s);
++    }
+     val = s->glbreg[index];
+ 
+     switch (addr) {
+@@ -727,7 +884,7 @@ static void dwc2_glbreg_write(void *ptr, hwaddr addr, int index, uint64_t val,
+                       GOTGCTL_HSTNEGSCS | GOTGCTL_SESREQSCS);
+         break;
+     case GAHBCFG:
+-        if ((val & GAHBCFG_GLBL_INTR_EN) && !(old & GAHBCFG_GLBL_INTR_EN)) {
++        if ((val ^ old) & GAHBCFG_GLBL_INTR_EN) {
+             iflg = 1;
+         }
+         break;
+@@ -929,6 +1086,10 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
+                 prst = 1;
+             }
+         }
++        if ((old & HPRT0_ENA) && !(val & HPRT0_ENA)) {
++            val |= HPRT0_ENACHG;        /* the host switches the port off */
++            dwc2_bus_stop(s);
++        }
+         if (val & (HPRT0_OVRCURRCHG | HPRT0_ENACHG | HPRT0_CONNDET)) {
+             iflg = 1;
+         } else {
+@@ -945,6 +1106,8 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
+         trace_usb_dwc2_hreg0_action("call usb_port_reset");
+         usb_port_reset(&s->uport);
+         val &= ~HPRT0_CONNDET;
++        dwc2_lower_global_irq(s, GINTSTS_DISCONNINT);   /* it only did so here */
++        dwc2_bus_start(s);
+     } else {
+         trace_usb_dwc2_hreg0_write(addr, hreg0nm[index], orig, old, val);
+     }
+@@ -1042,6 +1205,7 @@ static void dwc2_hreg1_write(void *ptr, hwaddr addr, int index, uint64_t val,
+     *mmio = val;
+ 
+     if (disflg) {
++        dwc2_stop_chan(s, index & ~7);
+         /* set ChHltd in HCINT */
+         s->hreg1[(index & ~7) + 2] |= HCINTMSK_CHHLTD;
+         iflg = 1;
+@@ -1307,6 +1471,7 @@ static void dwc2_reset_enter(Object *obj, ResetType type)
+ 
+     for (i = 0; i < DWC2_NB_CHAN; i++) {
+         s->packet[i].needs_service = false;
++        s->packet[i].waits_for_frame = false;
+     }
+ }
+ 
+@@ -1380,6 +1545,9 @@ static void dwc2_init(Object *obj)
+     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+     DWC2State *s = DWC2_USB(obj);
+ 
++    object_property_add_uint32_ptr(obj, "glitch", &s->glitch,
++                                   OBJ_PROP_FLAG_READWRITE);
++
+     memory_region_init(&s->container, obj, "dwc2", DWC2_MMIO_SIZE);
+     sysbus_init_mmio(sbd, &s->container);
+ 
+@@ -1408,6 +1576,7 @@ static const VMStateDescription vmstate_dwc2_state_packet = {
+         VMSTATE_INT32(async, DWC2Packet),
+         VMSTATE_BOOL(small, DWC2Packet),
+         VMSTATE_BOOL(needs_service, DWC2Packet),
++        VMSTATE_BOOL(waits_for_frame, DWC2Packet),
+         VMSTATE_END_OF_LIST()
+     },
+ };
+diff --git a/hw/usb/hcd-dwc2.h b/hw/usb/hcd-dwc2.h
+index 6887766..7b557df 100644
+--- a/hw/usb/hcd-dwc2.h
++++ b/hw/usb/hcd-dwc2.h
+@@ -55,6 +55,7 @@ struct DWC2Packet {
+     int32_t async;
+     bool small;
+     bool needs_service;
++    bool waits_for_frame;
+ };
+ 
+ struct DWC2State {
+@@ -163,6 +164,9 @@ struct DWC2State {
+     int64_t usb_frame_time;
+     int64_t usb_bit_time;
+     uint32_t usb_version;
++    bool frame_is_due;          /* it begins when the guest looks */
++    uint8_t frame_passed;       /* it did so often, and had other things to do */
++    uint32_t glitch;            /* so many answers of interrupt endpoints get lost */
+     uint16_t frame_number;
+     uint16_t fi;
+     uint16_t next_chan;
+diff --git a/include/hw/arm/bcm2835_peripherals.h b/include/hw/arm/bcm2835_peripherals.h
+index b262bdc..399c3ee 100644
+--- a/include/hw/arm/bcm2835_peripherals.h
++++ b/include/hw/arm/bcm2835_peripherals.h
+@@ -28,7 +28,8 @@
+ #include "hw/misc/bcm2835_powermgt.h"
+ #include "hw/sd/sdhci.h"
+ #include "hw/sd/bcm2835_sdhost.h"
+-#include "hw/gpio/bcm2835_gpio.h"
++#include "hw/gpio/bcm2838_gpio.h"
++#include "hw/audio/bcm2838_i2s.h"
+ #include "hw/timer/bcm2835_systmr.h"
+ #include "hw/usb/hcd-dwc2.h"
+ #include "hw/ssi/bcm2835_spi.h"
+@@ -99,7 +100,9 @@ struct BCM2835PeripheralState {
+     /*< public >*/
+     BCM2835RngState rng;
+     Bcm2835ThermalState thermal;
+-    BCM2835GpioState gpio;
++    BCM2838GpioState gpio;
++    BCM2838I2SState i2s;
++    DeviceState *wlan;
+ };
+ 
+ void create_unimp(BCMSocPeripheralBaseState *ps,
+diff --git a/include/hw/gpio/bcm2838_gpio.h b/include/hw/gpio/bcm2838_gpio.h
+index 192e975..f32d2c1 100644
+--- a/include/hw/gpio/bcm2838_gpio.h
++++ b/include/hw/gpio/bcm2838_gpio.h
+@@ -57,6 +57,15 @@ struct BCM2838GpioState {
+     SDBus *sdbus_sdhci;
+     SDBus *sdbus_sdhost;
+ 
++    /*
++     * The chip of a Raspberry Pi 3: 54 pins, other registers for the pull
++     * resistors, and the card slot and the Wi-Fi chip on pins that can lead to
++     * the same controller
++     */
++    bool pi3;
++    SDBus wlan;                 /* Wi-Fi chip, while its pins lead nowhere */
++    bool wlan_on_sdhci;
++
+     uint8_t fsel[BCM2838_GPIO_NUM];
+     uint32_t lev0, lev1;
+     uint8_t sd_fsel;

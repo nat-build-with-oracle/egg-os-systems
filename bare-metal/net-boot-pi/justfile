@@ -1,0 +1,39 @@
+# net-boot-pi: a boot loader for a Raspberry Pi 3 A+ that gets its system over a USB network adapter. Every recipe is a line around ./build, ./run or ./prove
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# the card, from the sources to .work/out/net-boot-pi.img (or one step: tools, circle, loader, card, test)
+build *step:
+    ./build "$@"
+
+# a pair of keys for signing, once; prints the line for boot.txt
+key:
+    ./build key
+
+# give a system to the Pi in the real network, until Ctrl-C: just serve egg. Prints the lines for boot.txt
+serve system *options:
+    ./build serve "$@"
+
+# the card with your lines in boot.txt: just mine "server = 192.0.2.10" "key = ..."
+mine +lines:
+    ./build mine "$@"
+
+# an emulated Pi 3 A+ and its network; ./run says what else there is
+up *lines:
+    ./run up "$@"
+
+# everything that the README claims, in the emulator
+prove *parts:
+    ./prove "$@"
+
+# does the loader stop by itself? Many starts in the emulator, also with a slow computer: just stops --slow stand:3,14,17. More: just stops --help
+stops *options:
+    python3 -IB tools/stops.py "$@"
+
+# stop the emulated Pi and throw its card away
+rm:
+    ./run rm

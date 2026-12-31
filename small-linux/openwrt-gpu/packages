@@ -1,0 +1,16 @@
+# For OpenWrt's ImageBuilder: Mesa for the chip, and without what a router needs and this one must never do (no addresses for others, no telephone line, no Wi-Fi of its own)
+libmesa-broadcom
+libdrm
+-ppp
+-ppp-mod-pppoe
+-dnsmasq
+-odhcpd-ipv6only
+-firewall4
+-nftables
+-kmod-nft-offload
+-cypress-firmware-43430-sdio
+-cypress-firmware-43455-sdio
+-brcmfmac-nvram-43430-sdio
+-brcmfmac-nvram-43455-sdio
+-wpad-basic-mbedtls
+-iwinfo

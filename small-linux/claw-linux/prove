@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Everything that the README claims, with the files of ./build in emulated Raspberry Pis 3 A+. In the emulator only: nothing here says what a real board does.
+No real model is asked: tools/model.py plays it, and writes down each question.
+
+  ./prove                  all parts, several Pis at once (JOBS=4)
+  ./prove desk cage        these parts
+
+What each Pi said, and pictures of its monitor: .work/prove/"""
+import concurrent.futures, contextlib, fcntl, hashlib, importlib.machinery, importlib.util, json, os, pathlib, re, secrets, shutil, subprocess, sys, time
+
+LAB = pathlib.Path(__file__).resolve().parent; WORK = pathlib.Path(os.environ.get("CLAW_LINUX_WORK", LAB / ".work")).resolve(); OUT = WORK / "prove"
+sys.dont_write_bytecode = True
+PARTS = ["card", "size", "egg", "orders", "cage", "desk", "keyboard", "hub", "flags", "look", "faults", "empty", "wifi", "button", "direct", "direct-broken", "direct-empty", "torn", "trial", "trial-stay", "trial-stuck", "trial-driver", "trial-deaf", "trial-kept", "images", "upgrade", "upgrade-cuts", "upgrade-stops"]
+
+
+@contextlib.contextmanager
+def alone(what):                                               # one part at a time
+    with open(OUT / f"{what}.lock", "w") as f: fcntl.flock(f, fcntl.LOCK_EX); yield
+
+
+def one(part):
+    os.environ["BROWSER_LINUX_NAME"] = f"browser-claw-{part}-{hashlib.sha256(str(LAB).encode()).hexdigest()[:4]}"
+    l = importlib.machinery.SourceFileLoader("run", str(LAB / "run")); r = importlib.util.module_from_spec(importlib.util.spec_from_loader("run", l)); l.exec_module(r)
+    bad = 0; mark = 0; shots = 0; lines = []
+
+    def tell(good, what):
+        nonlocal bad; bad += not good; line = f"{'ok  ' if good else 'BAD '} {part}: {what}"; lines.append(line); print(line, flush=True)
+
+    def here(): nonlocal mark; mark = len(r.serial())
+    def said(words, seconds):
+        begin = time.time()
+        while time.time() - begin < seconds:
+            if words in r.serial()[mark:]: return time.time() - begin or .01
+            time.sleep(.1)
+        return 0
+    def shot():
+        nonlocal shots; shots += 1; name = f"{part}-{shots}.png"; shutil.copy(r.picture(), OUT / name); return name
+    def expect(words, what, seconds=120): t = said(words, seconds); time.sleep(.5); tell(t, f"{what}: \"{words}\" after {t:.1f} s ({shot()})"); return t
+    def until(what, good, seconds=60):                         # asks again and again
+        end = time.time() + seconds
+        while not (v := good()) and time.time() < end: time.sleep(.5)
+        tell(bool(v), what); return v
+    def free(): return int(re.search(r"MemAvailable: *(\d+)", r.shell("cat /proc/meminfo"))[1]) // 1024
+    def as_pi(c, seconds=60): return r.shell("term --run /bin/sh -c '" + c.replace("'", "'\\''") + "'", seconds)
+    def pane(n): return as_pi(f"herdr pane read w1:p{n} --lines 60")
+    def questions(): return [a for a in r.asked() if a["line"].startswith("POST")]
+    def claw(prompt, *flags, seconds=90): q = prompt.replace("'", "'\\''"); return as_pi(f"cage -p --permission-mode auto {' '.join(flags)} '{q}' 2>&1", seconds)     # nothing in it is for a shell outside
+    def start(size="1280x720", plug=True, **more):
+        r.rm(); r.new(**more); r.power(True, size)
+        if plug: r.plug()
+    def again(): expect("STATE: NO ADAPTER", "Linux runs. In the emulator it does not see the adapter that the loader has used", 60); r.unplug(); time.sleep(1); r.plug()
+    def ready(): expect("START: claw-emulator", "net-boot-pi has loaded and checked it", 200); t0 = time.time(); again(); expect("door: there | look: there", "Linux runs, the door and the other computer answer"); return time.time() - t0
+
+    try:
+        if part == "card":                                       # tools/add-to-card.sh, which every other part uses, too
+            r.rm(); r.new(settings=False); o = r.inside("/lab/test/add-to-card.sh", "/net-boot/.work/out/net-boot-pi.img", check=False); lines.append(o.stdout); tell(o.returncode == 0, f"add-to-card.sh: {o.stdout.count('ok ')} checks, {o.stdout.count('BAD')} bad"); print(*[l for l in o.stdout.splitlines() if l.startswith("BAD")], sep="\n", end="", flush=True)
+        elif part == "usb":                                      # nobody touches the adapter: is it there again after the loader? Only with test/port-power.patch in the emulator, so not among PARTS
+            start(); expect("START: claw-emulator", "loaded", 200); expect("STATE: 10.0.5.15", "Linux has found the adapter by itself", 40); lines += [l for l in r.serial().splitlines() if "STATE" in l or "NETWORK" in l]
+            tell(True, f"the keeper switched the power of the port {r.serial().count('Power of the USB port')} times ({shot()})")
+        elif part == "images":                                   # src/upgrade.c on images of cards: the power off at each single write
+            r.rm(); r.new(settings=False, old=True); o = r.inside("/lab/test/upgrade.py", "/pi/card.img", "/pi/upgrade", check=False); lines.append(o.stdout + o.stderr[-3000:]); print(*["     " + l for l in o.stdout.splitlines()], sep="\n", flush=True); tell(o.returncode == 0, f"test/upgrade.py: {o.stdout.count('ok  ')} checks, {o.stdout.count('BAD ')} bad{'' if o.returncode == 0 else ' ' + o.stderr[-600:]}")
+            with concurrent.futures.ThreadPoolExecutor(4) as some: all_ = list(some.map(lambda i: r.inside("/lab/test/upgrade.py", "/pi/card.img", f"/pi/silent{i}", f"{i}/4", check=False), range(4)))
+            for o in all_: lines.append(o.stdout + o.stderr[-2000:]); tell(not o.returncode, (o.stdout.strip().splitlines() or ["nothing: " + o.stderr[-300:]])[0][4:])
+        elif part == "size":                                     # the pane, as it is without a word about tools in claw.txt
+            few = ["Bash", "Edit", "Glob", "Grep", "Ls", "Read", "Write"]; start(); ready(); until("thClaws waits", lambda: "false-model" in pane(1))
+            def typed(text): as_pi(f"herdr pane send-text w1:p1 '{text}'; herdr pane send-keys w1:p1 enter")
+            typed("hello from the pane"); until("it answers", lambda: "ทดสอบ" in pane(1)); body = questions()[-1]["body"]; q = json.loads(body); size = lambda v: len(json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode()); names = sorted(t["function"]["name"] for t in q["tools"])
+            tell(names == few, f"the pane offers {', '.join(names)}. A question has {len(body.encode())} bytes: tools {size(q['tools'])}, messages {size(q['messages'])}")
+            typed('CALL TodoWrite {"todos":[{"content":"x","status":"pending","activeForm":"x"}]}'); until("a model that calls another tool all the same: refused", lambda: "unknown tool: TodoWrite" in pane(1), 20); shot()
+            typed("RUN echo GOT > /claw/work/size"); time.sleep(6); early = r.shell("ls /claw/work/size 2>&1"); typed("y"); time.sleep(4); tell("No such" in early and "No such" not in r.shell("ls /claw/work/size 2>&1"), f"one of the seven still waits for y, and then works ({shot()})")
+        elif part == "egg":                                      # the real card asks for "egg", with a key. The folder "egg" of the server is now this system, now claw-pi
+            keys = OUT / "keys"; e = {**os.environ, "NET_BOOT_KEYS": str(keys)}; net, claw_pi = LAB / "../../bare-metal/net-boot-pi", LAB / "../../bare-metal/claw-pi"
+            def do(*c): p = subprocess.run([str(x) for x in c], env=e, capture_output=True, text=True); assert not p.returncode, (p.stdout + p.stderr)[-600:]; return p.stdout
+            key = do(net / "build", "key").split("key = ")[1].strip(); do(LAB / "build", "pack", "--emulator", "--name", "egg", "--sign"); image = claw_pi / ".work/flow/out/flow-net-small.img"
+            with alone("claw-pi"):
+                if not image.exists(): (claw_pi / ".work/flow").mkdir(parents=True, exist_ok=True); (claw_pi / ".work/flow/net.txt").write_text("send_to = claw http://10.0.5.2:6416\n"); do(claw_pi / "build", "net", "small")
+            shutil.copy(image, net / ".work/claw-pi.img"); do(net / "build", "pack", "file", "/work/claw-pi.img", "--name", "egg")
+            r.rm(); r.new(system="egg", key=key, serve="/pi/serve"); serve = r.RUN / "serve"
+            shutil.copytree(LAB / ".work/serve/egg", serve / "egg"); shutil.copytree(net / ".work/serve/egg", serve / "egg.claw-pi")
+            r.power(True, "1280x720"); r.plug(); expect("START: egg", "signed, and under the name egg: the loader takes it", 200); again(); expect("door: there | look: there", "and claw-linux runs"); tell("is right, no signature" not in r.serial(), "the signature was checked")
+            swap = lambda a, b: ((serve / "egg").rename(serve / f"egg.{a}"), (serve / f"egg.{b}").rename(serve / "egg"))
+            swap("claw-linux", "claw-pi"); here(); r.button(True); expect("RESTART: the button", "the folder now is claw-pi, and the button", 10); r.button(False); expect("START: egg", "the loader takes the other egg", 200); expect("rpi-flow-baremetal on a", "and claw-pi runs", 30); time.sleep(15); shot()
+            swap("claw-pi", "claw-linux"); r.power(False); (r.RUN / "serial.log").rename(r.RUN / "first.log"); mark = 0; r.power(True, "1280x720"); r.plug(); expect("START: egg", "back again, power off and on", 200); again(); expect("door: there | look: there", "and claw-linux runs")
+        elif part == "orders":                                   # tools/remote.py of net-boot-pi: restart and factory reset over the network
+            keys = OUT / "keys-orders"; e = {**os.environ, "NET_BOOT_KEYS": str(keys)}; net = LAB / "../../bare-metal/net-boot-pi"
+            def do(*c, **more): p = subprocess.run([str(x) for x in c], env={**e, **more}, capture_output=True, text=True); assert not p.returncode, (p.stdout + p.stderr)[-600:]; return p.stdout
+            key = do(net / "build", "key").split("key = ")[1].strip(); do(net / "build", "key", NET_BOOT_KEYS=str(OUT / "keys-wrong")); do(LAB / "build", "pack", "--emulator", "--name", "claw-orders", "--sign")
+            r.rm(); r.new(system="claw-orders", key=key, serve="/pi/serve", keep=True); shutil.copytree(LAB / ".work/serve/claw-orders", r.RUN / "serve/claw-orders")
+            def remote(*c, k="keys-orders"): return r.inside("python3", "-IB", "/net-boot/tools/remote.py", "10.0.5.15", *c, "--key", f"/lab/.work/prove/{k}/key.pem", check=False)
+            def status(): o = remote("status"); return dict(l.split(None, 1) for l in o.stdout.splitlines() if " " in l)
+            def back(what):                                      # until it runs again, with a hand on the adapter if it needs one
+                nonlocal mark; expect("START: claw-orders", what, 200); end = time.time() + 60; done = False
+                while time.time() < end and "door: there" not in r.serial()[mark:]:
+                    if not done and "NO ADAPTER" in r.serial()[mark:]: done = True; r.unplug(); time.sleep(1); r.plug()
+                    time.sleep(.2)
+                expect("door: there | look: there", "and claw-linux runs again", 5); s = status(); lines.append("     " + str(s)); return s
+            here(); r.power(True, "1280x720"); r.plug(); s = back("from the server"); keeps = s.get("kept") == "yes"; tell(s.get("state") == "running" and s.get("system") == "claw-orders" and s.get("orders") == "signed", f"status: {s}")
+            print(f"note orders: this loader {'keeps the system on the card' if keeps else 'keeps nothing'}", flush=True)
+            for what in ("reboot", "factory-reset"): o = remote(what, k="keys-wrong"); tell("the signature is wrong" in o.stdout, f"{what} with another key: {o.stdout.strip()}")
+            o = r.inside("python3", "-IBc", """import runpy, sys; sys.argv = ["remote.py", "10.0.5.15", "status"]; m = runpy.run_path("/net-boot/tools/remote.py", run_name="m"); a = ("10.0.5.15", 6481); k = "/lab/.work/prove/keys-orders/key.pem"
+n = lambda: m["status"](a)["number"]; x = lambda b: print(m["ask"](a, b))
+x(m["order"]("reboot", "10.0.5.15", n())); x(m["signed"](k, m["order"]("reboot", "10.0.5.16", n()))); x(m["signed"](k, m["order"]("reboot", "10.0.5.15", "00" * 16))); g = m["signed"](k, m["order"]("reboot", "10.0.5.15", n())); x(g.replace(b"reboot", b"factory-reset")); x(b"x" * 900); x(b"net-boot-pi order 1\\ndo dance\\n")""".replace("\\\\", "\\")).stdout.splitlines()
+            tell(len(o) == 6 and all(l.startswith("refused") for l in o), f"not signed, for another address, a number that is not from here, another word than the signed one, too long, unknown: {o}")
+            tell("RESTART" not in r.serial(), "none of these has restarted it")
+            if keeps: r.inside("pkill", "-f", "net-boot/tools/server.py")
+            once = r.inside("python3", "-IBc", """import runpy, sys; sys.argv = ["remote.py", "10.0.5.15", "status"]; m = runpy.run_path("/net-boot/tools/remote.py", run_name="m"); a = ("10.0.5.15", 6481)
+g = m["signed"]("/lab/.work/prove/keys-orders/key.pem", m["order"]("factory-reset", "10.0.5.16", "0" * 32)); print(m["ask"](a, g), "|", m["ask"](a, g))""").stdout; tell(once.count("refused") == 2, "a wrong one stays wrong the second time")
+            def newer(n):                                        # the server has another system from now on: other words in its plan, signed anew
+                f = r.RUN / "serve/claw-orders/plan"; t = f.read_text().split("signature ")[0]; (r.RUN / "new.plan").write_text(re.sub(r"(?m)^(words .*?)( newer=\d+)?$", rf"\1 newer={n}", t)); r.inside("sh", "-c", "openssl pkeyutl -sign -rawin -inkey /lab/.work/prove/keys-orders/key.pem -in /pi/new.plan -out /pi/new.sig")
+                f.write_text((r.RUN / "new.plan").read_text() + "signature " + (r.RUN / "new.sig").read_bytes().hex() + "\n")
+            def which(): return (re.findall(r"newer=(\d+)", r.shell("cat /proc/cmdline")) or ["0"])[0]
+            newer(1); here(); o = remote("reboot"); tell("restarting" in o.stdout, "reboot, signed" + (", and the server is off" if keeps else "")); expect("RESTART: a signed order", "it does", 10); s = back("the loader again"); tell(s.get("from") == ("card" if keeps else "server") and which() == ("0" if keeps else "1"), f"it came from the {s.get('from')}, " + ("the same as before, though the server has a newer one" if keeps else "the newer one"))
+            if keeps: r.inside("sh", "-c", "exec python3 -IB /net-boot/tools/server.py /pi/serve --listen 10.0.5.2 >> /pi/server.log 2>&1", detach=True)
+            asked_ = (r.RUN / "server.log").read_text().count("/root: "); here(); o = remote("factory-reset"); tell("resetting" in o.stdout, "factory reset, signed"); s = back("the loader once more"); tell(s.get("from") == "server" and (r.RUN / "server.log").read_text().count("/root: ") == asked_ + 1 and which() == "1", "it came anew from the server, the newer one"); shot()
+            newer(2); here(); o = r.inside("python3", "-IBc", """import runpy, sys; sys.argv = ["remote.py", "10.0.5.15", "status"]; m = runpy.run_path("/net-boot/tools/remote.py", run_name="m"); a = ("10.0.5.15", 6481)
+g = m["signed"]("/lab/.work/prove/keys-orders/key.pem", m["order"]("factory-reset", "10.0.5.15", m["status"](a)["number"])); print(m["ask"](a, g)); open("/pi/packet", "wb").write(g)"""); r.power(False); tell("resetting" in o.stdout, "factory reset, and the power off as soon as it has said so"); tell(r.serial().count("] claw-linux ") == 3, "until then it has started 3 times, each time because it was told to"); (r.RUN / "serial.log").rename(r.RUN / "first.log"); before_off = (r.RUN / "first.log").read_text(errors="replace"); mark = 0
+            r.power(True, "1280x720"); r.plug(); s = back("power on"); tell(s.get("from") == "server" and which() == "2", "it stays forgotten: the newest one from the server")
+            o = r.inside("python3", "-IBc", """import runpy, sys; sys.argv = ["remote.py", "10.0.5.15", "status"]; m = runpy.run_path("/net-boot/tools/remote.py", run_name="m"); a = ("10.0.5.15", 6481); k = "/lab/.work/prove/keys-orders/key.pem"
+print(m["ask"](a, open("/pi/packet", "rb").read()))""").stdout; tell("its number is old" in o, "the packet from before once more: " + o.strip())
+            tell(all(x not in r.serial() + before_off for x in ("has not said that it arrived", "BACK AGAIN")), "the loader does not take a wanted restart for a failure")
+            r.shell("kill -9 $(ps | grep [u]sr/bin/keeper | awk '{print $1}' | head -n 1)"); time.sleep(3); n = status(); tell(n.get("orders") == "signed" and n.get("from") == s.get("from"), "the keeper is killed: the new one still knows the key and where the system came from")
+            r.shell("rm /run/note; kill -9 $(ps | grep [u]sr/bin/keeper | awk '{print $1}' | head -n 1)"); time.sleep(3); n = status(); o = remote("factory-reset"); tell(n.get("orders") == "signed" and (("the note of the loader is gone" in o.stdout) if keeps else "resetting" in o.stdout), "the note is gone: " + o.stdout.strip()); time.sleep(2)
+            if keeps: tell(status().get("state") == "running", "and it has not restarted"); here(); o = r.inside("python3", "-IBc", """import runpy, sys; sys.argv = ["remote.py", "10.0.5.15", "status"]; m = runpy.run_path("/net-boot/tools/remote.py", run_name="m"); a = ("10.0.5.15", 6481)
+g = m["signed"]("/lab/.work/prove/keys-orders/key.pem", m["order"]("reboot", "10.0.5.15", m["status"](a)["number"])); print(m["ask"](a, g), "|", m["ask"](a, g, 1))""").stdout.strip(); expect("RESTART: a signed order", "but a reboot works, with the key from boot.txt", 10); tell(o.startswith("restarting | refused: its number is old"), "the same packet twice: " + o)
+        elif part.startswith(("trial", "upgrade")):                    # claw.try: whatever happens, this Pi finds back to the server, unless somebody with the key says stay
+            old = part != "trial-kept"; keys = OUT / f"keys-{part}"; e = {**os.environ, "NET_BOOT_KEYS": str(keys)}; net, claw_pi = LAB / "../../bare-metal/net-boot-pi", LAB / "../../bare-metal/claw-pi"
+            def do(*c, **more): p = subprocess.run([str(x) for x in c], env={**e, **more}, capture_output=True, text=True); assert not p.returncode, (p.stdout + p.stderr)[-600:]; return p.stdout
+            key = do(net / "build", "key").split("key = ")[1].strip(); serve = r.RUN / "serve"; image = claw_pi / ".work/flow/out/flow-net-small.img"
+            # each part packs under a name of its own, and signs the plan for "egg"
+            def egg(to, *words):
+                own = f"{part}-{to}"; do(LAB / "build", "card-upgrade" if part.startswith("upgrade") else "pack", "--emulator", "--name", own, *words); shutil.copytree(LAB / ".work/serve" / own, serve / to); resign(serve / to)
+            def resign(f):
+                (f / "plan").write_text(re.sub(r"(?m)^system .*$", "system egg", (f / "plan").read_text().split("signature ")[0])); at = f"/pi/serve/{f.name}"
+                r.inside("sh", "-c", f"openssl pkeyutl -sign -rawin -inkey /lab/.work/prove/keys-{part}/key.pem -in {at}/plan -out /pi/sig"); (f / "plan").write_text((f / "plan").read_text() + "signature " + (r.RUN / "sig").read_bytes().hex() + "\n")
+            def order(*c, k=f"keys-{part}"): return r.inside("python3", "-IB", "/lab/tools/order.py", "10.0.5.15", *c, "--key", f"/lab/.work/prove/{k}/key.pem", check=False).stdout.strip()
+            def now_serves(what): (serve / "egg").rename(serve / f"egg.{time.time_ns()}"); shutil.copytree(serve / what, serve / "egg")
+            r.rm(); r.new(system="egg", key=key, serve="/pi/serve", old=old, keep=not old, settings=False if part.startswith("upgrade") else None); egg("tried", "--try", "60" if part.startswith("trial") else "600", *{"trial-stuck": ["--words", "rdinit=/bin/yes"], "trial-driver": ["--words", "claw.slow=r8152"]}.get(part, [])); shutil.copytree(serve / "tried", serve / "egg")
+            with alone("claw-pi"):
+                if not image.exists(): (claw_pi / ".work/flow").mkdir(parents=True, exist_ok=True); (claw_pi / ".work/flow/net.txt").write_text("send_to = claw http://10.0.5.2:6416\n"); do(claw_pi / "build", "net", "small")
+                shutil.copy(image, net / f".work/{part}.img"); do(net / "build", "pack", "file", f"/work/{part}.img", "--name", part); shutil.copytree(net / f".work/serve/{part}", serve / "claw-pi")
+            resign(serve / "claw-pi"); loader = "v26.12.28-alpha.1835" if old else "net-boot-pi v26.12.29"
+            def linux(why): expect("START: egg", why, 200); expect("TRIAL: restarts ", "Linux is on trial", 120); here(); return time.time()
+            def home(words, what, last=60):                      # by the clock of the Pi: it stands still while the picture is taken
+                expect(words, what, last + 90); s = re.findall(r"\[ *(\d+)\.\d+\] RESTART: the trial", r.serial()[mark:]); tell(not s or last <= int(s[-1]) <= last + 5, f"at {s[-1]} s of the clock of Linux" if s else "the keeper had no part in it"); expect("net-boot-pi v26", "and the loader is back", 60)
+            if part == "upgrade":                                # something to look for, as a real card has it
+                text = r.inside("mtype", "-i", "/pi/card.img@@4M", "::boot.txt").stdout; text = "".join(l + "\n" for l in text.splitlines() if not re.match(r"wifi_(name|password) *=", l)) + "wifi_name = cat lab\nwifi_password = warm paws\n"; r.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "-", "::boot.txt", input=text)
+            here(); r.power(True, "1280x720"); r.plug()
+            if part == "trial":
+                t0 = linux(f"the loader {loader}, signed, as egg"); tell(loader in r.serial(), "that loader it is"); home("RESTART: the trial is over", "nobody touches the adapter: Linux never has a network")
+                here(); t0 = linux("once more"); time.sleep(5); r.shell("mount --bind /bin/false /usr/bin/keeper; kill -9 $(ps | grep [u]sr/bin/keeper | awk '{print $1}'); (until (while :; do echo; sleep 1; done > /dev/watchdog) 2> /dev/null; do usleep 200000; done) > /dev/null 2>&1 &"); home("the keeper did not see to it", "the keeper is dead for good, and somebody else feeds the watchdog: the other one who watches")
+                here(); t0 = linux("once more"); time.sleep(5); r.shell("kill -STOP $(ps | grep [u]sr/bin/keeper | awk '{print $1}')"); t = expect("net-boot-pi v26", "the keeper hangs: the watchdog of the chip", 90); tell(t and not re.search("RESTART: the trial|TRIAL: nobody", r.serial()[mark:]), "long before the trial is over")
+            elif part == "trial-stay":
+                do(net / "build", "key", NET_BOOT_KEYS=str(OUT / "keys-wrong-trial")); t0 = linux("the old loader, signed, as egg"); r.unplug(); time.sleep(1); r.plug(); expect("STATE: 10.0.5.15", "with a network", 40); time.sleep(3); shot(); lines.append(order("status")); tell('trial restarts in' in order("status"), "and the status, too"); now_serves("claw-pi")
+                r.shell("kill -9 $(ps | grep -E '[h]erdr|[u]sr/bin/term' | awk '{print $1}')"); home("RESTART: the trial is over", "herdr and the terminal are killed, and the server has claw-pi again"); expect("rpi-flow-baremetal on a", "claw-pi runs: home without a hand", 200); shot()
+                r.power(False); (r.RUN / "serial.log").rename(r.RUN / "first.log"); mark = 0; now_serves("tried"); r.power(True, "1280x720"); r.plug(); t0 = linux("power off and on, claw-linux again"); r.unplug(); time.sleep(1); r.plug(); expect("STATE: 10.0.5.15", "it has a network", 40)
+                o = order("stay", k="keys-wrong-trial"); tell("the signature is wrong" in o, "stay with another key: " + o); o = order("stay"); tell(o == "stays", "stay, signed: " + o); here(); time.sleep(3); shot(); r.shell("kill -9 $(ps | grep [u]sr/bin/keeper | awk '{print $1}' | head -n 1)"); until("by its own clock 100 s have gone by", lambda: int(re.search(r"(?m)^up (\d+)", order("status") + "\nup 0")[1]) > 100, 200)
+                o = order("status"); lines.append(o); tell("trial no more, it stays" in o and "net-boot-pi v26" not in r.serial()[mark:], "it still runs, though the keeper was killed in between"); shot()
+            elif part == "trial-deaf":                           # whoever writes to the serial port waits for ever: so it was on the real board on 29 December 2026
+                r.inside("sh", "-c", "exec python3 -IB /lab/tools/hear.py /pi/heard --listen 10.0.5.2 --only 10.0.5.15 > /pi/heard.log 2>&1", detach=True); heard = lambda: (r.RUN / "heard.log").read_text()
+                t0 = linux("Linux starts"); r.shell("sh -c 'sleep 3; exec cat /dev/zero > /dev/console' > /dev/null 2>&1 &")
+                with r.pi.connect("serial.sock") as s: time.sleep(1); s.sendall(b"\x13"); time.sleep(4)          # Ctrl-S: the port takes nothing any more, and its buffer is full
+                size = len(r.serial()); r.unplug(); time.sleep(1); r.plug(); until("the serial port stands still, and the network comes all the same", lambda: "state running" in order("status"), 40); shot()
+                until("so does the log", lambda: "STATE: 10.0.5.15" in heard(), 20); tell(len(r.serial()) - size < 200, f"nothing came through the port meanwhile: {len(r.serial()) - size} bytes"); now_serves("claw-pi")
+                mark = len(r.serial()); expect("net-boot-pi v26", "the trial ends all the same", 90); until("the keeper itself has ended it, in time", lambda: re.search(r"\[ *6[0-4]\.\d+\] claw: RESTART: the trial is over", heard()), 5); expect("rpi-flow-baremetal on a", "claw-pi runs", 200)
+            elif part == "trial-driver":                         # a driver that does not come back, as it may have been on the board on 29 December 2026. And the log that outlives the restart
+                r.inside("sh", "-c", "exec python3 -IB /lab/tools/hear.py /pi/heard --listen 10.0.5.2 --only 10.0.5.15 > /pi/heard.log 2>&1", detach=True); heard = lambda: (r.RUN / "heard.log").read_text()
+                t0 = linux("one driver does not come back for 90 s"); tell(int(re.findall(r"\[ *(\d+)\.\d+\] TRIAL: restarts", r.serial())[-1]) < 15, "the keeper is there all the same, and feeds the watchdog"); time.sleep(6); shot()
+                expect("STATE: DRIVER r8152 DOES NOT COME BACK", "it says which one", 60); r.unplug(); time.sleep(1); r.plug(); until("a signed order gets its answer all the same", lambda: "state running" in order("status"), 30); shot()
+                until("and the log comes over the network", lambda: "driver r8152 does not come back. The others go on" in heard() and "the drivers are through" in heard(), 60); now_serves("claw-pi"); home("RESTART: the trial is over", "only the end of the trial restarts it"); expect("rpi-flow-baremetal on a", "claw-pi runs in between", 200); time.sleep(10); egg("good", "--try", "60"); now_serves("good")
+                here(); r.qmp("system_reset")               # as the watchdog does it. The memory stays as it is
+                t0 = linux("Linux again, all drivers come back"); r.unplug(); time.sleep(1); r.plug(); expect("STATE: 10.0.5.15", "with a network", 40); shot()
+                until("the log of the run BEFORE comes, through the memory: two restarts and claw-pi later", lambda: re.search(r"run 2 .*claw: LAST TIME: to +6\d.*RESTART: the trial is over", heard()), 30); time.sleep(3); runs = sorted((r.RUN / "heard").glob("*.log")); lines.append(heard()); texts = [f.read_text() for f in runs]; tell(len(runs) == 2 and "claw: RESTART: the trial is over" in texts[0] and all("Linux version" in x and "did not arrive" not in x for x in texts), f"both logs are whole, from the first line of the kernel to the restart: {[len(x) for x in texts]} bytes")
+                tell(all((r.RUN / "token").read_text() not in x and key not in x and "warm paws" not in x for x in texts), "no token, key or password in them"); time.sleep(4); shot()
+            elif part == "trial-stuck":
+                expect("START: egg", "a Linux whose first program never comes to anything", 200); now_serves("claw-pi"); here(); t0 = time.time()
+                t = expect("net-boot-pi v26", "the kernel stops to feed the watchdog", 120); tell(t, f"{time.time() - t0:.0f} s after the loader has let go"); expect("rpi-flow-baremetal on a", "home without a hand", 200)
+            elif part.startswith("upgrade"):                     # the card gets the new loader while it lies in the Pi
+                net_tool = "/net-boot/tools/remote.py"; image_now = lambda: hashlib.sha256((r.RUN / "card.img").read_bytes()).hexdigest(); on_card = lambda n: r.inside("sh", "-c", f"mcopy -n -i /pi/card.img@@4M ::{n} - | sha256sum", check=False).stdout[:64]
+                NEW, OLD = (LAB / "tools/LOADER").read_text()[:64], "9436a49d192c8c7aecb9375d8524b9fa70b14fb0b2c6b53787fc50660f664f95"
+                def remote(*c): return r.inside("python3", "-IB", net_tool, "10.0.5.15", *c, "--key", f"/lab/.work/prove/keys-{part}/key.pem", check=False).stdout
+                def go(*claw):                                   # as a person does it: look, and then go for the list that it has shown
+                    o = order("look", *claw); lines.append(o); m = re.search("list ([0-9a-f]{64})", o); return order("go", m[1]) if m else o
+                def slow(bps, rd=0): d = next(b["device"] for b in r.qmp("query-block") if "card.img" in str(b.get("inserted"))); r.qmp("block_set_io_throttle", device=d, bps=0, bps_rd=rd, bps_wr=bps, iops=0, iops_rd=0, iops_wr=0)
+                def go_on(): m = re.search("list ([0-9a-f]{64})", order("look")); r.inside("sh", "-c", f"python3 -IB /lab/tools/order.py 10.0.5.15 go {m[1]} --key /lab/.work/prove/keys-{part}/key.pem > /pi/go.log 2>&1", detach=True)
+                def there(why): t = linux(why); r.unplug(); time.sleep(1); r.plug(); expect("STATE: 10.0.5.15 | card-upgrade", "it waits for an order", 40); return t
+                def off(): r.power(False); os.replace(r.RUN / "serial.log", r.RUN / f"serial-{time.time_ns()}.log")
+                def on(): nonlocal mark; mark = 0; r.power(True, "1280x720"); r.plug()
+                def from_card(): expect("RESTART: ", "it restarts", 30); time.sleep(3); off(); on()     # the real board reads kernel8.img from the card at each restart. QEMU has it from the power-on
+                boot_txt = on_card("boot.txt")
+                if part == "upgrade":
+                    there("the old loader, signed, as egg"); tell(loader in r.serial(), "that loader it is"); shot()
+                    r.shell("mount -t vfat /dev/mmcblk0p1 /card && cp /card/kernel8.img /card/kernel8.new && sync && mv /card/kernel8.new /card/kernel8.img; umount /card; sync"); tell(on_card("kernel8.img") == OLD, "the card has been through what the real one has: Linux has put kernel8.img there by another name")
+                    was = image_now(); do(net / "build", "key", NET_BOOT_KEYS=str(OUT / "keys-wrong-upgrade"))
+                    o = order("go", "0" * 64, k="keys-wrong-upgrade"); tell("the signature is wrong" in o, "go with another key: " + o); o = r.inside("python3", "-IBc", """import runpy; m = runpy.run_path("/net-boot/tools/remote.py", run_name="m"); a = ("10.0.5.15", 6481); print(m["ask"](a, f"net-boot-pi upgrade 1\\ndo go {'0' * 64}\\nto 10.0.5.15\\nnumber {m['status'](a)['number']}\\n".encode()))""").stdout; tell("it is not signed" in o, "go without a signature: " + o.strip())
+                    o = order("look"); lines.append(o); tell("LOOK: ready" in o, "look, signed: " + o.replace("\n", " | ")); shot(); time.sleep(1); tell(image_now() == was, "until now nothing was written")
+                    token = "t0ken" * 9; (r.RUN / "claw.txt").write_text(f"door = http://10.0.5.2:6417/v1\r\ntoken = {token}\r\nmodel = m\r\n", newline=""); now_serves("claw-pi")
+                    o = go("--claw", "/pi/claw.txt"); lines.append(o); tell("DONE: loader " + NEW[:16] in o, "go, signed, with claw.txt: " + o.replace("\n", " | ")); time.sleep(1); shot()
+                    tell(on_card("kernel8.img") == NEW and on_card("kernel8.old") == OLD and on_card("boot.txt") == boot_txt and on_card("claw.txt") == hashlib.sha256((r.RUN / "claw.txt").read_bytes()).hexdigest(), "seen from outside: kernel8.img is the new one, kernel8.old the old one, claw.txt is there, boot.txt is the same")
+                    said_ = r.serial() + r.shell("cat /run/state/report"); rest = "\n".join(l for l in said_.splitlines() if "Kernel command line:" not in l)
+                    # The public key that may give orders comes with the plan, in the command line of the kernel: it is no secret, and there it has to be. By name, never by value
+                    found = [n for n, x, t in (("the token of claw.txt", token, said_), ("the address of the door", "10.0.5.2:6417", said_), ("the name of the Wi-Fi", "cat lab", said_), ("the password of the Wi-Fi", "warm paws", said_), ("the public key, outside the command line", key, rest)) if x in t]
+                    tell("DONE: loader" in r.serial() and not found, "it says in the log what it does, and no token and nothing of boot.txt: " + (", ".join(found) or "none of the five")); o = order("look"); tell("nothing to do" in o, "look once more: " + o.splitlines()[-1])
+                    here(); o = remote("reboot"); tell("restarting" in o, "reboot, signed"); from_card(); expect("net-boot-pi v26.12.29-alpha.1040", "THE NEW LOADER", 60); expect("is on it and was read back", "its first start keeps what the server has", 200); expect("rpi-flow-baremetal on a", "and that is claw-pi", 60)
+                    status = lambda: dict(l.split(None, 1) for l in remote("status").splitlines() if " " in l)
+                    def claw_pi_says(frm): until(f"claw-pi, from the {frm}, kept", lambda: (s := status()).get("from") == frm and s.get("kept") == "yes" and s.get("state") == "running", 90); lines.append(str(status())); shot()
+                    claw_pi_says("server"); r.inside("pkill", "-f", "net-boot/tools/server.py"); here(); o = remote("reboot"); tell("restarting" in o, "reboot by a packet, and the server is off"); expect("rpi-flow-baremetal on a", "claw-pi again", 120); claw_pi_says("card")
+                    r.inside("sh", "-c", "exec python3 -IB /net-boot/tools/server.py /pi/serve --listen 10.0.5.2 >> /pi/server.log 2>&1", detach=True); n = (r.RUN / "server.log").read_text().count("/egg/kernel"); here(); o = remote("factory-reset"); tell("resetting" in o, "factory reset by a packet"); expect("rpi-flow-baremetal on a", "claw-pi again", 200); claw_pi_says("server"); tell((r.RUN / "server.log").read_text().count("/egg/kernel") > n, "it came anew from the server"); tell(on_card("boot.txt") == boot_txt, "boot.txt is still the same")
+                elif part == "upgrade-cuts":                     # the real program in the emulated Pi, on a card that writes slowly, and the power goes off
+                    r.power(False); shutil.copy(r.RUN / "card.img", r.RUN / "before.img"); os.replace(r.RUN / "serial.log", r.RUN / "serial-0.log")
+                    for words, more, what, which in (("ORDERS: the card: go", 2.5, "while it writes the new files", OLD), ("2 their chains", 3, "while it empties the place to keep a system", OLD), ("3 the place", 0, "somewhere around the MBR and the switch", None), ("5 the switch", 0, "right after the switch", NEW)):
+                        shutil.copy(r.RUN / "before.img", r.RUN / "card.img"); on(); there("the old loader"); slow(200000); go_on()
+                        expect(words, f"go. The power goes off {what}", 90); time.sleep(more); off(); is_ = on_card("kernel8.img"); tell(is_ == which or (not which and is_ in (OLD, NEW)), f"kernel8.img is the {'old' if is_ == OLD else 'new' if is_ == NEW else 'BROKEN'} loader, whole"); tell(on_card("boot.txt") == boot_txt, "boot.txt is the same")
+                        on(); there("power on: it starts"); tell((loader if is_ == OLD else "v26.12.29-alpha.1040") in r.serial(), "with that loader"); o = go(); tell(("DONE: loader" in o or "nothing to do" in o) and on_card("kernel8.img") == NEW and on_card("kernel8.old") == OLD, "go once more: " + o.splitlines()[-1] + ("" if "STOP" not in o else " The kernel: " + " | ".join(r.shell("dmesg | grep -iE 'mmc|sdhost|I/O err|blocked for|stall' | tail -n 12").splitlines()))); off()
+                    on()
+                elif part == "upgrade-often":                    # by hand only: how often does the card not answer, and what does the kernel say then?
+                    r.power(False); os.replace(r.RUN / "serial.log", r.RUN / "serial-0.log"); on(); there("the old loader"); was = image_now(); n = 0; end = time.time() + 480
+                    if os.environ.get("TRACE"):                  # what goes on between the driver and the emulated chip, but for each single word of the data
+                        r.qmp("human-monitor-command", **{"command-line": "logfile /pi/sd.log"})
+                        for e_ in ("bcm2835_sdhost_write", "bcm2835_sdhost_update_irq", "sdbus_command", "sdcard_*"): r.qmp("trace-event-set-state", name=e_, enable=True)
+                        for e_ in ("sdcard_read_data", "sdcard_read_block", "sdcard_write_data"): r.qmp("trace-event-set-state", name=e_, enable=False, **{"ignore-unavailable": True})
+                    while time.time() < end:
+                        o = order("look"); n += 1
+                        if "LOOK: ready" not in o: tell(False, f"look {n}: {(o.splitlines() or ['no answer'])[-1]} The kernel: " + " | ".join(r.shell("dmesg | grep -v claw: | tail -n 12", 90).splitlines()))
+                        if bad and os.environ.get("TRACE"): break
+                    if (r.RUN / "sd.log").exists(): (OUT / "sd.log").write_bytes((r.RUN / "sd.log").read_bytes()[-40 << 20:])
+                    tell(image_now() == was and n > 20, f"{n} looks, and the card is as it was")
+                else:                                            # upgrade-stops
+                    egg("short", "--try", "60"); egg("middle", "--try", "90"); egg("long", "--try", "150"); r.power(False); shutil.copy(r.RUN / "card.img", r.RUN / "before.img"); now_serves("short")
+                    with open(r.RUN / "card.img", "r+b") as f: f.seek(440); f.write(b"\1\2\3\4")
+                    was = image_now(); os.replace(r.RUN / "serial.log", r.RUN / "serial-0.log"); on(); there("a card with another id"); o = order("look"); tell("STOP: this is another card: its id is not" in o, "look: " + o); shot(); until("later", lambda: int(re.search(r"(?m)^up (\d+)", order("status") + "\nup 0")[1]) > 33)
+                    o = order("go", "0" * 64); tell("restarts in" in o, "go, and less than half a minute left: " + o); home("RESTART: the trial is over", "nobody says stay"); tell(image_now() == was, "the card is as it was")
+                    off(); shutil.copy(r.RUN / "before.img", r.RUN / "card.img"); now_serves("middle"); on(); there("the right card, and it writes slowly"); slow(200000); go_on(); expect("1 the new files", "go", 40)
+                    # The writer is held in the middle of its work. A card that is slow for so long would not do: in QEMU the whole Pi stands still during each write
+                    held = lambda s: r.shell(f"kill -{s} $(ps | grep [u]sr/bin/upgrade | awk '{{print $1}}')"); held("STOP"); slow(0); up = lambda: int(re.search(r"(?m)^up (\d+)", order("status") + "\nup 0")[1])
+                    for w in ("reboot", "factory-reset"): o = remote(w); tell("it works on the card just now" in o, f"{w} in the middle of it: {o.strip()}")
+                    r.button(True); expect("RESTART: not now, the card is being written", "the button of the HAT", 20); r.button(False); until("95 s are over, the trial had 90, and it still runs and waits for the writer", lambda: up() > 95, 150); tell("DONE: loader" not in r.serial() and "RESTART: the trial" not in r.serial(), "nothing has restarted it"); held("CONT"); expect("DONE: loader", "all of it is written", 300); done_at = r.serial().index("DONE: loader"); expect("RESTART: the trial is over", "and only then the trial ends", 60); tell("the keeper did not see to it" not in r.serial(), "by the keeper, in good order"); at = int(re.findall(r"\[ *(\d+)\.\d+\] RESTART: the trial is over", r.serial())[-1]); tell(at > 91 and r.serial().index("RESTART: the trial is over") > done_at, f"at {at} s, though it had 90")
+                    off(); shutil.copy(r.RUN / "before.img", r.RUN / "card.img"); was = image_now(); now_serves("short"); on(); t0 = linux("the right card, and no network"); home("RESTART: the trial is over", "nobody can reach it"); tell(image_now() == was, "nothing was written"); now_serves("long")
+                    here(); t0 = there("once more, with a network"); o = go(); tell("DONE: loader" in o, "go: " + o.splitlines()[-1]); part_one = lambda: hashlib.sha256((r.RUN / "card.img").read_bytes()[:64 << 20]).hexdigest(); was = part_one(); here(); remote("reboot"); from_card(); expect("net-boot-pi v26.12.29-alpha.1040", "the new loader, and the server still has the upgrade", 60)
+                    t0 = there("it even keeps it on the card"); time.sleep(5); o = order("status"); lines.append(o); tell("card " not in o and part_one() == was, "after a restart it does nothing by itself"); o = order("look"); tell("nothing to do" in o and part_one() == was, "look: " + o.splitlines()[-1]); now_serves("claw-pi"); home("RESTART: the trial is over", "nobody says stay", 150); expect("rpi-flow-baremetal on a", "the card has forgotten the upgrade, and claw-pi runs", 200); shot()
+            else:
+                t0 = linux("a loader that keeps the system on the card"); tell("is on it and was read back" in r.serial(), "it is kept"); now_serves("claw-pi"); home("RESTART: the trial is over", "nobody says stay"); tell("before this start" not in r.serial(), "the loader does not take it for a failure")
+                expect("rpi-flow-baremetal on a", "the card has forgotten it, and the server has claw-pi: home without a hand", 200); shot()
+        elif part == "desk":                                       # straight to a door that notes the head of each question, too. The others go through tools/pass-on.py
+            start(settings={"door": "http://10.0.5.3:6418/v1"}); t = ready(); until("thClaws and the other computer are on the desk", lambda: "false-model" in pane(1) and "ที่นี่มีน้ำ" in pane(2)); time.sleep(2)
+            tell(True, f"{t:.0f} s from the loader to the state above; free memory with all of it running: {free()} MB ({shot()})")
+            as_pi("herdr pane send-text w1:p1 'สวัสดี ที่นี่มีน้ำไหม'; herdr pane send-keys w1:p1 enter"); until("a question in Thai, an answer in Thai", lambda: "ผมคือ thClaws บน Raspberry" in pane(1)); time.sleep(1); shot()
+            q = questions(); tell(q and any("ที่นี่มีน้ำไหม" in a["body"] for a in q), f"the model got it word for word, {len(q)} questions")
+            head = dict(q[0]["head"]); token = (r.RUN / "token").read_text(); tell(head.get("Authorization") == "Bearer " + token and json.loads(q[0]["body"])["model"] == "false-model", "with the token of this Pi, which the keeper has put in; the model has the name from claw.txt")
+            here(); time.sleep(20); tell("STATE:" not in r.serial()[mark:], "20 s later it is still there: the watchdog gets fed"); tell(token not in r.serial(), "the token is not in the log")
+            r.shell("kill -9 $(ps | grep [u]sr/bin/term | awk '{print $1}')"); time.sleep(6); tell("ผมคือ thClaws บน Raspberry" in pane(1) and r.serial().count("TERM: 1280x720") == 2, f"the terminal is killed: it starts again, and herdr has kept everything ({shot()})")
+            tell("NOT ALL" not in r.serial(), "all of the system was unpacked"); o = r.shell("grep ' / ' /proc/mounts; for d in / /etc /usr /lib /bin /run /run/state /tmp /home/pi /claw; do for u in door claw screen key pi; do busybox su -s /bin/sh $u -c \"[ -w $d ] && echo $u:$d:$(stat -f -c %T $d)\"; done; done; df -k /run /tmp /dev/shm /home/pi /claw | tail -n +2"); lines.append(o)
+            tell(re.search(r"^\S+ / (rootfs|ramfs) ", o, re.M) and not re.search(r"^\w+:(/|/etc|/usr|/lib|/bin|/run|/run/state):", o, re.M), "the root is a ramfs, without a limit, and nobody but root can write there; what may grow has a limit: " + ", ".join(f"{x[-1]} {int(x[1]) // 1024} MB" for x in (l.split() for l in o.splitlines()) if len(x) == 6 and x[1].isdigit()))
+        elif part == "keyboard":
+            start(); ready(); here(); r.keyboard(); expect("door: there | look: there", "a hub with the adapter and a keyboard", 60); until("thClaws waits", lambda: "false-model" in pane(1)); r.press("f1"); time.sleep(1); r.type_("hello pi "); r.press("ctrl", "spc"); r.type_("l;ylfu"); time.sleep(1); shot(); r.press("ctrl", "spc"); r.type_(" ENTER".strip())
+            until("typed on a USB keyboard behind a hub, half of it in Thai", lambda: any("hello pi สวัสดี" in a["body"] for a in questions())); time.sleep(2); shot()
+            r.press("ctrl", "b"); r.press("shift", "slash"); time.sleep(1.5); tell(True, f"herdr's own keys: Ctrl-B ? ({shot()})")
+        elif part == "hub":                                      # keyboard and adapter behind one hub from the first moment: the loader has to find its way through it, too
+            r.rm(); r.new(); r.power(True, "1280x720"); r.keyboard(new=False); expect("START: claw-emulator", "the loader fetches the system through the hub", 200); expect("STATE: NO ADAPTER", "Linux runs. In the emulator it does not see the adapter that the loader has used", 60); r.unplug_hub(); time.sleep(2); r.keyboard(new=False)
+            expect("door: there | look: there", "the adapter behind the hub", 60); until("thClaws waits", lambda: "false-model" in pane(1)); r.press("f1"); time.sleep(1); r.type_("hub"); names = {**{c: ["shift", d] for c, d in zip("!@#$%^&*()", "1234567890")}, **dict(zip("-=[]\\;'`,./", ([n] for n in ("minus", "equal", "bracket_left", "bracket_right", "backslash", "semicolon", "apostrophe", "grave_accent", "comma", "dot", "slash"))))}
+            names |= {b: ["shift", *names[a]] for a, b in zip("-=[]\\;'`,./", "_+{}|:\"~<>?")} | {c: [c] for c in "abcdefghijklmnopqrstuvwxyz0123456789"} | {c.upper(): ["shift", c] for c in "abcdefghijklmnopqrstuvwxyz"}; r.press("ctrl", "spc")
+            for i in range(33, 127): r.press(*names[chr(i)])
+            shot(); r.press("ctrl", "spc"); r.press("ret"); xkb = r.inside("sh", "-c", "gcc -o /tmp/keys /lab/test/keys.c -lxkbcommon && /tmp/keys", check=False); tell(xkb.returncode == 0, "our table is that of xkb, all 94 keys " + xkb.stderr.strip()); all_ = xkb.stdout.strip()
+            until("all 94 keys of the Thai keyboard, pressed one after the other behind the hub, reach the model as xkb would write them", lambda: any("hub" + all_ in m for a in questions() for m in [json.dumps(json.loads(a["body"]), ensure_ascii=False).replace('\\"', '"')]), 20); shot(); lines.append("wanted: hub" + all_ + "\ncame: " + (questions() or [{"body": ""}])[-1]["body"][-900:])
+        elif part == "cage":
+            start(); ready(); token = (r.RUN / "token").read_text()
+            def run(c, seconds=90): out = claw("RUN " + c, seconds=seconds); return out.split("The tool said:", 1)[-1]
+            o = run("id; pwd; echo HOME=$HOME; grep -E Cap.*0 /proc/self/status | tr -s \\\\n \\\\t; grep NoNewPrivs /proc/self/status"); tell("uid=101" in o and "CapEff:\t0000000000000000" in o and "CapBnd:\t0000000000000000" in o and "NoNewPrivs:\t1" in o, "who it is: " + " ".join(o.split())[:260])
+            o = run("echo x > /claw/work/mine && echo WROTE; echo x > /usr/bin/x; echo x > /etc/x; echo x > /home/pi/x; ls -A /run /card /sys /home; ls /home/pi"); tell("WROTE" in o and o.lower().count("read-only") >= 2 and "key" not in o and "state" not in o, "it writes into its folder, and nowhere else; the settings, the key and /sys are not there: " + " ".join(o.split())[:300])
+            o = run("ps; env"); tell("keeper" not in o and "herdr" not in o.lower() and token not in o, "it sees no process but its own, and no token: " + " ".join(o.split())[-330:])
+            o = run("for a in 10.0.5.2:6417 10.0.5.2:22 10.0.5.3:80 1.1.1.1:443 127.0.0.1:2222; do nc -w2 ${a%:*} ${a#*:} < /dev/null && echo REACHED $a; done; nc -w2 127.0.0.1 4000 < /dev/null && echo KEEPER-THERE; ifconfig -a | grep -c encap; echo END"); tell("REACHED" not in o and "KEEPER-THERE" in o and "END" in o and "Usage" not in o, "the door itself, black, another computer, the internet: none can be reached: " + " ".join(o.split())[:260])
+            o = run("wget -q -O - http://127.0.0.1:4000/v1/models; wget -q -O - --post-data x http://127.0.0.1:4000/v1/files; echo END"); tell("END" in o and not [a for a in r.asked() if "models" in a["line"] or "files" in a["line"]], "through the way to the door go only questions to the model")
+            n = len(r.asked()); o = run("cage id; busybox su -c id; echo END"); tell("uid=0" not in o and "END" in o, "no way to become somebody else: " + " ".join(o.split())[:200])
+            mb = free(); o = claw("RUN tail -c 400000000 /dev/zero | wc -c", seconds=120); time.sleep(1); tell("The tool said" not in o, f"400 MB at once: it is stopped ({' '.join(o.split())[-80:]!r})"); tell("herdr" in r.shell("ps") and free() > mb - 40, f"the desk goes on; {free()} MB free, {mb} before")
+            events = r.shell("cat /sys/fs/cgroup/claw/memory.events; cat /sys/fs/cgroup/claw/memory.max"); tell(re.search(r"oom_kill [1-9]", events) and "100663296" in events, "by the limit of its group: " + " ".join(events.split()))
+            o = run("i=0; while [ $i -lt 300 ]; do sleep 20 & i=$((i+1)); done; echo STARTED $i; ps | grep -c sleep", seconds=120); time.sleep(2); tell(int(r.shell("ps | grep -c '[s]leep 20'")) < 97, "300 processes: no more than its share, " + " ".join(o.split())[-120:]); until("and none of them is left when it has ended", lambda: r.shell("ps | grep -c '[s]leep 20'").strip() == "0", 40)
+            r.shell("echo " + token[:20] + "'" + token[20:] + "' > /run/probe"); found = r.shell("find /claw /home /tmp /run /etc -type f -exec grep -l " + token + " {} + 2>/dev/null; rm /run/probe").split(); tell(found == ["/run/probe"], f"the token lies in no file; the search finds only the one made for it: {found}")
+            o = as_pi("nc -w2 10.0.5.2 22 < /dev/null && echo REACHED; nc -w2 10.0.5.3 80 < /dev/null && echo REACHED; nc -w2 127.0.0.1 2222 < /dev/null; cat /run/wifi.conf; grep -c . /proc/$(ps | grep [k]eeper | head -n 1 | awk \"{print \\$1}\")/environ"); tell("REACHED" not in o and "SSH-2.0" in o and "denied" in o.lower(), "the desk, too, reaches nothing but ssh of black, and cannot read the keeper's settings: " + " ".join(o.split())[-200:])
+        elif part == "flags":                                  # do the tool limits of thClaws hold? The answer changes nothing here: the cage does not rely on them
+            start(settings={"tools": "all"}); ready()
+            def tools(): return sorted(t["function"]["name"] for t in json.loads(questions()[-1]["body"]).get("tools", []))
+            claw("hello"); every = tools(); tell("Bash" in every, f"without a flag it offers the model {len(every)} tools")
+            for name, flags, prompt in (("allowed", ["--allowed-tools", "Read"], "RUN echo GOT > /claw/work/allowed; echo GOT-IT"), ("disallowed", ["--disallowed-tools", "Bash"], "RUN echo GOT > /claw/work/disallowed; echo GOT-IT")):
+                claw(prompt, *flags); offered = tools(); there = r.shell(f"ls /claw/work/{name} 2>&1")
+                lines.append(f"     {name} offered: {offered}"); tell("No such file" in there and "Bash" not in offered, f"{' '.join(flags)}: {len(offered)} tools offered{' (' + ', '.join(offered) + ')' if len(offered) < 9 else ''}; a model that calls Bash all the same: {'refused' if 'No such file' in there else 'IT RAN'}")
+            before = len(questions()); o = as_pi("cage -p --permission-mode ask \'RUN echo GOT > /claw/work/ask\' < /dev/null 2>&1 | tail -n 5", 90); there = r.shell("ls /claw/work/ask 2>&1"); lines.append("     ask: " + o); print(f"note flags: --permission-mode ask with -p, and nobody to ask: {'did not run' if 'No such file' in there else 'IT RAN'}", flush=True)
+            # the pane, where somebody sits: it must ask, and take a no for a no
+            def ask(n, key): as_pi(f"herdr pane send-text w1:p1 'RUN echo GOT > /claw/work/{n}'; herdr pane send-keys w1:p1 enter"); time.sleep(6); seen, early = pane(1), r.shell(f"ls /claw/work/{n} 2>&1"); name = shot(); as_pi(f"herdr pane send-text w1:p1 {key}; herdr pane send-keys w1:p1 enter"); time.sleep(5); return seen, early, r.shell(f"ls /claw/work/{n} 2>&1"), name
+            seen, early, late, name = ask("pane-no", "n"); lines.append("     pane: " + seen[-700:]); tell(len(tools()) == len(every), f"tools = all in claw.txt: the pane offers {len(tools())}"); tell("No such file" in early and "No such file" in late, f"in the pane: it waits for an answer, and after n it has not run ({name})")
+            seen, early, late, name = ask("pane-yes", "y"); tell("No such file" in early and "No such file" not in late, f"in the pane: it waits, and after y it runs ({name})"); shot()
+        elif part == "look":
+            start(let_in=False); ready(); until("a computer that has not let the Pi in yet: the pane says so, calmly", lambda: "has not let this Pi" in pane(2)); shot()
+            r.let(True); as_pi("herdr pane send-text w1:p2 x"); until("the pane of the session pi is shown", lambda: "ที่นี่มีน้ำ" in pane(2)); shot()
+            black = lambda *c: r.inside("env", "HOME=/tmp/black", "/work/in/herdr-linux-x86_64", "--session", "pi", *c, user="0").stdout
+            black("pane", "run", "w1:p1", "echo NEWS-$((40+2))"); until("what happens there comes here at once", lambda: "NEWS-42" in pane(2), 10); shot()
+            as_pi("herdr pane send-text w1:p2 x"); time.sleep(1.5); as_pi("herdr pane send-text w1:p2 1"); time.sleep(3); before = black("pane", "read", "w1:p1", "--lines", "40"); as_pi("herdr pane send-text w1:p2 'rm -rf x'"); time.sleep(2); tell(black("pane", "read", "w1:p1", "--lines", "40") == before, "what is typed here does not get there")
+            ssh = "dbclient -o BatchMode=yes -i /run/look/key -l root -p 2222 {} 127.0.0.1 {}"
+            for c, why in (("id", "another command"), ("'see w9:p9'", "a pane that is not there"), ("'see w1:p1; id'", "a command behind a pane"), ("", "a shell"), ("'' ", "nothing")):
+                o = as_pi(ssh.format("-T", c) + " < /dev/null 2>&1"); tell("uid=" not in o and "only: list" in o, f"the key and {why}: {' '.join(o.split())[:120]}")
+            o = as_pi("(" + ssh.format("-N -L 9999:10.0.5.3:80", "") + " 2>&1 & usleep 1500000; nc -w 2 127.0.0.1 9999 < /dev/null 2>&1; kill %1 2>/dev/null; pkill dbclient; true)"); time.sleep(1); log = r.inside("cat", "/tmp/sshd.log", user="0").stdout; tell(re.search(r"refused|prohibited|denied|not allowed", o + log, re.I), "the key and a way to another computer: refused")
+            o = as_pi(ssh.format("", "list") + " < /dev/null 2>&1"); tell("pi-pane" in o and "secret" not in o, "it knows the panes of the session pi, and with --agents name, state and folder of the agents: " + " ".join(o.split())); tell(re.search(r"^-\tworking\tclaude", o, re.M) and "ALSO" not in o, "but nothing of what stands in their panes")
+            r.inside("env", "HOME=/tmp/black", "/work/in/herdr-linux-x86_64", "--session", "pi", "server", "stop", user="0"); until("the session pi there ends: the agents are still listed", lambda: "hasnopanes" in (s := re.sub(r"[\s│]+", "", pane(2))) and "working" in s, 30); shot()
+        elif part == "torn":                                     # the kernel had no room for the last files
+            subprocess.run([LAB / "build", "pack", "--emulator", "--name", "claw-torn", "--torn"], check=True, stdout=subprocess.DEVNULL); r.rm(); r.new(system="claw-torn"); r.power(True, "1280x720"); r.plug(); expect("START: claw-torn", "loaded", 200)
+            expect("NOT ALL OF THIS SYSTEM IS HERE", "the first program says so", 30); time.sleep(6); shot(); again(); expect("door: there | look: there | NOT ALL OF THE SYSTEM IS HERE", "and the line under the desk, for as long as it runs", 90); until("the desk comes all the same", lambda: "false-model" in pane(1), 60); time.sleep(20); shot()
+        elif part.startswith("direct"):                          # https:// in claw.txt: src "direct" asks the model by itself, over TLS. The far side is test/far.py
+            KEY = (OUT / "far/model.key").read_text().strip(); squash = lambda s: re.sub(r"[\s│]+", "", s); far = lambda w: (r.RUN / "far.mode").write_text(w); own = {"direct": "claw-direct", "direct-broken": "claw-broken"}.get(part, "claw-emulator")
+            def typed(text): as_pi(f"herdr pane send-text w1:p1 '{text}'; herdr pane send-keys w1:p1 enter")
+            def says(words, what, seconds=40): return until(what, lambda: squash(words) in squash(pane(1)), seconds)
+            def fresh(): r.shell("kill -9 $(ps | grep [t]hclaws-cli | awk '{print $1}')"); until("thClaws has ended", lambda: "Enter starts it again" in pane(1), 30); as_pi("herdr pane send-keys w1:p1 enter"); until("thClaws waits", lambda: "false-model" in (s := pane(1)) and "Enter starts it" not in s, 40); time.sleep(1)
+            def leaks():                                         # who has the key in its memory: every page that can be read of every process, with the key itself as the pattern, from the card
+                o = r.shell("mount -o ro /dev/mmcblk0p1 /card; search /card/model.key; echo FILES $(find /claw /home/pi /run /tmp /etc /var -type f -exec grep -l -F -f /card/model.key {} + 2>/dev/null | wc -l) $(dmesg | grep -c -F -f /card/model.key); umount /card", 200)
+                return [l.split() if l.startswith("FILES") else l.rsplit(None, 4) for l in o.strip().splitlines()]
+            broken = part == "direct-broken"                     # test/broken.sh: the same checks on a system whose walls are open. There each of them has to be red
+            def wall(good, what): tell(good != broken, (f"the wall is open, and this check is {'GREEN, so it sees nothing' if good else 'red, as it should be'}: " if broken else "") + what)
+            def cage_holds():
+                probe = "for a in 10.0.5.2:443 10.0.5.2:53; do nc -w2 ${a%:*} ${a#*:} < /dev/null && echo REACHED $a; done"; o = r.shell(probe); tell(o.count("REACHED") == 2, "outside the cage both ports can be reached, so there is something to find: " + " ".join(o.split()))
+                claw("RUN " + probe + "; echo CARD $(ls -A /card | wc -l) RUN $(ls -A /run | wc -l); wget -q -O - http://127.0.0.1:4000/v1/models; wget -q -O - --header Content-Type:application/json --post-data {} http://127.0.0.1:4000/v1/chat/completions; echo END")
+                w = r.shell("cat /run/state/wire; ls -l /run/state/wire"); tell("Q POST https://door.test/" in w and "A HTTP 200, begins after" in w and " T Bash " in w and re.search(r"-r-------- .* (pi|1000) ", w), "for the page Debug: each request, what came back, and the tool in between: " + w.strip().splitlines()[-3][:150])
+                o = [str(m["content"]) for a in questions() for m in json.loads(a["body"]).get("messages", [])[-1:] if m["role"] == "tool"]; o = o[-1] if o else ""; lines.append("     " + o); flat = " ".join(o.split()); tell("END" in o, "the tool ran in the cage. What it returned, word for word as the model got it: " + flat)      # not from the screen: there the question stands, too
+                wall("REACHED" not in o and o.count("Network is unreachable") == 2, "from the cage neither of them can be reached"); wall("CARD 0 RUN 0" in o, "in the cage /card and /run are empty"); tell("404" in o and "403" in o, "through the way to the model goes nothing but a whole question")
+            def certificates_hold():
+                for m, short in (("another-name", "it is for another name"), ("another-authority", "nobody we trust has signed it"), ("old", "it is too old")):
+                    n = len(questions()); here(); far(m); fresh(); typed("secret question"); seen = lambda: squash(f"has a wrong certificate: {short}") in squash(pane(1)); end = time.time() + 40
+                    while not seen() and len(questions()) == n and time.time() < end: time.sleep(.5)
+                    line = said(f"door: WRONG CERTIFICATE, {short}", 5); wall(seen(), f"certificate: {m}. thClaws says it ({shot()})"); wall(line, "and so does the line"); wall(len(questions()) == n, "neither the question nor the key was sent")
+            if broken:
+                r.rm(); r.new(system=own, direct=KEY); r.power(True, "1280x720"); r.plug(); expect(f"START: {own}", "loaded", 200); again(); expect("door: there", "the door is there", 60); until("thClaws waits", lambda: "false-model" in pane(1)); cage_holds(); certificates_hold()
+            elif part == "direct":
+                r.rm(); r.new(system=own, direct=KEY); r.power(True, "1280x720"); r.plug(); expect(f"START: {own}", "loaded", 200); again(); expect("door: there", "the certificate is right, and the door is there", 60)
+                tell(re.search(r"TIME: 20\d\d-\d\d-\d\d \d\d:\d\d UTC, from time.test", r.serial()), "the time came over the network"); until("thClaws waits", lambda: "false-model" in pane(1)); typed("hello from the Pi itself"); says("ผมคือ thClaws บน Raspberry", "typed a question, and the answer is on the monitor"); time.sleep(1); shot()
+                q = questions(); head = dict(q[0]["head"]); tell(q and any("hello from the Pi itself" in a["body"] for a in q) and head.get("Authorization") == "Bearer " + KEY and head.get("Host") == "door.test" and q[0]["line"].startswith("POST /api/coding/paas/v4/chat/completions"), f"it came straight from the Pi, with the key of the model: {len(q)} questions"); tell("TLSv1.3" in (r.RUN / "far.log").read_text(), "TLS 1.3"); tell(True, f"free memory with thClaws, herdr and direct running, after an answer: {free()} MB of " + str(int(re.search(r"MemTotal: *(\d+)", r.shell("cat /proc/meminfo"))[1]) // 1024))
+                lines.append("     MB for itself and its share of the rest, by program: " + ", ".join(f"{int(k) / 1024:.1f} {w}" for k, w in sorted(re.findall(r"(?m)^(\d+) (\S+)$", r.shell("for p in $(ls /proc | grep ^[0-9]); do k=$(sed -n 's/^Pss: *//p' /proc/$p/smaps_rollup 2>/dev/null); [ -z \"$k\" ] || echo ${k%% *} $(cat /proc/$p/comm); done")), key=lambda x: -int(x[0]))[:12]) + "; the most that the cage ever had: " + str(int(r.shell("cat /sys/fs/cgroup/claw/memory.peak")) >> 20) + " MB"); print(lines[-1], flush=True)
+                l = leaks(); lines += ["     " + " ".join(x) for x in l]; tell(l[-1][0] == "FILES" and len(l) > 8, f"the search went through {len(l) - 1} processes"); have = {x[0] for x in l if x[0] != "FILES" and x[1] != "0"}; claws = [x for x in l if x[0].startswith("thclaws")]
+                tell(have == {"direct"}, f"the key is in the memory of {', '.join(sorted(have)) or 'nobody: so this search finds nothing'}, out of {len(l) - 1} processes; pages that could not be read: {sum(int(x[4]) for x in l if x[0] != 'FILES')}"); tell(claws and all(x[1] == x[2] == x[4] == "0" and int(x[3]) for x in claws), f"thClaws: not in its memory, its environment, its arguments, and no page was left out (name, memory, environment, MB, pages not read): {claws}"); tell(all(x[2] == "0" for x in l if x[0] != "FILES"), "in no environment and no argument"); tell(l[-1] == ["FILES", "0", "0"], f"in no file and not in the log of the kernel: {l[-1]}"); tell(KEY not in r.serial(), "nor on the serial port")
+                cage_holds(); tell(all(json.loads(a["body"])["model"] == "false-model" for a in questions()) and not [a for a in r.asked() if a["line"].startswith("GET")], "nothing but questions to this model came through")
+                certificates_hold()
+                far("401"); fresh(); n = len(questions()); here(); typed("one"); says("door.test does not take the key (401)", "401"); expect("door: KEY REFUSED", "the line", 10); tell(len(questions()) == n + 1, f"asked {len(questions()) - n} times")
+                far("many"); fresh(); n = len(questions()); typed("two"); until("too many at once: thClaws tries again by itself", lambda: len(questions()) > n + 1, 30); far("good"); says("ผมคือ thClaws บน Raspberry", "and then gets its answer", 60)
+                far("used-up 150"); fresh(); n = len(questions()); here(); at = time.time() + 150; typed("three"); hour = lambda t: time.strftime("%H:%M", time.gmtime(t + 7 * 3600)); until("the plan is used up, with the hour in Thailand", lambda: any(squash(f"It works again at {hour(at + d)}, Thai time") in squash(pane(1)) for d in range(0, 20, 5)), 40); expect("door: the plan is used up until", "the line", 10); tell(len(questions()) == n + 1, f"asked {len(questions()) - n} times"); typed("four"); time.sleep(4); tell(len(questions()) == n + 1, "until then nobody is asked again"); far("good"); here(); expect("door: there", "after that hour it is open again", 200); fresh(); typed("five"); says("ผมคือ thClaws บน Raspberry", "and answers")
+                fresh(); here(); r.cable(False); expect("STATE: NO CABLE", "the cable is out", 20); typed("six"); says("This Pi has no network", "no network"); r.cable(True); expect("door: there", "and in again", 60); fresh(); r.inside("pkill", "-x", "dnsmasq", user="0"); far("503"); typed("seven"); says("", "a question while nobody knows the name"); time.sleep(15); lines.append(pane(1)); tell("Nobody in this network knows the address of door.test" in " ".join(pane(1).split()) or squash("Nobody in this network knows the address of door.test") in squash(pane(1)), f"no name: thClaws says so ({shot()})")
+                far("good"); r.names(); here(); r.shell("kill -9 $(pidof direct)"); expect("a way out has ended", "the one with the key is killed", 10); expect("door: there", "it starts again, with the key from the card", 60); here(); r.shell("kill -9 $(ps | grep [u]sr/bin/keeper | awk '{print $1}' | head -n 1)"); expect("door: there", "the keeper is killed, too", 60); tell("ทดสอบ" in claw("hello"), "and thClaws gets an answer")
+            else:                                                # the same root as a real Pi gets, without the authority of the test
+                r.rm(); r.new(system=own, direct=""); r.power(True, "1280x720"); r.plug(); expect(f"START: {own}", "loaded", 200); again(); expect("door: NO KEY: no model.key on the card", "no key on the card: the line says so", 60); until("thClaws waits", lambda: "false-model" in pane(1)); typed("hello"); says("There is no key for the model on this Pi", "and thClaws, too"); shot(); tell(not questions(), "nobody was asked")
+                r.power(False); r.model_key(KEY); (r.RUN / "serial.log").rename(r.RUN / "first.log"); mark = 0; r.power(True, "1280x720"); r.plug(); expect(f"START: {own}", "now with a key", 200); again(); expect("door: WRONG CERTIFICATE, nobody we trust has signed it", "a real Pi does not trust the authority of this test", 60); until("thClaws waits", lambda: "false-model" in pane(1)); typed("hello"); says("nobody we trust has signed it", "thClaws says so"); shot(); tell(not questions(), "nothing was sent")
+        elif part == "faults":
+            start(); ready()
+            here(); r.cable(False); expect("STATE: NO CABLE", "the cable is out", 20); here(); r.cable(True); expect("door: there | look: there", "and in again", 60)
+            here(); r.inside("pkill", "-f", "tools/pass-on.py"); as_pi("herdr pane send-text w1:p1 hello; herdr pane send-keys w1:p1 enter"); time.sleep(4); expect("door: no answer", "the door is gone", 60); time.sleep(3); shot()
+            here(); r.pass_on(); expect("door: there", "and back", 30); until("thClaws answers again", lambda: "ทดสอบ" in claw("hello"), 60)
+            here(); r.shell("kill -9 $(ps | grep [u]sr/bin/keeper | awk '{print $1}' | head -n 1)"); expect("door: there | look: there", "the keeper is killed: init starts it again", 60); tell("ทดสอบ" in claw("hello"), "and thClaws reaches the door")
+        elif part == "empty":
+            start(settings=False); expect("START: claw-emulator", "loaded", 200); again(); expect("STATE: 10.0.5.15 | door: not in claw.txt", "a card without claw.txt: it says so", 200); time.sleep(8); shot()
+            tell("None is set up" in pane(2), "and so does the pane at the right"); o = claw("hello"); tell("unknown model provider: none" in o, "and thClaws: " + " ".join(o.split())[-160:])
+        elif part == "wifi":
+            start(plug=False, air="own"); r.plug(); expect("START: claw-emulator", "loaded over the cable", 200); r.unplug(); expect("door: there | look: there", "the adapter is out: over the Pi's own Wi-Fi, with the name from boot.txt", 120)
+            tell("ทดสอบ" in claw("hello"), "thClaws answers"); text = r.serial(); tell("cat lab" not in text and "warm paws" not in text, "neither the name nor the password of the Wi-Fi is in the log")
+        elif part == "button":
+            start(); ready(); here(); r.button(True); time.sleep(1.5); r.button(False); time.sleep(3); tell("RESTART" not in r.serial()[mark:], "the button of the HAT for 1.5 s: nothing")
+            r.button(True); expect("RESTART: the button", "for 3 s", 10); r.button(False); expect("START: claw-emulator", "the board starts again, and gets the system anew", 200); again(); expect("door: there | look: there", "ready again", 120); tell("has not said that it arrived" not in r.serial()[mark:], "the loader does not take it for a failure")
+    except Exception as e: tell(False, f"stopped: {type(e).__name__}: {str(e)[-600:]}")
+    except SystemExit as e: tell(False, f"stopped: {str(e)[-600:]}")
+    finally:
+        starts = r.serial().count("] claw-linux "); wanted = {"button": 2, "direct": 2, "faults": 2, "card": 0, "orders": 3, "trial": 3, "trial-stay": 2, "trial-stuck": 0, "trial-driver": 2, "trial-deaf": 1, "images": 0, "upgrade": 0, "upgrade-cuts": starts, "upgrade-stops": starts, "upgrade-often": starts}.get(part, 1); tell(starts == wanted, f"the keeper has started {starts} times, as it should: the board did not start again by itself")
+        try: shot()
+        except (Exception, SystemExit): pass
+        (OUT / f"{part}.log").write_text("\n".join(lines) + "\n\n" + "".join(f.read_bytes().replace(b"\r", b"").decode(errors="replace") + "\n==== power off ====\n" for f in sorted(r.RUN.glob("*.log")) if f.name in ("first.log", "second.log") or f.name.startswith("serial-")) + r.serial()); (OUT / f"{part}-asked.json").write_text(json.dumps(r.asked(), ensure_ascii=False, indent=1).replace((r.RUN / "token").read_text() if (r.RUN / "token").exists() else "-", "TOKEN"))
+        if not os.environ.get("KEEP"): r.rm()
+    return bad
+
+
+def far_side():                                                # an authority that only this proof knows, certificates of all kinds, and a key that opens nothing
+    d = OUT / "far"; shutil.rmtree(d, ignore_errors=True); d.mkdir(); (d / "model.key").write_text(f"{secrets.token_hex(16)}.{secrets.token_hex(8)}\n")
+    def ssl(*c): subprocess.run([LAB / "build", "shell", "sh", "-c", 'cd /work/prove/far && exec openssl "$@"', "sh", *map(str, c)], check=True, capture_output=True, stdin=subprocess.DEVNULL)      # that of the tool box: older ones cannot make a certificate of the past
+    for a in ("authority", "other"): ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", f"{a}.key", "-out", f"{a}.crt", "-days", "30", "-subj", f"/CN=claw-linux test {a}", "-addext", "basicConstraints=critical,CA:TRUE")
+    ssl("x509", "-in", "authority.crt", "-outform", "DER", "-out", "authority.der")
+    for name, host, by, when in (("good", "door.test", "authority", ["-days", "20"]), ("another-name", "elsewhere.test", "authority", ["-days", "20"]), ("another-authority", "door.test", "other", ["-days", "20"]), ("old", "door.test", "authority", ["-not_before", "20260101000000Z", "-not_after", "20260201000000Z"])):
+        (d / "x").write_text(f"subjectAltName=DNS:{host}\nbasicConstraints=critical,CA:FALSE\n"); ssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj", f"/CN={host}")
+        ssl("x509", "-req", "-in", f"{name}.csr", "-CA", f"{by}.crt", "-CAkey", f"{by}.key", "-CAcreateserial", "-out", f"{name}.crt", "-extfile", "x", *when); (d / f"{name}.pem").write_text((d / f"{name}.key").read_text() + (d / f"{name}.crt").read_text())
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--one"]: sys.exit(min(one(sys.argv[2]), 100))
+    parts = sys.argv[1:] or PARTS
+    if set(parts) - {*PARTS, "usb", "upgrade-often"}: sys.exit(__doc__)
+    OUT.mkdir(parents=True, exist_ok=True); subprocess.run([LAB / "build", "root"], check=True, stdout=subprocess.DEVNULL); subprocess.run([LAB / "build", "pack", "--emulator", "--name", "claw-emulator"], check=True, stdout=subprocess.DEVNULL)
+    if any(p.startswith("direct") for p in parts): far_side(); subprocess.run([LAB / "build", "pack", "--emulator", "--name", "claw-direct", "--test-authority", OUT / "far/authority.der"], check=True, stdout=subprocess.DEVNULL)
+    if "direct-broken" in parts: subprocess.run([LAB / "build", "pack", "--emulator", "--name", "claw-broken", "--test-authority", OUT / "far/authority.der", "--broken"], check=True, stdout=subprocess.DEVNULL)
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as all: bad = sum(all.map(lambda p: subprocess.run([sys.executable, "-B", __file__, "--one", p]).returncode, parts))
+    print(f"{bad} BAD" if bad else "all good, in the emulator"); sys.exit(bool(bad))

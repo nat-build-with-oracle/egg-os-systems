@@ -1,0 +1,850 @@
+What a Raspberry Pi 3 Model A+ needs: its USB socket hangs at another controller (DWHCI) than those of a Raspberry Pi 4 (xHCI).
+
+- USB sound on a Raspberry Pi 3, and a microphone there, too. At a hub with high speed it would need split transactions, which this driver
+  cannot do for sound that comes in: with usbspeed=full nothing needs them. A program can ask for that, without a file cmdline.txt.
+- USB: a device that is pulled out takes its open requests along. Each of them ends with an error now. Before, they were deleted, and who waited for
+  one waited for ever; the channels of all other devices were stopped, too, and one of the removed device could go on with deleted memory.
+- USB: when the only device at the socket is gone, or the controller switches the socket off after a disturbance, there are no frames any more, so
+  nothing that waited for one ever happened. The device is noticed as a new one, also when it was plugged in again very fast.
+- USB: a device that says "not yet" for ever to a control request gets 5 seconds, not all the time there is.
+- USB: more than eight things to do in one frame, or more than sixteen open requests, stopped the system.
+- USB: an empty packet of a microphone counted as a full one. When sound could not go on, the stream never became idle.
+- USB: the reset of the socket waits without keeping core 0 busy. That was half a second, three times.
+- SD card: a card that is pulled out while the Pi reads or writes sends no interrupt any more, and the driver waited for it for ever, with core 0.
+  Now the request ends with an error, 1 second after the last sign of a card that is read, and 3 seconds after that of one that is written.
+- Interrupts: each core of a Raspberry Pi 3 looked into the register of core 0. When another core was called while the timer of core 0 was due, both
+  did its work, and the clock got a tick too many.
+- Interrupts: the virtual timer of a core may wake it up on a Raspberry Pi 3 as well.
+
+diff --git a/addon/SDCard/emmc.cpp b/addon/SDCard/emmc.cpp
+index 2e921a5..4bf02e3 100644
+--- a/addon/SDCard/emmc.cpp
++++ b/addon/SDCard/emmc.cpp
+@@ -1631,7 +1631,7 @@ int CEMMCDevice::CardReset (void)
+ #ifdef EMMC_DEBUG2
+ 	LogWrite (LogDebug, "setting clock rate");
+ #endif
+-	m_Host.SetClock (SD_CLOCK_ID);
++	m_Host.Restart (SD_CLOCK_ID);
+ 
+ #endif	// #ifndef USE_SDHOST
+ 
+diff --git a/addon/SDCard/mmchost.cpp b/addon/SDCard/mmchost.cpp
+index 1670084..81a3572 100644
+--- a/addon/SDCard/mmchost.cpp
++++ b/addon/SDCard/mmchost.cpp
+@@ -111,6 +111,8 @@ void CMMCHost::RequestSync (mmc_request *pRequest)
+ 
+ 	do
+ 	{
++		CheckTimeout ();
++
+ 		DataMemBarrier ();
+ 	}
+ 	while (!pRequest->done);
+diff --git a/addon/SDCard/mmchost.h b/addon/SDCard/mmchost.h
+index e66e495..69f0f67 100644
+--- a/addon/SDCard/mmchost.h
++++ b/addon/SDCard/mmchost.h
+@@ -41,6 +41,8 @@ public:
+ protected:
+ 	virtual void SetIOS (mmc_ios *pIOS) = 0;
+ 	virtual void Request (mmc_request *pRequest) = 0;
++	/// \brief Called again and again while a request is under way, ends it with an error when the card gives no sign any more
++	virtual void CheckTimeout (void) = 0;
+ 	virtual void Reset (void) = 0;
+ 
+ 	static void sg_miter_start (sg_mapping_iter *sg_miter, void *sg, unsigned sg_len,
+diff --git a/addon/SDCard/sdhost.cpp b/addon/SDCard/sdhost.cpp
+index 7d83dde..96f7ee2 100644
+--- a/addon/SDCard/sdhost.cpp
++++ b/addon/SDCard/sdhost.cpp
+@@ -229,6 +229,25 @@ void CSDHOSTDevice::Reset (void)
+ 	PeripheralExit ();
+ }
+ 
++void CSDHOSTDevice::Restart (unsigned nClockHz)
++{
++	// The controller may still be in the middle of something
++	Reset ();
++
++	// A card that was pulled out while it was read leaves its last words here. If they stay, the first
++	// words of the next card are wrong, or there is no room for them, and no interrupt comes
++	PeripheralEntry ();
++	for (unsigned i = 0; i < 2*SDDATA_FIFO_WORDS && ((read (SDEDM) >> 4) & 0x1F) != 0; i++)
++	{
++		read (SDDATA);
++	}
++	PeripheralExit ();
++
++	// A card that has just been put in uses one data line only
++	SetClock (nClockHz);
++	SetBusWidth (1);
++}
++
+ void CSDHOSTDevice::SetIOS (mmc_ios *pIOS)
+ {
+ 	PeripheralEntry ();
+@@ -244,11 +263,52 @@ void CSDHOSTDevice::Request (mmc_request *pRequest)
+ 	PeripheralEntry ();
+ 
+ 	assert (pRequest != 0);
++	m_nLastSign = m_pTimer->GetClockTicks ();
+ 	request (GetMMCHost (), pRequest);
+ 
+ 	PeripheralExit ();
+ }
+ 
++// In Linux a timer does this (bcm2835_sdhost_timeout). A card that is pulled out, or stops in the middle of its work, sends no interrupt any more,
++// and whoever waits for one waits for ever.
++void CSDHOSTDevice::CheckTimeout (void)
++{
++	/* Nearly always: without the lock, so that interrupts are not kept waiting */
++	if (m_pTimer->GetClockTicks () - m_nLastSign < CLOCKHZ)
++		return;
++
++	PeripheralEntry ();
++
++	m_SpinLock.Acquire ();
++
++	if (host->mrq) {
++		mmc_data *data = host->mrq->data;
++		unsigned seconds = data && (data->flags & MMC_DATA_WRITE) ? 3 : 1;	// a write is allowed 3 in Linux, too
++
++		if (m_pTimer->GetClockTicks () - m_nLastSign >= seconds * CLOCKHZ) {
++			pr_err("%s: timeout waiting for hardware interrupt",
++			       mmc_hostname(host->mmc));
++
++			/* The end of the request may need a command, which gets as much time again */
++			m_nLastSign = m_pTimer->GetClockTicks ();
++
++			if (host->data && !host->cmd) {
++				host->data->error = -ETIMEDOUT;
++				finish_data();
++			} else {
++				if (host->data)
++					host->data->error = -ETIMEDOUT;
++				(host->cmd ? host->cmd : host->mrq->cmd)->error = -ETIMEDOUT;
++				tasklet_schedule(&host->finish_tasklet);
++			}
++		}
++	}
++
++	m_SpinLock.Release ();
++
++	PeripheralExit ();
++}
++
+ int CSDHOSTDevice::set_sdhost_clock (u32 msg[3])
+ {
+ 	struct
+@@ -1122,6 +1182,8 @@ void CSDHOSTDevice::irq_handler (void)
+ {
+ 	m_SpinLock.Acquire ();
+ 
++	m_nLastSign = m_pTimer->GetClockTicks ();
++
+ 	u32 intmask = read(SDHSTS);
+ 
+ 	write(  SDHSTS_BUSY_IRPT | SDHSTS_BLOCK_IRPT
+diff --git a/addon/SDCard/sdhost.h b/addon/SDCard/sdhost.h
+index 7959138..27e69c9 100644
+--- a/addon/SDCard/sdhost.h
++++ b/addon/SDCard/sdhost.h
+@@ -101,8 +101,11 @@ public:
+ 	boolean Initialize (void);
+ 
+ 	void Reset (void);
++	/// \brief For a card that is set up from its start, which may be another one than before
++	void Restart (unsigned nClockHz);
+ 	void SetIOS (mmc_ios *pIOS);
+ 	void Request (mmc_request *pRequest);
++	void CheckTimeout (void);
+ 
+ private:
+ 	int set_sdhost_clock (u32 msg[3]);
+@@ -158,6 +161,8 @@ private:
+ 	bcm2835_host *const host = &m_Host;
+ 
+ 	CSpinLock m_SpinLock;
++
++	volatile unsigned m_nLastSign;		// clock ticks at the last interrupt, or when the request began
+ };
+ 
+ #endif
+diff --git a/include/circle/koptions.h b/include/circle/koptions.h
+index d5091cb..0083783 100644
+--- a/include/circle/koptions.h
++++ b/include/circle/koptions.h
+@@ -41,6 +41,7 @@ public:
+ 
+ 	unsigned GetUSBPowerDelay (void) const;
+ 	boolean GetUSBFullSpeed (void) const;
++	void SetUSBFullSpeed (void);			// before the USB controller is initialized
+ 	unsigned GetUSBBoost (void) const;		// bit mask of the following values:
+ #define USB_MIDI_BOOST_NONE			0	// default
+ #define USB_MIDI_BOOST_NO_DELAY_ON_IDLE		1	// do not delay to relax bus (same as "true")
+diff --git a/include/circle/usb/dwhcidevice.h b/include/circle/usb/dwhcidevice.h
+index 33b15c7..c4f25e3 100644
+--- a/include/circle/usb/dwhcidevice.h
++++ b/include/circle/usb/dwhcidevice.h
+@@ -39,6 +39,8 @@
+ 
+ #define DWHCI_WAIT_BLOCKS	DWHCI_MAX_CHANNELS
+ 
++#define DWHCI_MAX_REQUESTS	64		// may wait at the same time, each endpoint of each device has one
++
+ class CDWHCIDevice : public CUSBHostController
+ {
+ public:
+@@ -62,10 +64,18 @@ private:
+ 	TUSBSpeed GetPortSpeed (void);
+ 	boolean OvercurrentDetected (void);
+ 	void DisableRootPort (boolean bPowerOff = TRUE);
++	boolean IsRootPortEnabled (void) const		{ return m_bRootPortEnabled; }
+ 	friend class CDWHCIRootPort;
+ 
+ 	void BeginRecoveryBackoff (void);
++#ifndef USE_USB_SOF_INTR
+ 	void AbortActiveChannels (void);
++#else
++	// ends the requests of this device or this one request (0 for all) with USBErrorAborted
++	void AbortRequests (CUSBDevice *pUSBDevice = 0, CUSBRequest *pURB = 0);
++	CDWHCITransferStageData *StopChannel (unsigned nChannel);
++#endif
++	void RootPortLost (void);			// it was switched off, not by us
+ 
+ 	void ResetRecoveryState (void)			// called on genuine unplug
+ 	{
+diff --git a/include/circle/usb/dwhcixactqueue.h b/include/circle/usb/dwhcixactqueue.h
+index 9cdd35e..d1c955a 100644
+--- a/include/circle/usb/dwhcixactqueue.h
++++ b/include/circle/usb/dwhcixactqueue.h
+@@ -29,6 +29,7 @@
+ #ifdef USE_USB_SOF_INTR
+ 
+ class CUSBDevice;
++class CUSBRequest;
+ 
+ class CDWHCITransactionQueue		// Queues coming USB transactions (FIFO)
+ {
+@@ -40,8 +41,8 @@ public:
+ 	// remove all entries
+ 	void Flush (void);
+ 
+-	// remove entries for device
+-	void FlushDevice (CUSBDevice *pUSBDevice);
++	// remove the first entry of this device and this request (0 for any), returns 0 if there is none
++	CDWHCITransferStageData *Remove (CUSBDevice *pUSBDevice, CUSBRequest *pURB);
+ 
+ 	// enqueue transaction to be processed at usFrameNumber
+ 	void Enqueue (CDWHCITransferStageData *pStageData, u16 usFrameNumber);
+diff --git a/include/circle/usb/usbdevice.h b/include/circle/usb/usbdevice.h
+index 9bd6aa3..e0e1906 100644
+--- a/include/circle/usb/usbdevice.h
++++ b/include/circle/usb/usbdevice.h
+@@ -71,6 +71,10 @@ public:
+ 	CUSBHostController *GetHost (void) const;
+ 	
+ 	boolean HasDeviceDescriptor (void) const	{ return m_pDeviceDesc != 0; }	// has it answered?
++
++	void SetRemoved (void)				{ m_bRemoved = TRUE; }		// takes no requests any more
++	boolean IsRemoved (void) const			{ return m_bRemoved; }
++
+ 	const TUSBDeviceDescriptor *GetDeviceDescriptor (void) const;
+ 	const TUSBConfigurationDescriptor *GetConfigurationDescriptor (void) const; // default config
+ 
+@@ -126,6 +130,8 @@ private:
+ 
+ 	CUSBFunction *m_pFunction[USBDEV_MAX_FUNCTIONS];
+ 
++	volatile boolean m_bRemoved;
++
+ #if RASPPI >= 4
+ 	unsigned m_nRootHubPortID;
+ 	u32	 m_nRouteString;
+diff --git a/lib/interrupt.cpp b/lib/interrupt.cpp
+index 514580b..666561e 100644
+--- a/lib/interrupt.cpp
++++ b/lib/interrupt.cpp
+@@ -305,8 +305,15 @@ void CInterruptSystem::InterruptHandler (void)
+ 	assert (s_pThis != 0);
+ 
+ #if RASPPI >= 2
+-	u32 nLocalPending = read32 (ARM_LOCAL_IRQ_PENDING0);
+-	assert (!(nLocalPending & ~(1 << 1 | 0xF << 4 | 1 << 8)));
++#ifdef ARM_ALLOW_MULTI_CORE
++	unsigned nCore = CMultiCoreSupport::ThisCore ();
++#else
++	unsigned nCore = 0;
++#endif
++	// Each core has a register of its own: with the one of core 0, another core would do the work of its timer
++	// once more. Bit 3 is the virtual timer, which may wake up a core, and needs nothing else.
++	u32 nLocalPending = read32 (ARM_LOCAL_IRQ_PENDING0 + 4 * nCore);
++	assert (!(nLocalPending & ~(1 << 1 | 1 << 3 | 0xF << 4 | 1 << 8)));
+ 	if (nLocalPending & (1 << 1))		// the only implemented local IRQ so far
+ 	{
+ 		s_pThis->CallIRQHandler (ARM_IRQLOCAL0_CNTPNS);
+@@ -320,6 +327,13 @@ void CInterruptSystem::InterruptHandler (void)
+ 	{
+ 		return;
+ 	}
++
++#if RASPPI >= 2
++	if (nCore != 0)			// the interrupts of the peripherals go to core 0
++	{
++		return;
++	}
++#endif
+ #endif
+ 
+ 	PeripheralEntry ();
+diff --git a/lib/koptions.cpp b/lib/koptions.cpp
+index b09f782..e39d89d 100644
+--- a/lib/koptions.cpp
++++ b/lib/koptions.cpp
+@@ -270,6 +270,11 @@ boolean CKernelOptions::GetUSBFullSpeed (void) const
+ 	return m_bUSBFullSpeed;
+ }
+ 
++void CKernelOptions::SetUSBFullSpeed (void)
++{
++	m_bUSBFullSpeed = TRUE;
++}
++
+ unsigned CKernelOptions::GetUSBBoost (void) const
+ {
+ 	return m_nUSBBoost;
+diff --git a/lib/sound/Makefile b/lib/sound/Makefile
+index 775835e..10daa24 100644
+--- a/lib/sound/Makefile
++++ b/lib/sound/Makefile
+@@ -34,7 +34,7 @@ else
+ OBJS	+= i2ssoundbasedevice-rp1.o pwmsoundbasedevice-rp1.o
+ endif
+ 
+-ifneq ($(filter 4 5,$(RASPPI)),)
++ifneq ($(filter 3 4 5,$(RASPPI)),)
+ OBJS	+= usbsoundbasedevice.o usbsoundcontroller.o
+ endif
+ 
+diff --git a/lib/sound/usbsoundbasedevice.cpp b/lib/sound/usbsoundbasedevice.cpp
+index 7439f5c..b1b6764 100644
+--- a/lib/sound/usbsoundbasedevice.cpp
++++ b/lib/sound/usbsoundbasedevice.cpp
+@@ -446,7 +446,8 @@ void CUSBSoundBaseDevice::TXCompletionRoutine (unsigned nBytesTransferred)
+ 	{
+ 		LOGWARN ("Cannot send chunk");
+ 
+-		m_State = StateCanceled;
++		// if nothing is on its way any more, nobody will come here again
++		m_State = AtomicGet (&m_nOutstanding) ? StateCanceled : StateIdle;
+ 	}
+ }
+ 
+@@ -529,7 +530,8 @@ void CUSBSoundBaseDevice::RXCompletionRoutine (unsigned nBytesTransferred)
+ 	{
+ 		LOGWARN ("Cannot receive chunk");
+ 
+-		m_State = StateCanceled;
++		// if nothing is on its way any more, nobody will come here again
++		m_State = AtomicGet (&m_nOutstanding) ? StateCanceled : StateIdle;
+ 	}
+ }
+ 
+diff --git a/lib/usb/Makefile b/lib/usb/Makefile
+index 36fe850..9996be3 100644
+--- a/lib/usb/Makefile
++++ b/lib/usb/Makefile
+@@ -40,7 +40,11 @@ OBJS	+= dwhcidevice.o dwhciframeschednper.o dwhciframeschednsplit.o dwhciframesc
+ else
+ OBJS	+= xhcicommandmanager.o xhcidevice.o xhciendpoint.o xhcieventmanager.o xhcimmiospace.o \
+ 	   xhciring.o xhciroothub.o xhcirootport.o xhcisharedmemallocator.o xhcislotmanager.o \
+-	   xhciusbdevice.o usbaudiocontrol.o usbaudiostreaming.o usbaudiofunctopology.o
++	   xhciusbdevice.o
++endif
++
++ifneq ($(filter 3 4 5,$(RASPPI)),)
++OBJS	+= usbaudiocontrol.o usbaudiostreaming.o usbaudiofunctopology.o
+ endif
+ 
+ ifeq ($(strip $(RASPPI)),5)
+diff --git a/lib/usb/dwhcidevice.cpp b/lib/usb/dwhcidevice.cpp
+index 66033b4..d42cb8f 100644
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -76,7 +76,7 @@ CDWHCIDevice::CDWHCIDevice (CInterruptSystem *pInterruptSystem, CTimer *pTimer,
+ 	m_nChannelAllocated (0),
+ 	m_ChannelSpinLock (MAX_TARGET_LEVEL),
+ #ifdef USE_USB_SOF_INTR
+-	m_TransactionQueue (DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL),
++	m_TransactionQueue (DWHCI_MAX_REQUESTS, MAX_TARGET_LEVEL),
+ #endif
+ 	m_IntMaskSpinLock (MAX_TARGET_LEVEL),
+ 	m_nWaitBlockAllocated (0),
+@@ -144,12 +144,12 @@ boolean CDWHCIDevice::Initialize (boolean bScanDevices)
+ #endif
+ 
+ 	// init class-specific allocators in USB library
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CUSBRequest, DWHCI_MAX_CHANNELS*2, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCITransferStageData, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNonPeriodic, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerPeriodic, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNoSplit, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerIsochronous, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CUSBRequest, DWHCI_MAX_REQUESTS*2, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCITransferStageData, DWHCI_MAX_REQUESTS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNonPeriodic, DWHCI_MAX_REQUESTS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerPeriodic, DWHCI_MAX_REQUESTS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNoSplit, DWHCI_MAX_REQUESTS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerIsochronous, DWHCI_MAX_REQUESTS, MAX_TARGET_LEVEL);
+ 
+ 	PeripheralEntry ();
+ 
+@@ -219,7 +219,11 @@ void CDWHCIDevice::ReScanDevices (void)
+ 		{
+ 			m_bRootPortEnabled = TRUE;
+ 
+-			if (m_RootPort.Initialize ())
++			// The device may be gone again already. No interrupt tells that any more, and without
++			// frames its requests would wait for ever.
++			CDWHCIRegister HostPort (DWHCI_HOST_PORT);
++			if (   (HostPort.Read () & DWHCI_HOST_PORT_ENABLE)
++			    && m_RootPort.Initialize ())
+ 			{
+ 				if (m_nRecoveryAttempts > 0)
+ 				{
+@@ -386,12 +390,103 @@ boolean CDWHCIDevice::SubmitAsyncRequest (CUSBRequest *pURB, unsigned nTimeoutMs
+ 
+ void CDWHCIDevice::CancelDeviceTransactions (CUSBDevice *pUSBDevice)
+ {
++	assert (pUSBDevice != 0);
++	pUSBDevice->SetRemoved ();		// an ended request is often followed by a new one
++
+ #ifdef USE_USB_SOF_INTR
+-	m_TransactionQueue.FlushDevice (pUSBDevice);
+-#endif
++	AbortRequests (pUSBDevice);
++#else
+ 	AbortActiveChannels ();
++#endif
++}
++
++void CDWHCIDevice::RootPortLost (void)
++{
++	m_bRootPortEnabled = FALSE;
++
++#ifdef USE_USB_SOF_INTR
++	AbortRequests ();			// there are no frames any more, which would start them
++#endif
++}
++
++#ifdef USE_USB_SOF_INTR
++
++void CDWHCIDevice::AbortRequests (CUSBDevice *pUSBDevice, CUSBRequest *pURB)
++{
++	while (TRUE)
++	{
++		EnterCritical (MAX_TARGET_LEVEL);
++
++		CDWHCITransferStageData *pStageData = m_TransactionQueue.Remove (pUSBDevice, pURB);
++
++		for (unsigned nChannel = 0; pStageData == 0 && nChannel < m_nChannels; nChannel++)
++		{
++			CDWHCITransferStageData *pActive = m_pStageData[nChannel];
++			if (   pActive != 0
++			    && (pUSBDevice == 0 || pActive->GetDevice () == pUSBDevice)
++			    && (pURB == 0 || pActive->GetURB () == pURB))
++			{
++				pStageData = StopChannel (nChannel);
++			}
++		}
++
++		LeaveCritical ();
++
++		if (pStageData == 0)
++		{
++			break;
++		}
++
++		// Somebody waits for this request, or has to give it back
++		CUSBRequest *pAborted = pStageData->GetURB ();
++		assert (pAborted != 0);
++
++		delete pStageData;
++
++		pAborted->SetStatus (0);
++		pAborted->SetUSBError (USBErrorAborted);
++
++		CompleteRequest (pAborted);
++	}
++
++#ifdef USE_USB_FIQ
++	m_MPHI.TriggerIRQ ();
++#endif
++}
++
++CDWHCITransferStageData *CDWHCIDevice::StopChannel (unsigned nChannel)
++{
++	CDWHCIRegister ChanInterruptMask (DWHCI_HOST_CHAN_INT_MASK (nChannel), 0);
++	ChanInterruptMask.Write ();
++	DisableChannelInterrupt (nChannel);
++
++	CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
++	Character.Read ();
++	if (Character.IsSet (DWHCI_HOST_CHAN_CHARACTER_ENABLE))
++	{
++		Character.Or (DWHCI_HOST_CHAN_CHARACTER_ENABLE | DWHCI_HOST_CHAN_CHARACTER_DISABLE);
++		Character.Write ();
++
++		// It ends its transaction first. StartTransaction() takes care of a channel, which needs longer
++		for (unsigned i = 0; i < 200 && (Character.Read () & DWHCI_HOST_CHAN_CHARACTER_ENABLE); i++)
++		{
++			m_pTimer->usDelay (1);
++		}
++	}
++
++	CDWHCIRegister ChanInterrupt (DWHCI_HOST_CHAN_INT (nChannel));
++	ChanInterrupt.SetAll ();
++	ChanInterrupt.Write ();
++
++	CDWHCITransferStageData *pStageData = m_pStageData[nChannel];
++	m_pStageData[nChannel] = 0;
++	FreeChannel (nChannel);
++
++	return pStageData;
+ }
+ 
++#else
++
+ void CDWHCIDevice::AbortActiveChannels (void)
+ {
+ 	// Force-disable any channel which is still actively transferring for a
+@@ -425,6 +520,8 @@ void CDWHCIDevice::AbortActiveChannels (void)
+ 	}
+ }
+ 
++#endif
++
+ boolean CDWHCIDevice::DeviceConnected (void)
+ {
+ 	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
+@@ -488,7 +585,7 @@ void CDWHCIDevice::DisableRootPort (boolean bPowerOff)
+ 	HostPort.Write ();
+ 
+ #ifdef USE_USB_SOF_INTR
+-	m_TransactionQueue.Flush ();
++	AbortRequests ();
+ #endif
+ }
+ 
+@@ -634,14 +731,14 @@ boolean CDWHCIDevice::EnableRootPort (void)
+ 		return FALSE;
+ 	}
+ 	
+-	m_pTimer->MsDelay (100);	// see USB 2.0 spec
++	MsDelay (100);			// see USB 2.0 spec. Others may go on meanwhile
+ 
+ 	HostPort.Read ();
+ 	HostPort.And (~DWHCI_HOST_PORT_DEFAULT_MASK);
+ 	HostPort.Or (DWHCI_HOST_PORT_RESET);
+ 	HostPort.Write ();
+ 	
+-	m_pTimer->MsDelay (50);		// see USB 2.0 spec (tDRSTR)
++	MsDelay (50);			// see USB 2.0 spec (tDRSTR)
+ 
+ 	HostPort.Read ();
+ 	HostPort.And (~DWHCI_HOST_PORT_DEFAULT_MASK);
+@@ -649,7 +746,7 @@ boolean CDWHCIDevice::EnableRootPort (void)
+ 	HostPort.Write ();
+ 
+ 	// normally 10ms, seems to be too short for some devices
+-	m_pTimer->MsDelay (20);		// see USB 2.0 spec (tRSTRCY)
++	MsDelay (20);			// see USB 2.0 spec (tRSTRCY)
+ 
+ 	if (CKernelOptions::Get ()->GetUSBFullSpeed ())
+ 	{
+@@ -826,8 +923,25 @@ boolean CDWHCIDevice::TransferStage (CUSBRequest *pURB, boolean bIn, boolean bSt
+ 		return FALSE;
+ 	}
+ 
++#ifdef USE_USB_SOF_INTR
++	unsigned nStartTicks = m_pTimer->GetTicks ();
++#endif
++
+ 	while (m_bWaiting[nWaitBlock])
+ 	{
++#ifdef USE_USB_SOF_INTR
++		// A device may say "not yet" for ever, and meanwhile nothing else that is plugged in gets noticed.
++		// A control transfer has to end within 5 seconds (USB 2.0, 9.2.6.1).
++		if (   pURB->GetEndpoint ()->GetType () == EndpointTypeControl
++		    && m_pTimer->GetTicks () - nStartTicks > 5*HZ)
++		{
++			LOGWARN ("A device does not answer");
++			nStartTicks = m_pTimer->GetTicks ();
++
++			AbortRequests (0, pURB);
++		}
++#endif
++
+ #ifdef NO_BUSY_WAIT
+ 		CScheduler::Get ()->Yield ();
+ #endif
+@@ -911,7 +1025,27 @@ boolean CDWHCIDevice::TransferStageAsync (CUSBRequest *pURB, boolean bIn, boolea
+ 	}
+ 	else
+ 	{
+-		QueueTransaction (pStageData);
++		// The queue goes on with the next frame, and there is none without a device. No interrupt, which
++		// tells that the device is gone, and empties the queue, may come between the question and the entry.
++		EnterCritical (MAX_TARGET_LEVEL);
++
++		boolean bOK = m_bRootPortEnabled && !pStageData->GetDevice ()->IsRemoved ();
++		if (bOK)
++		{
++			QueueTransaction (pStageData);
++		}
++
++		LeaveCritical ();
++
++		if (!bOK)
++		{
++			delete pStageData;
++
++			pURB->SetStatus (0);
++			pURB->SetUSBError (USBErrorAborted);
++
++			return FALSE;
++		}
+ 	}
+ #endif
+ 	
+@@ -1139,7 +1273,10 @@ void CDWHCIDevice::ChannelInterruptHandler (unsigned nChannel)
+ 	}
+ 
+ 	CDWHCITransferStageData *pStageData = m_pStageData[nChannel];
+-	assert (pStageData != 0);
++	if (pStageData == 0)		// its request was ended meanwhile
++	{
++		return;
++	}
+ 	CUSBRequest *pURB = pStageData->GetURB ();
+ 	assert (pURB != 0);
+ 
+@@ -1502,15 +1639,9 @@ void CDWHCIDevice::SOFInterruptHandler (void)
+ #endif
+ 
+ 		unsigned nChannel = AllocateChannel ();
+-		assert (nChannel < m_nChannels);	// too many parallel transactions otherwise
+-
+ 		if (nChannel >= m_nChannels)
+ 		{
+-			// No free channel this SOF. The assert() above is
+-			// compiled out in release builds, so nChannel (== m_nChannels,
+-			// out of range) was used as an array index anyway - silent
+-			// out-of-bounds write into m_pStageData[]. Re-queue for the
+-			// next frame instead.
++			// More things to do in this frame than channels: the rest comes in the next one
+ 			QueueTransaction (pStageData);
+ 
+ 			break;
+@@ -1586,6 +1717,19 @@ void CDWHCIDevice::InterruptHandler (void)
+ #endif
+ 			}
+ 
++			// The controller switches the port off when the device is gone, but also after a
++			// disturbance, and does not tell the difference. Then it has to be set up again.
++			if (   m_bRootPortEnabled
++			    && !(HostPort.Get () & DWHCI_HOST_PORT_ENABLE))
++			{
++				RootPortLost ();
++#ifndef USE_USB_FIQ
++				PortStatusChanged (&m_RootPort);
++#else
++				AtomicSet (&m_nPortStatusChanged, 1);
++#endif
++			}
++
+ 			HostPort.And (~DWHCI_HOST_PORT_ENABLE);
+ 			HostPort.Or (  DWHCI_HOST_PORT_CONNECT_CHANGED
+ 				     | DWHCI_HOST_PORT_ENABLE_CHANGED
+@@ -1597,6 +1741,11 @@ void CDWHCIDevice::InterruptHandler (void)
+ 		{
+ 			//LOGDBG ("Disconnect interrupt");
+ 
++			if (m_bRootPortEnabled)
++			{
++				RootPortLost ();
++			}
++
+ #ifndef USE_USB_FIQ
+ 			PortStatusChanged (&m_RootPort);
+ #else
+@@ -1806,7 +1955,7 @@ boolean CDWHCIDevice::WaitForBit (CDWHCIRegister *pRegister,
+ 	while ((pRegister->Read () & nMask) ? !bWaitUntilSet : bWaitUntilSet)
+ 	{
+ 		assert (m_pTimer != 0);
+-		m_pTimer->MsDelay (1);
++		MsDelay (1);
+ 
+ 		if (--nMsTimeout == 0)
+ 		{
+diff --git a/lib/usb/dwhcirootport.cpp b/lib/usb/dwhcirootport.cpp
+index a8e9cc1..fac1f67 100644
+--- a/lib/usb/dwhcirootport.cpp
++++ b/lib/usb/dwhcirootport.cpp
+@@ -126,18 +126,18 @@ void CDWHCIRootPort::HandlePortStatusChange (void)
+ {
+ 	assert (m_pHost != 0);
+ 
+-	if (m_pHost->DeviceConnected ())
++	// If the port was switched off since the device was set up, it does not know its address any more. Or
++	// it was pulled out and plugged in again, before we came here, and may be another one.
++	if (   m_pDevice != 0
++	    && (   !m_pHost->DeviceConnected ()
++	        || !m_pHost->IsRootPortEnabled ()))
+ 	{
+-		if (m_pDevice == 0)
+-		{
+-			m_pHost->ReScanDevices ();
+-		}
++		RemoveDevice ();
+ 	}
+-	else
++
++	if (   m_pDevice == 0
++	    && m_pHost->DeviceConnected ())
+ 	{
+-		if (m_pDevice != 0)
+-		{
+-			RemoveDevice ();
+-		}
++		m_pHost->ReScanDevices ();
+ 	}
+ }
+diff --git a/lib/usb/dwhcixactqueue.cpp b/lib/usb/dwhcixactqueue.cpp
+index ab2b37e..8264c4e 100644
+--- a/lib/usb/dwhcixactqueue.cpp
++++ b/lib/usb/dwhcixactqueue.cpp
+@@ -98,42 +98,38 @@ void CDWHCITransactionQueue::Flush (void)
+ 	m_SpinLock.Release ();
+ }
+ 
+-void CDWHCITransactionQueue::FlushDevice (CUSBDevice *pUSBDevice)
++CDWHCITransferStageData *CDWHCITransactionQueue::Remove (CUSBDevice *pUSBDevice, CUSBRequest *pURB)
+ {
+-	assert (pUSBDevice != 0);
++	CDWHCITransferStageData *pStageData = 0;
+ 
+ 	m_SpinLock.Acquire ();
+ 
+-	TPtrListElement *pElement = m_List.GetFirst ();
+-	while (pElement != 0)
++	for (TPtrListElement *pElement = m_List.GetFirst (); pElement != 0; pElement = m_List.GetNext (pElement))
+ 	{
+ 		TQueueEntry *pEntry = (TQueueEntry *) m_List.GetPtr (pElement);
+ 		assert (pEntry != 0);
+ 		assert (pEntry->nMagic == XACT_QUEUE_MAGIC);
+ 
+-		TPtrListElement *pNextElement = m_List.GetNext (pElement);
+-
+ 		assert (pEntry->pStageData != 0);
+-		if (pEntry->pStageData->GetDevice () == pUSBDevice)
++		if (   (pUSBDevice == 0 || pEntry->pStageData->GetDevice () == pUSBDevice)
++		    && (pURB == 0 || pEntry->pStageData->GetURB () == pURB))
+ 		{
+-			m_List.Remove (pElement);
+-
+-			assert (pEntry->pStageData != 0);
+-			CUSBRequest *pURB = pEntry->pStageData->GetURB ();
+-			delete pURB;
++			pStageData = pEntry->pStageData;
+ 
+-			delete pEntry->pStageData;
++			m_List.Remove (pElement);
+ 
+ #ifndef NDEBUG
+ 			pEntry->nMagic = 0;
+ #endif
+ 			delete pEntry;
+-		}
+ 
+-		pElement = pNextElement;
++			break;
++		}
+ 	}
+ 
+ 	m_SpinLock.Release ();
++
++	return pStageData;
+ }
+ 
+ void CDWHCITransactionQueue::Enqueue (CDWHCITransferStageData *pStageData, u16 usFrameNumber)
+diff --git a/lib/usb/dwhcixferstagedata.cpp b/lib/usb/dwhcixferstagedata.cpp
+index d5d2544..d0d9f09 100644
+--- a/lib/usb/dwhcixferstagedata.cpp
++++ b/lib/usb/dwhcixferstagedata.cpp
+@@ -239,7 +239,8 @@ void CDWHCITransferStageData::TransactionComplete (u32 nStatus, u32 nPacketsLeft
+ 		{
+ 			nBytesTransfered = m_nMaxPacketSize * nPacketsTransfered;
+ 		}
+-		else if (IsIsochronous ())
++		else if (   IsIsochronous ()
++			 && !m_bIn)		// a microphone may really send an empty packet
+ 		{
+ 			nBytesTransfered = m_nBytesPerTransaction * nPacketsTransfered;
+ 		}
+diff --git a/lib/usb/usbaudiostreaming.cpp b/lib/usb/usbaudiostreaming.cpp
+index 27d211e..533b137 100644
+--- a/lib/usb/usbaudiostreaming.cpp
++++ b/lib/usb/usbaudiostreaming.cpp
+@@ -290,9 +290,10 @@ boolean CUSBAudioStreamingDevice::Configure (void)
+ 	m_bIsOutput = (pEndpointDesc->bEndpointAddress & 0x80) == 0x00;
+ 
+ #if RASPPI <= 3
+-	if (!m_bIsOutput)
++	if (   !m_bIsOutput
++	    && GetDevice ()->IsSplit ())
+ 	{
+-		LOGWARN ("USB audio input is not supported");
++		LOGWARN ("USB audio input is not supported behind a high-speed hub (see usbspeed=full)");
+ 
+ 		return FALSE;
+ 	}
+diff --git a/lib/usb/usbdevice.cpp b/lib/usb/usbdevice.cpp
+index 1232a72..bed8afd 100644
+--- a/lib/usb/usbdevice.cpp
++++ b/lib/usb/usbdevice.cpp
+@@ -49,7 +49,8 @@ CUSBDevice::CUSBDevice (CUSBHostController *pHost, TUSBSpeed Speed, CUSBHCIRootP
+ 	m_pTTHubDevice (0),
+ 	m_pDeviceDesc (0),
+ 	m_pConfigDesc (0),
+-	m_pConfigParser (0)
++	m_pConfigParser (0),
++	m_bRemoved (FALSE)
+ {
+ 	assert (m_pHost != 0);
+ 	assert (m_pRootPort != 0);
+@@ -80,7 +81,8 @@ CUSBDevice::CUSBDevice (CUSBHostController *pHost, TUSBSpeed Speed,
+ 	m_pEndpoint0 (0),
+ 	m_pDeviceDesc (0),
+ 	m_pConfigDesc (0),
+-	m_pConfigParser (0)
++	m_pConfigParser (0),
++	m_bRemoved (FALSE)
+ {
+ 	assert (m_pHost != 0);
+ 	assert (m_pHub != 0);
+diff --git a/lib/usb/usbdevicefactory.cpp b/lib/usb/usbdevicefactory.cpp
+index d2de4a7..4f9edb2 100644
+--- a/lib/usb/usbdevicefactory.cpp
++++ b/lib/usb/usbdevicefactory.cpp
+@@ -233,7 +233,7 @@ CUSBFunction *CUSBDeviceFactory::GetDevice (CUSBFunction *pParent, CString *pNam
+ 	}
+ #endif
+ #ifndef EXCLUDE_USB_AUDIO
+-#if RASPPI >= 4
++#if RASPPI >= 3
+ 	else if (   pName->Compare ("int1-1-0") == 0
+ 		 || pName->Compare ("int1-1-20") == 0)
+ 	{

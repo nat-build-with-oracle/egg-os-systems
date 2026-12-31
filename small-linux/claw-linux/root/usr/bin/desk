@@ -1,0 +1,15 @@
+#!/bin/sh
+# What stands on the monitor: herdr, with thClaws on the left and the look at the other computer on the right. If the terminal starts again, herdr is still there
+cd || exit 1
+[ -d .config ] || cp -r /usr/share/desk/. .
+if ! herdr pane list > /dev/null 2>&1; then
+  setsid herdr server > server.log 2>&1 &
+  n=0; until herdr pane list > /dev/null 2>&1 || [ $n = 150 ]; do n=$((n + 1)); usleep 200000; done
+fi
+case $(herdr pane list) in *'"pane_id"'*) ;; *)
+  herdr workspace create --label Pi --cwd /home/pi > /dev/null
+  herdr pane split w1:p1 --direction right --ratio 0.67 --no-focus > /dev/null
+  herdr pane rename w1:p1 thClaws > /dev/null; herdr pane rename w1:p2 look > /dev/null
+  herdr pane run w1:p1 'exec claw' > /dev/null; herdr pane run w1:p2 'exec look' > /dev/null ;;
+esac
+exec herdr

@@ -1,0 +1,300 @@
+Every wait for the Wi-Fi chip on the board has an end, and the others get their turn meanwhile. On a real Pi 3 A+ (29 December 2026) core 0 stood still while the
+chip started: no sound, no network, and 15 s later the watchdog began anew, again and again. Without the start of the chip the same system ran. Which of these waits
+it was nobody knows yet: the log now names the place, and the value that the chip gave last. The emulated chip always had its clock at once.
+The limits: 1 s for the clock, as in Linux (PMU_MAX_TRANSITION_DLY in drivers/net/wireless/broadcom/brcm80211/brcmfmac/sdio.c). For a reset of a core Linux takes
+0.3 ms on the way in, and 50 tries of 40 to 60 us on the way out (chip.c there), and goes on whatever comes. Here it is 100 ms, and then an error: the start of the
+chip tries again, from the third time on without its power before. A DMA channel gets 100 ms for its reset and 1 s for a transfer.
+A chip that calls all the time and has nothing to say, or only broken packets, takes no turn from the others any more.
+
+--- a/addon/wlan/emmc.c
++++ b/addon/wlan/emmc.c
+@@ -249,12 +249,15 @@
+ 		div++;
+ 	WR(Control1, clkdiv(div) |
+ 		DTO<<Datatoshift | Clkgendiv | Clken | Clkintlen);
+-	for(i = 0; i < 1000; i++){
+-		delay(1);
++	for(i = 0; i < 110; i++){		/* a second; after 10 ms the others get their turn */
++		if(i < 10)
++			delay(1);
++		else
++			tsleep(&emmc.r, return0, nil, 0);
+ 		if(r[Control1] & Clkstable)
+ 			break;
+ 	}
+-	if(i == 1000)
++	if(i == 110)
+ 		print("emmc: can't set clock to %ud\n", freq);
+ }
+ 
+@@ -431,9 +434,12 @@
+ 	}
+ 	WR(Cmdtm, c);
+ 	now = m->ticks;
+-	while(((i=r[Interrupt])&(Cmddone|Err)) == 0)
++	while(((i=r[Interrupt])&(Cmddone|Err)) == 0){
+ 		if(m->ticks-now > HZ)
+ 			break;
++		if(m->ticks-now > 1)		/* all goes well in less: else the other tasks have to go on */
++			sched();
++	}
+ 	if((i&(Cmddone|Err)) != Cmddone){
+ 		if((i&~(Err|Cardintr)) != Ctoerr)
+ 			print("emmc: cmd %x arg %x error intr %x stat %x\n", c, arg, i, r[Status]);
+@@ -589,8 +595,11 @@
+ 		}
+ 	if((r[Interrupt] & (Datadone|Err)) != Datadone)
+ 		dmacancel(DmaChanEmmc);		/* the error gets reported below */
+-	else if(dmawait(DmaChanEmmc) < 0)
++	else if(dmawait(DmaChanEmmc) < 0){
++		print("emmcio: the DMA did not end, %d bytes\n", len);
++		dmacancel(DmaChanEmmc);
+ 		error(Eio);
++	}
+ 	if(!write){
+ 		cachedinvse(dmabuf ? dmabuf : buf, len);
+ 		if(dmabuf)
+--- a/addon/wlan/ether4330.c
++++ b/addon/wlan/ether4330.c
+@@ -85,6 +85,8 @@
+ 	Framectl= 0x1000d,
+ 		Rfhalt		=	0x01,
+ 		Wfhalt		=	0x02,
++	Clockms		= 1000,		/* Linux: PMU_MAX_TRANSITION_DLY, brcmfmac/sdio.c */
++	Resetms		= 100,		/* Linux: 0.3 ms into a reset, 50 tries of 40 us out of it, brcmfmac/chip.c */
+ 	Clkcsr	= 0x1000e,
+ 		ForceALP	=	0x01,	/* active low-power clock */
+ 		ForceHT		= 	0x02,	/* high throughput clock */
+@@ -784,12 +786,45 @@
+ }
+ 
+ /*
++ * The chip has not done in time what was asked of it. Which place that was, and
++ * what it said last, has to be read by somebody who sees only the monitor.
++ */
++char ether4330_trouble[64];
++
++static void
++toolate(const char *place, ulong last)
++{
++	snprint(ether4330_trouble, sizeof ether4330_trouble, "%s, LAST VALUE %lx", place, last);
++	print("ether4330: too late: %s\n", ether4330_trouble);
++	error(Eio);
++}
++
++/*
++ * One more round of a wait: the others get their turn, unless it has only just
++ * begun. Not 0: the time is over.
++ */
++static int
++waited(int round, unsigned start, unsigned msecs)
++{
++	if(round < 20){
++		microdelay(10);
++		return 0;
++	}
++	sched();
++	return m->ticks-start > msecs*HZ/1000;
++}
++
++/*
+  * Configuration and control of chip cores via Silicon Backplane
+  */
+ 
+ static void
+ sbdisable(ulong regs, int pre, int ioctl)
+ {
++	unsigned start;
++	ulong r;
++	int i;
++
+ 	sbwindow(regs);
+ 	if((cfgreadl(Fn1, regs + Resetctrl) & 1) != 0){
+ 		cfgwritel(Fn1, regs + Ioctrl, 3|ioctl);
+@@ -800,8 +835,10 @@
+ 	cfgreadl(Fn1, regs + Ioctrl);
+ 	cfgwritel(Fn1, regs + Resetctrl, 1);
+ 	microdelay(10);
+-	while((cfgreadl(Fn1, regs + Resetctrl) & 1) == 0)
+-		;
++	start = m->ticks;
++	for(i = 0; ((r = cfgreadl(Fn1, regs + Resetctrl)) & 1) == 0; i++)
++		if(waited(i, start, Resetms))
++			toolate("CORE NOT IN RESET", r);
+ 	cfgwritel(Fn1, regs + Ioctrl, 3|ioctl);
+ 	cfgreadl(Fn1, regs + Ioctrl);
+ }
+@@ -809,13 +846,20 @@
+ static void
+ sbreset(ulong regs, int pre, int ioctl)
+ {
++	unsigned start;
++	ulong r;
++	int i;
++
+ 	sbdisable(regs, pre, ioctl);
+ 	sbwindow(regs);
+ 	if(SBDEBUG) print("sbreset %#p %#lx %#lx ->", regs,
+ 		cfgreadl(Fn1, regs+Ioctrl), cfgreadl(Fn1, regs+Resetctrl));
+-	while((cfgreadl(Fn1, regs + Resetctrl) & 1) != 0){
++	start = m->ticks;
++	for(i = 0; ((r = cfgreadl(Fn1, regs + Resetctrl)) & 1) != 0; i++){
+ 		cfgwritel(Fn1, regs + Resetctrl, 0);
+ 		microdelay(40);
++		if(waited(i, start, Resetms))
++			toolate("CORE STAYS IN RESET", r);
+ 	}
+ 	cfgwritel(Fn1, regs + Ioctrl, 1|ioctl);
+ 	cfgreadl(Fn1, regs + Ioctrl);
+@@ -943,7 +987,8 @@
+ sbinit(Ctlr *ctl)
+ {
+ 	ulong r;
+-	int chipid;
++	int chipid, i;
++	unsigned start;
+ 	char buf[16];
+ 
+ 	sbwindow(Enumbase);
+@@ -980,8 +1025,10 @@
+ 	microdelay(10);
+ 	if(SBDEBUG) print("chipclk: %x\n", cfgr(Clkcsr));
+ 	cfgw(Clkcsr, Nohwreq | ReqALP);
+-	while((cfgr(Clkcsr) & (HTavail|ALPavail)) == 0)
+-		microdelay(10);
++	start = m->ticks;
++	for(i = 0; ((r = cfgr(Clkcsr)) & (HTavail|ALPavail)) == 0; i++)
++		if(waited(i, start, Clockms))
++			toolate("NO CLOCK AT THE START", r);
+ 	cfgw(Clkcsr, Nohwreq | ForceALP);
+ 	microdelay(65);
+ 	if(SBDEBUG) print("chipclk: %x\n", cfgr(Clkcsr));
+@@ -1264,6 +1311,8 @@
+ {
+ 	uchar buf[4];
+ 	uint i, n;
++	unsigned start, round;
++	ulong r;
+ 
+ 	i = 0;
+ 	while(firmware[i].chipid != ctl->chipid ||
+@@ -1276,8 +1325,10 @@
+ 	}
+ 	ctl->regufile = firmware[i].regufile;
+ 	cfgw(Clkcsr, ReqALP);
+-	while((cfgr(Clkcsr) & ALPavail) == 0)
+-		microdelay(10);
++	start = m->ticks;
++	for(round = 0; ((r = cfgr(Clkcsr)) & ALPavail) == 0; round++)	/* i is the firmware */
++		if(waited(round, start, Clockms))
++			toolate("NO CLOCK FOR ITS PROGRAM", r);
+ 	memset(buf, 0, 4);
+ 	sbmem(1, buf, 4, ctl->rambase + ctl->socramsize - 4);
+ 	if(FWDEBUG) print("firmware load...");
+@@ -1322,18 +1373,32 @@
+ intwait(Ctlr *ctlr, int wait)
+ {
+ 	ulong ints, mbox;
+-	int i;
++	int i, idle, round;
++	static int told;
+ 
+ 	if(waserror())
+ 		return;
+-	for(;;){
++	idle = 0;
++	for(round = 0;; round++){
++		/*
++		 * As long as the chip calls, nothing below here waits for anything. So
++		 * the others would never get a turn if it did not stop.
++		 */
++		if(round > 0)
++			sched();
+ 		sdiocardintr(wait);
+ 		sbwindow(ctlr->sdregs);
+ 		i = sdiord(Fn0, Intpend);
+ 		if(i == 0){
+-			//tsleep(&up->sleep, return0, 0, 10);
++			if(++idle > 3)		/* it calls, and says that there is nothing */
++				tsleep(&up->sleep, return0, nil, 10);
++			if(idle == 100 && !told){
++				told = 1;
++				snprint(ether4330_trouble, sizeof ether4330_trouble, "THE CHIP CALLS ALL THE TIME");
++			}
+ 			continue;
+ 		}
++		idle = 0;
+ 		ints = cfgreadl(Fn1, ctlr->sdregs + Intstatus);
+ 		cfgwritel(Fn1, ctlr->sdregs + Intstatus, ints);
+ 		if(0) print("INTS: (%x) %lx -> %lx\n", i, ints, cfgreadl(Fn1, ctlr->sdregs + Intstatus));
+@@ -1356,8 +1421,9 @@
+ {
+ 	Block *b;
+ 	Sdpcm *p;
+-	int len, lenck;
++	int len, lenck, bad;
+ 
++	bad = 0;
+ 	b = allocb(2048);
+ 	p = (Sdpcm*)b->wp;
+ 	qlock(&ctl->pktlock);
+@@ -1379,7 +1445,10 @@
+ 		if(lenck != (len ^ 0xFFFF) ||
+ 		   len < sizeof(*p) || len > 2048){
+ 			print("ether4330: wlreadpkt error len %.4x lenck %.4x\n", len, lenck);
++			if(++bad == 10)		/* rproc() waits a little then */
++				error(Eio);
+ 			haltframe(Rfhalt, Rfrmcnt);
++			sched();
+ 			continue;
+ 		}
+ 		if(len > sizeof(*p))
+@@ -2779,6 +2848,7 @@
+ 			reguload(ctlr, ctlr->regufile);
+ 		wlinit(edev, ctlr);
+ 		poperror();
++		ether4330_trouble[0] = '\0';
+ 		ctlr->edev = edev;
+ 	}
+ 	qunlock(&ctlr->alock);
+--- a/lib/dmachannel.cpp
++++ b/lib/dmachannel.cpp
+@@ -69,7 +69,9 @@
+ 	CTimer::SimpleusDelay (1000);
+ 
+ 	write32 (ARM_DMACHAN_CS (m_nChannel), CS_RESET);
+-	while (read32 (ARM_DMACHAN_CS (m_nChannel)) & CS_RESET)
++	unsigned nStartTicks = CTimer::GetClockTicks ();
++	while (   (read32 (ARM_DMACHAN_CS (m_nChannel)) & CS_RESET)
++	       && CTimer::GetClockTicks () - nStartTicks < CLOCKHZ/10)
+ 	{
+ 		// do nothing
+ 	}
+@@ -99,7 +101,9 @@
+ 	assert (m_nChannel < DMA_CHANNELS);
+ 
+ 	write32 (ARM_DMACHAN_CS (m_nChannel), CS_RESET);
+-	while (read32 (ARM_DMACHAN_CS (m_nChannel)) & CS_RESET)
++	unsigned nStartTicks = CTimer::GetClockTicks ();
++	while (   (read32 (ARM_DMACHAN_CS (m_nChannel)) & CS_RESET)
++	       && CTimer::GetClockTicks () - nStartTicks < CLOCKHZ/10)
+ 	{
+ 		// do nothing
+ 	}
+@@ -453,12 +457,14 @@
+ 	PeripheralEntry ();
+ 
+ 	u32 nCS;
+-	while ((nCS = read32 (ARM_DMACHAN_CS (m_nChannel))) & CS_ACTIVE)
++	unsigned nStartTicks = CTimer::GetClockTicks ();
++	while (   ((nCS = read32 (ARM_DMACHAN_CS (m_nChannel))) & CS_ACTIVE)
++	       && CTimer::GetClockTicks () - nStartTicks < CLOCKHZ)
+ 	{
+ 		// do nothing
+ 	}
+ 
+-	m_bStatus = nCS & CS_ERROR ? FALSE : TRUE;
++	m_bStatus = nCS & (CS_ERROR | CS_ACTIVE) ? FALSE : TRUE;	// active: it did not end in a second
+ 
+ 	if (m_nDestinationAddress != 0)
+ 	{

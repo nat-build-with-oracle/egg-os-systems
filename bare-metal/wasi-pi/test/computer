@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# In the tool box: tries what needs no Pi, on this computer, under the sanitizers. computer LAB SUITE WASM3 ITS-SETTINGS [NAME of an official test ...]
+# Three things at once: the parts by themselves, the files side by side with Linux, and the official tests of WASI
+set -euo pipefail
+lab=$1 suite=$2 wasm3=$3; shift 3
+export ASAN_OPTIONS=detect_leaks=0                             # what a program leaves goes with its whole memory. test/parts.c looks for what gets lost before that
+strict="clang-19 -std=gnu11 -g -O1 -Wall -Wextra -Wshadow -Werror -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+layer="$lab/test/outside.c $lab/src/files.c $lab/src/wasi.c"
+words="$lab/src/terminal.c $lab/src/wish.c $lab/src/http.c"
+settings="$1 -Dd_m3GuardedMemory=0"; shift                    # as on the board. There wasm3 has no guard pages by itself, here it would take them
+plain="clang-19 -O3 -fomit-frame-pointer -w $settings -I$wasm3"
+engine=engine-$(echo "$plain" | sha256sum | cut -c1-8); mkdir -p "$engine"
+jobs=()
+for f in "$wasm3"/m3_{bind,code,compile,core,env,function,info,module,parse,validate}.c; do
+  o=$engine/$(basename "$f" .c).o
+  [ "$o" -nt "$f" ] || { $plain -c "$f" -o "$o" & jobs+=($!); }
+done
+$strict "$lab/test/parts.c" $layer $words "$lab/test/heap-malloc.c" -o parts-malloc & jobs+=($!)            # each piece by itself, with room around it
+$strict "$lab/test/parts.c" $layer $words "$lab/src/heap.c" -o parts & jobs+=($!)
+$strict -c "$lab/test/on-computer.c" -o program.o & jobs+=($!)
+$strict $settings -isystem "$wasm3" -c "$lab/src/engine.c" -o engine.o & jobs+=($!)
+for j in "${jobs[@]}"; do wait "$j"; done
+clang-19 -g -fsanitize=address,undefined program.o engine.o -x c -std=gnu11 -O1 -fno-sanitize-recover=all $layer "$lab/test/heap-malloc.c" -x none "$engine"/*.o -lm -o program
+
+jobs=()
+run() { timeout 50 "${@:2}" > "$1.log" 2>&1 || echo "FAILED: ${*:2}" >> "$1.log"; }
+run 1 ./parts heap & run 2 ./parts-malloc linux & run 3 ./parts linux 7 & run 4 ./parts-malloc wild & run 5 ./parts wild 5 & run 6 ./parts-malloc words &
+run 7 env JOBS=6 python3 -B "$lab/test/official.py" ./program "$suite" "$@" &
+wait
+cat {1,2,3,4,5,6,7}.log
+! grep -q FAILED {1,2,3,4,5,6,7}.log

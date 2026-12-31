@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# wasmi as its docs/usage.md wants a release (the profile is in Cargo.toml). Two flags are not its own. -strict-align: this target of Rust reads a number that
+# may lie at any address byte by byte, which makes wasmi five times slower; with the MMU on nobody needs that. The other: around a fault of the Cortex-A53
+set -euo pipefail
+rm -f ./*.a
+
+way() {                                                        # NAME "WHAT IT SAYS OF ITSELF" FEATURE ...
+  WAY=$2 RUSTFLAGS="-C target-cpu=cortex-a53 -C target-feature=-strict-align,+fix-cortex-a53-835769" \
+    cargo build --release --locked --target aarch64-unknown-none --manifest-path "${FROM:-$HERE}/Cargo.toml" --target-dir "$1" --features "${*:3}"
+  # Rust brings a memcpy and its like. They are slow, and would win over those of the C library, for they come first
+  "${AR%ar}objcopy" $(printf -- '--localize-symbol=%s ' memcpy memmove memset memcmp bcmp strlen) "$1/aarch64-unknown-none/release/libengine.a" "$1.a"
+}
+
+# The last way has a change of ours, in a copy: the instruction that counts fuel looks at a flag instead
+mkdir -p changed/engine
+tar -C "$SOURCES" --exclude=.git -cf - wasmi | tar -C changed -xf -
+(cd changed/wasmi && git apply "$HERE/stop.patch")
+cp "$HERE/Cargo.lock" "$HERE/adapter.rs" changed/engine
+sed "s|/work/sources|$PWD/changed|" "$HERE/Cargo.toml" > changed/engine/Cargo.toml
+
+way wasmi "interpreter" simd &                                 # without memory64, as its people tell those with a small computer
+way wasmi-checks "interpreter, extra checks" simd extra-checks & # looks once more, at run time, at what the translator has promised
+way wasmi-64 "interpreter, also with memory of 64 bits" simd memory64 &
+RUSTC_BOOTSTRAP=1 way wasmi-unstable "interpreter, tail calls of unstable Rust" simd unstable & # "become" and a calling convention for it, else only in nightly
+FROM=$PWD/changed/engine way wasmi-stop "interpreter, stopped by a flag" simd stop &
+for job in $(jobs -p); do wait "$job"; done

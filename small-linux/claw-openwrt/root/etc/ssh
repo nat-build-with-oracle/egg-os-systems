@@ -1,0 +1,10 @@
+#!/bin/sh
+# The way in for a person, only in a system that has been built with keys (SSH_KEYS=FILE ./build root). init.d/claw starts it
+# The key of this host is made here, at each start, in the memory: none lies in the package, so no two Pis have the same one. Its fingerprint is in the log and on the page Debug
+umask 077
+mkdir -p /tmp/ssh
+[ -s /tmp/ssh/host ] || { dropbearkey -t ed25519 -f /tmp/ssh/new > /dev/null 2>&1 && mv /tmp/ssh/new /tmp/ssh/host; } || exit 1
+print=$(dropbearkey -y -f /tmp/ssh/host | sed -n 's/^Fingerprint: .*\(SHA256:[^ ]*\).*/\1/p')
+echo "$print" > /run/state/ssh; chmod 644 /run/state/ssh
+echo "<5>claw: SSH: port 22, with a key only. This host is $print" > /dev/kmsg
+exec /usr/bin/visitors

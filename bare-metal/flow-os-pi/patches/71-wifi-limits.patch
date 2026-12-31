@@ -1,0 +1,86 @@
+The controller between the processor and the Wi-Fi chip gets 100 ms for each reset, as in Linux (drivers/mmc/host/sdhci.c). Before, core 0 waited for ever if
+one did not end: the picture went on, but no shell, no speech to text and no network, and nobody could read why.
+
+--- a/addon/wlan/emmc.c
++++ b/addon/wlan/emmc.c
+@@ -206,6 +206,25 @@
+ 	r[reg] = val;
+ }
+ 
++/*
++ * The controller resets itself in some microseconds. If it does not, nobody may
++ * wait for ever: this is core 0. Linux gives it 100 ms, too (sdhci.c). What
++ * comes next fails then, and the start of the chip tries again.
++ */
++static void
++ctlrwait(volatile u32int *reg, u32int bits)
++{
++	int i;
++
++	for(i = 0; *reg & bits; i++){
++		if(i == 10000){
++			print("emmc: the controller hangs, bits %x\n", bits);
++			return;
++		}
++		microdelay(10);
++	}
++}
++
+ static uint
+ clkdiv(uint d)
+ {
+@@ -295,8 +314,7 @@
+ 		r[Control0], r[Control1], r[Control2]);
+ 	WR(Control1, Srsthc);
+ 	delay(10);
+-	while(r[Control1] & Srsthc)
+-		;
++	ctlrwait(&r[Control1], Srsthc);
+ 	WR(Control1, Srstdata);
+ 	delay(10);
+ 	WR(Control1, 0);
+@@ -394,20 +412,16 @@
+ 		print("emmccmd: need to reset Cmdinhibit intr %x stat %x\n",
+ 			r[Interrupt], r[Status]);
+ 		WR(Control1, r[Control1] | Srstcmd);
+-		while(r[Control1] & Srstcmd)
+-			;
+-		while(r[Status] & Cmdinhibit)
+-			;
++		ctlrwait(&r[Control1], Srstcmd);
++		ctlrwait(&r[Status], Cmdinhibit);
+ 	}
+ 	if((r[Status] & Datinhibit) &&
+ 	   ((c & Isdata) || (c & Respmask) == Resp48busy)){
+ 		print("emmccmd: need to reset Datinhibit intr %x stat %x\n",
+ 			r[Interrupt], r[Status]);
+ 		WR(Control1, r[Control1] | Srstdata);
+-		while(r[Control1] & Srstdata)
+-			;
+-		while(r[Status] & Datinhibit)
+-			;
++		ctlrwait(&r[Control1], Srstdata);
++		ctlrwait(&r[Status], Datinhibit);
+ 	}
+ 	WR(Arg1, arg);
+ 	if((i = (r[Interrupt] & ~Cardintr)) != 0){
+@@ -426,8 +440,7 @@
+ 		WR(Interrupt, i);
+ 		if(r[Status]&Cmdinhibit){
+ 			WR(Control1, r[Control1]|Srstcmd);
+-			while(r[Control1]&Srstcmd)
+-				;
++			ctlrwait(&r[Control1], Srstcmd);
+ 		}
+ 		error(Eio);
+ 	}
+@@ -522,8 +535,7 @@
+ 	r = (u32int*)EMMCREGS;
+ 	if(r[Status] & Datinhibit){
+ 		WR(Control1, r[Control1] | Srstdata);
+-		while(r[Control1] & Srstdata)
+-			;
++		ctlrwait(&r[Control1], Srstdata);
+ 	}
+ 	WR(Blksizecnt, bcount<<16 | bsize);
+ }

@@ -1,0 +1,35 @@
+Compiled code. The loader keeps pointers into the file although it was told that the file will go (pull request 5176 of WAMR, open), and two instructions of a page
+may not be an ADRP on a Cortex-A53.
+--- a/core/iwasm/aot/aot_loader.c
++++ b/core/iwasm/aot/aot_loader.c
+@@ -4495,6 +4495,9 @@
+     if (!module)
+         return NULL;
+ 
++    /* before loading: it says whether data segments get copied */
++    module->is_binary_freeable = args->wasm_binary_freeable;
++
+     os_thread_jit_write_protect_np(false); /* Make memory writable */
+     if (!load(buf, size, module, args->wasm_binary_freeable, args->no_resolve,
+               error_buf, error_buf_size)) {
+--- a/core/iwasm/aot/arch/aot_reloc_aarch64.c
++++ b/core/iwasm/aot/arch/aot_reloc_aarch64.c
+@@ -288,6 +288,18 @@
+             A = initial_addend;
+             A += (int64)reloc_addend;
+ 
++            /* Erratum 843419 of the Cortex-A53: what follows an ADRP in the
++               last two words of a page may use a wrong address. ADR has the
++               same result, and reaches 1 MB */
++            if (((int64)P & 0xFFF) >= 0xFF8) {
++                X = Page((int64)S + A) - (int64)P;
++                if (X < -BH_MB || X >= BH_MB)
++                    goto overflow_check_fail;
++                *(int32 *)P = (insn & 0x1F) | 0x10000000
++                              | ((int32)((X >> 2) & 0x7FFFF) << 5);
++                break;
++            }
++
+             /* Page(S+A) - Page(P) */
+             X = Page((int64)S + A) - Page((int64)P);
+ 

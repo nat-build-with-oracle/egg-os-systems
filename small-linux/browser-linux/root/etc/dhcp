@@ -1,0 +1,13 @@
+#!/bin/sh
+# udhcpc calls this when it has an address, and when it has none any more
+export PATH=/bin
+case $1 in
+  deconfig) rm -f /run/address; ifconfig "$interface" 0.0.0.0 up ;;
+  bound | renew)
+    ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+    while route del default dev "$interface" 2> /dev/null; do :; done
+    for r in $router; do route add default gw "$r" dev "$interface"; break; done
+    { for d in ${dns:-1.1.1.1 8.8.8.8}; do echo "nameserver $d"; done; echo "options timeout:2 attempts:2"; } > /run/resolv.new
+    mv /run/resolv.new /run/resolv.conf
+    echo "$ip" > /run/address.new; mv /run/address.new /run/address ;;
+esac

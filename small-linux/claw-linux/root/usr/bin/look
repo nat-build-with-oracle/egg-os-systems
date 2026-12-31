@@ -1,0 +1,26 @@
+#!/bin/sh
+# The panes of one herdr session on another computer, only to look at. The key there allows nothing else (tools/pi-look), so nothing here has to be trusted with it.
+# A number picks a pane, any key leads back to the list. If nobody presses anything, the first one comes by itself
+ask() { dbclient -o BatchMode=yes -i /run/look/key -l "$(cat /run/look/user)" -p 2222 127.0.0.1 "$1" 2> /tmp/look.err < /dev/null; }
+mkdir -p ~/.ssh
+while :; do
+  clear
+  if ! [ -f /run/look/key ] || ! [ -f /run/look/known ]; then printf 'Room for herdr of another\ncomputer, only to look at.\n\nNone is set up. All the rest\nworks without it.\n'; read -r -n 1 -t 600 _; continue; fi
+  cat /run/look/known > ~/.ssh/known_hosts
+  if ! panes=$(ask list); then
+    if grep -qi 'auth' /tmp/look.err; then                     # the usual state until somebody has put the key in over there: nothing is broken
+      printf 'Room for herdr of another\ncomputer, only to look at.\n\nThat one has not let this Pi\nin yet. All the rest works\nwithout it.\n\nAny key asks again; by itself\nit asks every 5 minutes.\n'; read -r -n 1 -t 300 _
+    else echo 'The other computer does not answer. It is asked again.'; tail -n 1 /tmp/look.err; read -r -n 1 -t 5 _; fi
+    continue
+  fi
+  agents=$(echo "$panes" | grep '^-'); panes=$(echo "$panes" | grep -v '^-')
+  [ -n "$panes" ] || echo 'The session "pi" there has no panes.'
+  [ -z "$panes" ] || echo "$panes" | head -n 9 | awk -F '\t' '{ printf "%d  %-9s %s\n", NR, $2, $3 }'
+  [ -z "$agents" ] || { echo; echo "$agents" | head -n 22 | awk -F '\t' '{ printf "   %-9s %s\n", $2, $3 }'; }
+  if [ -z "$panes" ]; then read -r -n 1 -t 10 _; continue; fi
+  printf '\nWhich one? '
+  key=''; read -r -n 1 -t 8 key
+  case $key in [1-9]) ;; *) key=1 ;; esac
+  id=$(echo "$panes" | sed -n "${key}p" | cut -f 1)
+  [ -z "$id" ] || ask "see $id" | frames
+done

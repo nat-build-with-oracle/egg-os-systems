@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Cat Lab OS with a Wi-Fi stick, for the Raspberry Pi 3 Model A+: from the sources of the two neighbours to the image for an SD card.
+#
+#   ./build            everything; each step is skipped when its result is already there
+#   ./build tools      the docker image with the compiler and QEMU: from those of rpi-vnc-baremetal and flow-os-pi, which get made if need be
+#   ./build tree       the joined sources, .work/tree-...: Cat Lab OS, patches/join.patch, src/, and the driver of the stick from Flow OS
+#   ./build circle     Circle, with the patches of Cat Lab OS, flow-os-pi/patches/50-stick.patch and patches/{usb,network,wire}.patch
+#   ./build kernel     .work/out/kernel8-rpi3.img
+#   ./build card       .work/out/cat-lab-wifi-stick.img
+#   ./build test [N]   the tests of src/core on this computer, then its fuzzers for N seconds
+#   ./build clean      forget the built program and image, keep the rest
+#   COMMIT=...         what the card names as its source, for a copy without git
+#
+# Nothing is changed in the folders of the neighbours, and nothing is installed. Everything lands in .work/. It needs git and docker.
+set -euo pipefail
+export LC_ALL=C                                                # the order of files goes into the names below: the same on every computer
+here=$(cd "$(dirname "$0")" && pwd)
+catlab=$here/../rpi-vnc-baremetal flow=$here/../flow-os-pi work=$here/.work
+circle_url=https://github.com/rsta2/circle circle_commit=20bc3101116de089a9a6deb6d5d909725cbf26be                # 51.1.1, as both have it
+hostap_url=https://github.com/rsta2/hostap hostap_commit=966cab4a3bc958e7ff304a46d91a6172a1bfecaf
+options="-r 3 -p /opt/arm/bin/aarch64-none-elf- --kernel-max-size 8 -d NO_CALIBRATE_DELAY -d NO_BUSY_WAIT"
+mkdir -p "$work/out"
+[ "${1:-}" = shell ] || exec < /dev/null                         # "timeout ./build" in a script stops for ever when docker asks for the keyboard
+exec 9> "$work/lock"                                           # two at the same time would take the files from under each other
+flock -n 9 || { echo "another ./build runs here; this one waits for it" >&2; flock 9; }
+trap 'docker stop -t 2 "cat-lab-wifi-stick-build-$$" > /dev/null 2>&1 || true' EXIT           # after Ctrl+C it would go on, and nobody would keep the lock
+
+name() { sha256sum | cut -c1-12; }                             # what a thing is made of decides its name
+catlab_tools=rpi-vnc-baremetal-tools:$(cat "$catlab"/tools/{Dockerfile,qemu.patch,qemu/pi3.patch} "$catlab"/tools/qemu/hw/sd/* "$catlab"/tools/qemu/include/hw/sd/* | name)
+flow_tools=rpi-flow-tools:$(cd "$flow/tools" && { cat Dockerfile qemu.patch; find qemu -type f | LC_ALL=C sort | xargs sha256sum; } | name)
+tools_tag=cat-lab-wifi-stick-tools:$({ echo "$catlab_tools $flow_tools"; cat "$here/tools/Dockerfile"; } | name)
+circle_patches=("$catlab"/patches/*.patch "$catlab"/patches/pi3/*.patch "$flow/patches/50-stick.patch" "$here"/patches/{usb,network,wire}.patch)
+circle=circle-$({ echo "$circle_commit $hostap_commit $options"; cat "${circle_patches[@]}"; } | name)
+# What the kernel is made of, without the tools and the card: a change in those does not make it anew
+sources=src-$({ for d in "$catlab/src" "$here/src"; do (cd "$d" && find . -type f | LC_ALL=C sort | xargs sha256sum); done
+  cat "$here"/patches/{join,cable}.patch "$catlab/tools/make-art.py" "$flow"/src/pi/ralink*; } | name)
+tree=tree-$({ for d in "$catlab"/{src,card,tools,test} "$here"/{src,tools,patches,test}; do (cd "$d" && find . -type f | LC_ALL=C sort | xargs sha256sum); done
+  cat "$catlab"/{run,LICENSE,LICENCES.md} "$here/LICENCES.md" "$flow"/src/pi/ralink* "$flow/tools/a53.py"; } | name)
+
+commit() {                                                     # what the card says about its source. A copy without git gets it from whoever sent it: COMMIT
+  local id=${COMMIT:-}
+  if [ -z "$id" ]; then
+    # The second question: does this commit know us? The copy may lie in another repository
+    if ! id=$(git -C "$here" rev-parse HEAD 2> /dev/null) || ! git -C "$here" cat-file -e HEAD:./build 2> /dev/null; then
+      echo "a source that nobody named (not built in a git checkout, and COMMIT was not given)"; return
+    fi
+    [ -z "$(git -C "$here" status --porcelain -- . "$catlab" "$flow")" ] || id+=", changed,"
+  fi
+  echo "$id of example/hatcher-oracle, systems/bare-metal/cat-lab-wifi-stick"
+}
+
+# Never without a limit. The first two compile a QEMU each, which takes long: "docker save" and "docker load" bring them from a computer that has them
+tools() {
+  local box=(docker buildx build --load)
+  if ! docker image inspect "$tools_tag" > /dev/null 2>&1; then
+    if [ -n "${WHITE_RUN:-}" ]; then                           # there ../../tools/white/docker takes care of the memory, and brings a box that the asking computer has
+      [[ " ${WHITE_MAKE:-} " == *" $tools_tag "* ]] || "${box[@]}" -t "$tools_tag" "$here/tools" || exit $?         # one of them is enough: the last has the others in it
+    elif [[ $(docker buildx build --help 2>&1) == *--resource* ]]; then box+=(--resource memory=3g --resource memory-swap=3g)
+    else echo "this docker cannot limit the memory of a build. Bring $tools_tag from another computer" >&2; exit 1; fi
+    docker image inspect "$catlab_tools" > /dev/null 2>&1 || "${box[@]}" -t "$catlab_tools" "$catlab/tools"
+    docker image inspect "$flow_tools" > /dev/null 2>&1 || "${box[@]}" -t "$flow_tools" "$flow/tools"
+    "${box[@]}" -t "$tools_tag" --build-arg CATLAB="$catlab_tools" --build-arg FLOW="$flow_tools" "$here/tools"
+  fi
+  echo "$tools_tag" > "$work/tools-tag"
+}
+
+tree() {
+  [ ! -d "$work/$tree" ] || return 0
+  local new; new=$(mktemp -d -p "$work" new.XXXXXX)
+  cp -r "$catlab"/{src,card,tools,test,run,LICENSE,LICENCES.md} "$new"
+  local p; for p in join card run; do patch -s -d "$new" -p1 < "$here/patches/$p.patch"; done
+  cp "$here"/src/{stick.h,stick.cpp,stick-air.cpp,stick-chip.cpp} "$flow"/src/pi/ralink{.cpp,-air.cpp,.h,-reg.h} "$new/src/pi"
+  patch -s -d "$new" -p1 < "$here/patches/cable.patch"
+  cp "$here"/src/{air.h,air.c,boot-txt.c} "$new/src/core"
+  cp "$here"/tools/{room,power-on}.sh "$flow/tools/a53.py" "$new/tools"
+  cp "$here"/test/*.c "$new/test"
+  cat "$here/LICENCES.md" >> "$new/LICENCES.md"
+  chmod 755 "$new"
+  mv "$new" "$work/$tree"
+}
+
+in_tools() {                                                   # as the calling user, with the joined sources at /lab and .work at /work
+  tools; tree
+  docker run --rm -i --user "$(id -u):$(id -g)" --name "cat-lab-wifi-stick-build-$$" --memory 3g --memory-swap 3g --cpus 6 \
+    -v "$work/$tree:/lab:ro" -v "$work:/work" -e CIRCLE="/work/$circle" -e CIRCLE_PI3="/work/$circle" -e COMMIT="$(commit)" "$tools_tag" "$@"
+}
+
+fetch() { git init -q "$1" && git -C "$1" fetch -q --depth 1 "$2" "$3" && git -C "$1" checkout -q "$3"; }
+
+circle() {
+  [ ! -f "$work/$circle/ready" ] || return 0
+  if [ ! -d "$work/$circle" ]; then
+    local new p; new=$(mktemp -d -p "$work" circle-new.XXXXXX)
+    fetch "$new" "$circle_url" "$circle_commit"
+    fetch "$new/addon/wlan/hostap" "$hostap_url" "$hostap_commit"
+    for p in "${circle_patches[@]}"; do patch -s -d "$new" -p1 < "$p"; done
+    chmod 755 "$new"
+    mv "$new" "$work/$circle"
+  fi
+  # shellcheck disable=SC2016,SC2086
+  in_tools bash -c 'cd "$CIRCLE" && ./configure -f "$@" > /dev/null && { ./makeall --nosample -j6 && make -C addon/SDCard -j6 && make -C addon/fatfs -j6 \
+    && cd addon/wlan && ./makeall --nosample -j6; } > "$CIRCLE/make.log" 2>&1 || { tail -30 "$CIRCLE/make.log"; exit 1; }' - $options
+  touch "$work/$circle/ready"
+}
+
+kernel() {
+  circle; tools; tree
+  local made; made="$circle $tools_tag $sources"
+  # The dates of the joined sources are those of the copy, so make cannot go by them: other sources mean everything anew
+  if [ "$(cat "$work/kernel/made-with" 2> /dev/null)" != "$made" ]; then
+    [ ! -d "$work/kernel" ] || rm -r "$work/kernel"
+    mkdir "$work/kernel"
+    in_tools bash -o pipefail -c 'cd /work/kernel && make -s -j6 -f /lab/src/pi/Makefile LAB=/lab CIRCLEHOME="$CIRCLE" ZLIB=/opt/zlib | grep -v "^  [A-Z]" || [ "${PIPESTATUS[0]}" = 0 ]'
+    in_tools python3 -I /lab/tools/a53.py /work/kernel/kernel8-rpi3.elf          # ends here if the processor of a Pi 3 could go wrong somewhere
+    echo "$made" > "$work/kernel/made-with"
+  fi
+  cp "$work/kernel/kernel8-rpi3.img" "$work/out/"
+  ln -sfn "$tree" "$work/tree"                                 # for ./run
+}
+
+case "${1:-all}" in
+  tools) tools ;;
+  tree) tree; echo "$work/$tree" ;;
+  circle) circle ;;
+  kernel) kernel ;;
+  card|all) kernel; in_tools /lab/tools/make-card.sh; cat "$work/out/cat-lab-wifi-stick.txt" ;;
+  test) shift; tools; tree; exec 9>&-; in_tools /lab/test/all.sh "$@" ;;
+  shell) shift; tools; tree; exec 9>&-; in_tools "${@:-bash}" ;;
+  clean) for d in "$work/kernel" "$work/out"; do [ ! -d "$d" ] || rm -r "$d"; done ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
+esac

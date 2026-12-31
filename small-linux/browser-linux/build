@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# browser-linux: a Raspberry Pi 3 A+ that gives our agents a browser over MCP, on a small Linux. From the sources to a card.
+#
+#   ./build            all of it: .work/out/browser-linux.img, a card that needs no server
+#   ./build tools      the tool box (docker): that of ../../bare-metal/net-boot-pi, and more
+#   ./build root       our program, the browser and what they need: .work/out/root.gz
+#   ./build card
+#   ./build mine       the card with your token in it: .work/out/browser-linux-mine.img. Not for git, not for other people. It makes the token once:
+#                      ~/.config/browser-pi/token. ./build mine net-boot does the same with the card of net-boot-pi
+#   ./build pack [--name NAME] [--token-sha256 HEX] [--sign]     the three files and the plan for net-boot-pi: .work/serve/NAME
+#   ./build hash       the SHA-256 of your token, for pack. It does not lead back to the token
+#   ./build serve      gives this system to a Pi with the card of net-boot-pi, until Ctrl-C. LISTEN=ADDRESS PORT=6480
+#   ./build compare    the browser on an emulated Cortex-A53 beside the released one for x64. Needs qemu-user in binfmt_misc, as white has it
+#   ./build calls      what the browser asks of a kernel: .work/calls. Like compare
+#   ./build shell [COMMAND ...]
+#
+# The browser itself comes from ../../bare-metal/browser-pi (just browser-pi browser), with the checksum in its browser/SHA256SUMS.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${BROWSER_LINUX_WORK:-$lab/.work}
+bare=$(cd "$lab/../../bare-metal" && pwd)
+keys=${BROWSER_PI_KEYS:-$HOME/.config/browser-pi}
+
+base=$("$bare/net-boot-pi/build" tools-name)
+tools_tag=browser-linux-tools:$({ echo "$base"; cat "$lab/tools/Dockerfile"; } | sha256sum | cut -c1-12)
+tools() {
+  docker image inspect "$tools_tag" > /dev/null 2>&1 || docker build -t "$tools_tag" --memory 3g --memory-swap 3g --build-arg BASE="$base" - < "$lab/tools/Dockerfile"
+}
+in_tools() {                                                   # as the calling user, without a network and without swap
+  tools
+  # shellcheck disable=SC2086
+  docker run --rm -i --network none --user "$(id -u):$(id -g)" --memory 2g --memory-swap 2g --cpus 8 ${options:-} -e VERSION="$(git -C "$lab" rev-parse --short HEAD)" \
+    -v "$lab:/lab:ro" -v "$work:/work" -v "$bare/browser-pi:/shared:ro" -v "$bare/flow-os-pi:/flow:ro" -v "$bare/net-boot-pi:/net-boot:ro" "$tools_tag" "$@"
+}
+
+get() {
+  "$lab/tools/get.sh" "$work"
+  local from=$bare/browser-pi/.work/out/browser/blood-browser
+  if [ -f "$from" ]; then cp -u "$from" "$work/in/blood-browser"; fi
+  [ -f "$work/in/blood-browser" ] || { echo "There is no browser yet: just browser-pi browser"; exit 1; }
+  (cd "$work/in" && sed -n 's/ blood-browser$/&/p' "$bare/browser-pi/browser/SHA256SUMS" | sha256sum -c --quiet)
+  cp "$bare/browser-pi/browser/NOTICES.txt" "$work/in/"
+}
+root() { get; in_tools bash /lab/tools/make-root.sh; }
+card() { in_tools bash /lab/tools/make-card.sh; }
+loader() {                                                     # the card of net-boot-pi, for the emulator; made anew if something in its folder has changed
+  local is; is=$(cd "$bare" && cat net-boot-pi/build $(git ls-files net-boot-pi/{src,card,tools,patches} flow-os-pi/src/pi flow-os-pi/tools) | sha256sum)
+  [ -f "$bare/net-boot-pi/.work/out/net-boot-pi.img" ] && [ "$(cat "$work/loader-made" 2> /dev/null)" = "$is" ] && return
+  "$bare/net-boot-pi/build" > "$work/net-boot-pi.log" 2>&1 || { tail -20 "$work/net-boot-pi.log"; exit 1; }
+  echo "$is" > "$work/loader-made"
+}
+token() {
+  if [ ! -s "$keys/token" ]; then mkdir -p "$keys"; chmod 700 "$keys"; (umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$keys/token"); fi
+  echo "The token is in $keys/token" >&2
+}
+
+mkdir -p "$work/out" "$work/in"
+case "${1:-all}" in
+  all) root; card ;;
+  tools|root|card) "$1" ;;
+  tools-name) tools >&2; echo "$tools_tag" ;;
+  mine)
+    token; from=/work/out/browser-linux.img to=/work/out/browser-linux-mine.img
+    if [ "${2:-}" = net-boot ]; then cp "$bare/net-boot-pi/.work/out/net-boot-pi-mine.img" "$work/in/"; from=/work/in/net-boot-pi-mine.img to=/work/out/net-boot-pi-mine.img; fi
+    in_tools python3 -B /lab/tools/mine.py $from $to < "$keys/token"
+    (cd "$work/out" && sha256sum "${to##*/}") ;;
+  loader) loader ;;
+  hash) token; tr -d "\n" < "$keys/token" | sha256sum | cut -d" " -f1 ;;
+  pack) shift; [ "${1:-}" != --emulator ] || loader; case " $* " in *" --sign "*) options="-v ${NET_BOOT_KEYS:-$HOME/.config/net-boot-pi}:/keys:ro" ;; esac       # the key only when it is asked for
+    in_tools python3 -B /lab/tools/pack.py "$@" ;;
+  serve)
+    "$0" pack --sign --token-sha256 "$("$0" hash)"
+    listen=${LISTEN:-$(python3 -Ic 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(("192.0.2.1", 9)); print(s.getsockname()[0])')}
+    printf '\nfor boot.txt on the card:\nserver = %s:%s\nsystem = browser-linux\n' "$listen" "${PORT:-6480}"
+    exec python3 -IB "$bare/net-boot-pi/tools/server.py" "$work/serve" --listen "$listen" --port "${PORT:-6480}" ;;
+  compare)
+    get; [ -f "$work/in/blood-browser-x64" ] || { echo "put the released program for x64 there: .work/in/blood-browser-x64"; exit 1; }
+    tools; docker run --rm -i --user "$(id -u):$(id -g)" --memory 3g --memory-swap 3g --cpus 8 -v "$work:/work:ro" -v "$bare/browser-pi:/shared:ro" "$tools_tag" /shared/browser/try /work/in/blood-browser-x64 /work/in/blood-browser ;;
+  calls)
+    get; mkdir -p "$work/calls"; tools
+    docker run --rm -i --user "$(id -u):$(id -g)" --memory 4g --memory-swap 4g --cpus 8 -v "$work:/work" -v "$lab:/lab:ro" -v "$bare/browser-pi:/shared:ro" "$tools_tag" \
+      bash -c 'mkdir -p /tmp/s/bare-metal/browser-pi /tmp/s/small-linux; ln -s /lab /tmp/s/small-linux/browser-linux; cp -r /shared/browser /tmp/s/bare-metal/browser-pi/; /tmp/s/bare-metal/browser-pi/browser/calls /work/in/blood-browser /work/calls' ;;
+  shell) shift; in_tools "${@:-bash}" ;;
+  *) sed -n '2,19p' "$0"; exit 2 ;;
+esac

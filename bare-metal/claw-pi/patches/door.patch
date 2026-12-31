@@ -1,0 +1,19 @@
+Orders over the network for the boot loader that has started us: src/door-flow.cpp. One door for each network, beside its web page.
+
+--- a/src/pi/card.cpp
++++ b/src/pi/card.cpp
+@@ -363,3 +363,5 @@
+     if (works) ff_mutex_take(files.ldrv);
+     works = false;
+ }
++
++#include "door-flow.cpp"
+--- a/src/pi/web.cpp
++++ b/src/pi/web.cpp
+@@ -75,4 +75,5 @@
+     }
+ };
+ 
+-void web_start(CNetSubSystem *net) { new Web(net); }
++void door_start(CNetSubSystem *net);                           // door-flow.cpp
++void web_start(CNetSubSystem *net) { new Web(net), door_start(net); }

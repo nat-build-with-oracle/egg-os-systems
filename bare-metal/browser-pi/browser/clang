@@ -1,0 +1,11 @@
+#!/bin/sh
+# Clang for a Raspberry Pi 3 (Cortex-A53, Armv8.0). Stands below blood-browser's own wrappers: tools/order/clang > packaging/glibc/clang > this > clang.
+# The compiler Blood gets BLOOD_CPU=generic, which leaves "-march=armv8.2-a+dotprod+lse" out. What is left to say:
+#   outline atomics        off: calls helpers that the libgcc of the old sysroot has not. Plain exclusive loads and stores do it on every Arm
+#   errata 835769, 843419  the A53 of the Pi 3 (r0p4) has both faults. An emulator has neither, so only this line and ./browser/check stand for it
+for arg; do case $arg in *aarch64*|*arm64*) arm=1;; -c|-S) compile=1;; -E|-fsyntax-only|-v|-\#\#\#|--version|-print*|--print*|-dump*) exec clang "$@";; esac; done
+[ -n "${arm:-}" ] || exec clang "$@"
+# First, because Blood ends its options with "--"
+set -- -mno-outline-atomics -mfix-cortex-a53-835769 -Wno-unused-command-line-argument "$@"
+[ -n "${compile:-}" ] || set -- -Wl,--fix-cortex-a53-843419 "$@"
+exec clang "$@"

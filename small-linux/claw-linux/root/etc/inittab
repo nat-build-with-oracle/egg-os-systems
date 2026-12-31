@@ -1,0 +1,9 @@
+::sysinit:/usr/bin/recorder
+null::sysinit:/etc/rc
+null::once:/etc/drivers
+null::once:/etc/hat
+null::respawn:/usr/bin/keeper
+null::respawn:/usr/bin/trial
+null::respawn:/usr/bin/term --left 248
+null::respawn:/usr/bin/talk
+::askfirst:-/bin/sh

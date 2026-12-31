@@ -1,0 +1,24 @@
+# What the packages bring and nothing here uses: gone from the card, so that it cannot run by mistake
+
+# OpenWrt's own start: the settings of a router, a clock from the internet, lights, and services for all of that. Ours is etc/init.d/catlab
+etc/rc.d/*
+etc/uci-defaults/*
+etc/init.d/[bdglnpsuw]* etc/init.d/cron
+lib/preinit etc/board.d etc/hotplug.d/*
+
+# Drivers: what every start needs is in our etc/modules-boot.d/catlab. The rest is for the network, see etc/init.d/catlab
+etc/modules-boot.d/[1-3]* etc/modules-boot.d/mmc
+etc/modules.d/*
+
+# OpenWrt's Wi-Fi settings, for access points: wpa_supplicant does what a guest needs without them
+lib/netifd/*.uc lib/netifd/hostapd.sh lib/netifd/netifd-wireless.sh lib/netifd/wireless lib/wifi
+usr/bin/ucode usr/bin/ucc usr/bin/utpl usr/lib/ucode usr/share/hostap usr/share/schema usr/share/ucode
+
+# Ways to change the system: here somebody writes a new card
+bin/uclient-fetch etc/apk etc/sysupgrade.conf lib/apk lib/upgrade
+sbin/factoryreset sbin/firstboot sbin/jffs2* sbin/sysupgrade sbin/upgraded
+usr/bin/apk usr/bin/fwtool usr/bin/signify usr/bin/usign
+
+# Firmware for Wi-Fi sticks and for other boards
+lib/firmware/brcm/brcmfmac43143.bin lib/firmware/brcm/brcmfmac43236b.bin lib/firmware/brcm/brcmfmac43455-sdio.[AMRabp]*.txt
+lib/firmware/brcm/brcmfmac43430-sdio.[AHMbfs]*.txt

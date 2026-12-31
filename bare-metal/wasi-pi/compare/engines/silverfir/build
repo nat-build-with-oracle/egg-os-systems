@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Silverfir-nano as its own Cargo.toml builds a release. Everything that it needs is in its repository: no fetch.
+# -strict-align: this target of Rust reads a number that may lie at any address byte by byte; with the MMU on nobody needs that
+set -euo pipefail
+rm -f ./*.a
+
+way() {                                                        # NAME FEATURE ...
+  RUSTFLAGS="-C target-cpu=cortex-a53 -C target-feature=-strict-align,+fix-cortex-a53-835769" \
+    cargo build -q --release --locked --target aarch64-unknown-none --manifest-path "${FROM:-$HERE}/Cargo.toml" --target-dir "$1" --no-default-features --features "${*:2}"
+  # Rust brings a memcpy and its like. They are slow, and would win over those of the C library, for they come first
+  "${AR%ar}objcopy" $(printf -- '--localize-symbol=%s ' memcpy memmove memset memcmp bcmp strlen) "$1/aarch64-unknown-none/release/libsilverfir.a" "$1.a"
+}
+
+# The last way has changes of ours, in a copy: a stop from outside, which it has not, and a file that asks for more memory than there is gets refused
+mkdir -p changed/engine
+tar -C "$SOURCES" --exclude=.git --exclude=silverfir/{benchmarks,devices,mcts_mem,docs} -cf - silverfir | tar -C changed -xf -
+(cd changed/silverfir && git apply "$HERE/stop.patch" "$HERE/files.patch")
+cp -r "$HERE/Cargo.lock" "$HERE/src" changed/engine
+sed "s|/work/sources|$PWD/changed|" "$HERE/Cargo.toml" > changed/engine/Cargo.toml
+
+way silverfir-jit jit &
+way silverfir-interp interp &
+FROM=$PWD/changed/engine way silverfir-interp-stop interp stop &
+for job in $(jobs -p); do wait "$job"; done

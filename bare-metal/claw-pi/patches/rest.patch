@@ -1,0 +1,28 @@
+With claw: 30 pictures a second when nothing has happened for a minute, or when the Pi is too hot (src/rest.h)
+--- a/src/pi/cores.cpp
++++ b/src/pi/cores.cpp
+@@ -316,6 +316,7 @@
+     uint64_t changed = 0;                                      // and that was then
+     flow_over(flow, over, NULL);
+     struct flow *const large = flow;
++    bool rests = false;                                        // claw: every other turn of the monitor is enough
+ 
+     for (;;) {
+         flow = large;
+@@ -336,7 +337,7 @@
+             const bool before = writes;
+             writes = speech_thinks();
+             if (writes && !before) slow = pace_writing(&pace, usual[1], usual[0], waits ? turn / 4 : 0, turn);
+-            const uint64_t at = shown_at + (uint64_t)(writes ? slow : pace.turns);
++            const uint64_t at = shown_at + (uint64_t)(writes ? slow : rests && pace.turns < 2 ? 2 : pace.turns);
+             return flip_time(at) + grace < clock_us() ? turn_number(clock_us()) + 1 : at;
+         };
+         uint64_t at = plan();
+@@ -349,6 +350,7 @@
+         times_begin_picture(writes);
+         uint64_t start = clock_us();
+         float dt = (float)(start - last) / 1000000;            // for the sound. The picture moves on by the time at which it will be seen
++        rests = claw && !front.console && claw_rests(dt < 0.1f ? dt : 0.1f);
+         if (dt > 0.1f) dt = 0.1f;
+         last = start;
+         float step = (float)(at - planned) * turn / 1000;

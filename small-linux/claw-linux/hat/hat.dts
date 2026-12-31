@@ -1,0 +1,32 @@
+// The sound of the ReSpeaker 2-Mics Pi HAT V2.0 for Linux. Its codec makes both clocks from a crystal of its own, the Pi follows. The kernel only carries samples: the two
+// "S/PDIF" ends are codecs without a single register, so no driver ever writes to the real one, and none can open the way to the loudspeaker. That does hat.c, over I2C
+/dts-v1/;
+/plugin/;
+&i2c1 { status = "okay"; clock-frequency = <100000>; };
+&i2s { status = "okay"; };
+&{/} {
+	hat_ears: hat-ears { compatible = "linux,spdif-dir"; #sound-dai-cells = <0>; };
+	hat_mouth: hat-mouth { compatible = "linux,spdif-dit"; #sound-dai-cells = <0>; };
+	hat {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "hat";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		simple-audio-card,dai-link@0 {
+			reg = <0>;
+			format = "i2s";
+			bitclock-master = <&ears_end>;
+			frame-master = <&ears_end>;
+			cpu { sound-dai = <&i2s>; };
+			ears_end: codec { sound-dai = <&hat_ears>; };
+		};
+		simple-audio-card,dai-link@1 {
+			reg = <1>;
+			format = "i2s";
+			bitclock-master = <&mouth_end>;
+			frame-master = <&mouth_end>;
+			cpu { sound-dai = <&i2s>; };
+			mouth_end: codec { sound-dai = <&hat_mouth>; };
+		};
+	};
+};

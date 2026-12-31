@@ -1,0 +1,150 @@
+Mouse and keyboard behind a fast hub (#160): each step of a split transfer is switched on one microframe before it has to be on the wire,
+counted from the microframe of the start. Linux does the same on this chip: next_active_frame in drivers/usb/dwc2/hcd.c
+--- a/include/circle/usb/dwhciframeschedper.h
++++ b/include/circle/usb/dwhciframeschedper.h
+@@ -56,7 +56,8 @@
+ 	u16 m_usFrameOffset;
+ #endif
+ 	u16 m_usNextFrame;
+-	u16	m_usStarted;			// the microframe of the start split
++	mutable u16 m_usStarted;		// the microframe in which the start split is on the wire
++	unsigned m_nAsk;			// the next question goes out so many microframes after it
+ 
+ 	DECLARE_CLASS_ALLOCATOR
+ };
+--- a/lib/usb/dwhciframeschedper.cpp
++++ b/lib/usb/dwhciframeschedper.cpp
+@@ -86,8 +86,8 @@
+ 		m_nTries = m_usNextFrame != 5 ? 3 : 2;
+ 		m_usNextFrame = (m_usNextFrame  + 2) & 7;
+ #else
+-		m_nTries = (m_usNextFrame & 7) != 5 ? 2 : 1;
+-		m_usFrameOffset = 2;
++		m_nTries = (m_usStarted & 7) != 5 ? 2 : 1;
++		m_nAsk = 2;
+ #endif
+ 		bResult = TRUE;
+ 		break;
+@@ -98,7 +98,7 @@
+ 		assert (m_usNextFrame != FRAME_UNSET);
+ 		m_usNextFrame = (m_usNextFrame + 1) & 7;
+ #else
+-		m_usFrameOffset = 1;
++		m_nAsk++;
+ #endif
+ 		break;
+ 
+@@ -115,6 +115,7 @@
+ }
+ 
+ extern volatile unsigned usb_split[8];
++volatile unsigned usb_every[4];			// the intervals that these devices ask for, in microframes
+ volatile unsigned usb_when[5][8];		// in microframes: 0 the start was answered so late, 1 an answer came so long after the start, 2 a "not ready" came so
+ 						// long after it, 3 in which microframe of the frame a poll began that got an answer, 4 the same for one given up
+ 
+@@ -122,8 +123,6 @@
+ {
+ 	CDWHCIRegister Now (DWHCI_HOST_FRM_NUM);
+ 	unsigned nNow = DWHCI_HOST_FRM_NUM_NUMBER (Now.Read ());
+-	if (m_nState == StateStartSplit)
+-		m_usStarted = m_usNextFrame;
+ 	unsigned nSince = (nNow - m_usStarted) & DWHCI_MAX_FRAME_NUMBER;
+ 	if (nSince > 7)
+ 		nSince = 7;
+@@ -221,15 +220,25 @@
+ 	CDWHCIRegister FrameNumber (DWHCI_HOST_FRM_NUM);
+ 	u16 usFrameNumber = DWHCI_HOST_FRM_NUM_NUMBER (FrameNumber.Read ());
+ 
+-	assert (m_usFrameOffset != FRAME_UNSET);
+-	m_usNextFrame = (usFrameNumber+m_usFrameOffset) & DWHCI_MAX_FRAME_NUMBER;
+-
+-	if (   m_nState == StateStartSplit
+-	    && (m_usNextFrame & 7) == 6)
++	// A step is switched on one microframe before it has to be on the wire. If it is switched on in the same one, the chip may
++	// be busy with another transfer already, and sends it two microframes later: the answer of the hub is gone by then
++	u16 usOnTheWire;
++	if (m_nState == StateStartSplit || m_nState == StatePeriodicDelay)
++	{
++		assert (m_usFrameOffset != FRAME_UNSET);
++		usOnTheWire = usFrameNumber + m_usFrameOffset + 1;
++		if ((usOnTheWire & 7) == 6)
++		{
++			usOnTheWire++;
++		}
++	}
++	else
+ 	{
+-		m_usNextFrame++;
++		usOnTheWire = m_usStarted + m_nAsk;
+ 	}
+ 
++	m_usNextFrame = (usOnTheWire - 1) & DWHCI_MAX_FRAME_NUMBER;
++
+ 	return m_usNextFrame;
+ }
+ 
+@@ -237,6 +246,15 @@
+ {
+ 	m_nState = StatePeriodicDelay;
+ 
++	for (unsigned i = 0; i < 4 && usb_every[i] != usFrameOffset; i++)
++	{
++		if (!usb_every[i])
++		{
++			usb_every[i] = usFrameOffset;
++			break;
++		}
++	}
++
+ 	m_usFrameOffset = usFrameOffset;
+ 	m_usNextFrame = FRAME_UNSET;
+ }
+@@ -246,7 +264,17 @@
+ boolean CDWHCIFrameSchedulerPeriodic::IsOddFrame (void) const
+ {
+ 	CDWHCIRegister FrameNumber (DWHCI_HOST_FRM_NUM);
++#ifndef USE_USB_SOF_INTR
+ 	return !!(FrameNumber.Read () & 1);
++#else
++	u16 usOnTheWire = (DWHCI_HOST_FRM_NUM_NUMBER (FrameNumber.Read ()) + 1) & DWHCI_MAX_FRAME_NUMBER;	// it is switched on now
++	if (m_nState == StateStartSplit)
++	{
++		m_usStarted = usOnTheWire;
++	}
++
++	return !!(usOnTheWire & 1);
++#endif
+ }
+ 
+ IMPLEMENT_CLASS_ALLOCATOR (CDWHCIFrameSchedulerPeriodic)
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -929,6 +929,28 @@
+ 	if (pFrameScheduler != 0)
+ 	{
+ 		usFrameNumber = pFrameScheduler->GetFrameNumber ();
++
++		// The next question to a hub has to be on the wire in the next microframe: it cannot wait for its beginning
++		CDWHCIRegister Now (DWHCI_HOST_FRM_NUM);
++		if (   pStageData->IsSplit ()
++		    && pStageData->IsPeriodic ()
++		    && !pStageData->IsIsochronous ()
++		    && ((DWHCI_HOST_FRM_NUM_NUMBER (Now.Read ()) - usFrameNumber) & DWHCI_MAX_FRAME_NUMBER) < DWHCI_MAX_FRAME_NUMBER/2)
++		{
++			unsigned nChannel = AllocateChannel ();
++			if (nChannel < m_nChannels)
++			{
++				pStageData->SetChannelNumber (nChannel);
++
++				assert (m_pStageData[nChannel] == 0);
++				m_pStageData[nChannel] = pStageData;
++
++				EnableChannelInterrupt (nChannel);
++				StartTransaction (pStageData);
++
++				return;
++			}
++		}
+ 	}
+ 	else
+ 	{

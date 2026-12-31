@@ -1,0 +1,315 @@
+With claw: the 3D part of a Pi 3 draws the large orb, and the display hardware lays the words over it (src/chip.h). Off until somebody says "chip on". After rest.patch
+
+--- a/src/pi/Makefile
++++ b/src/pi/Makefile
+@@ -1,6 +1,6 @@
+ # Makes kernel8-rpi4.img or kernel8.img in the current directory, for the board that Circle was made for. Called by ../../build, which says where everything is: LAB, CIRCLEHOME
+ CORE = console ears ears-file ears-math ears-mel ears-tidy ears-words flow hid letters letters-px mlkem pace phrase pointer said settings sound speech ssh text thai thai-font thai-words v3d
+-PI = main log card screen cores mic hat speaker usb net wifi web state shell listen remote times loops gpu bench update leave ralink ralink-air live
++PI = main log card screen cores mic hat speaker usb net wifi web state shell listen remote times loops gpu bench update leave ralink ralink-air live orb3d v3d-run
+ CRYPTO = monocypher monocypher-ed25519# from the tool box, for ssh. SHA-256 comes with wpa_supplicant
+ 
+ # For live.cpp: ../live is rtc-pi's core, an encoder and Mbed TLS
+--- a/src/pi/cores.cpp
++++ b/src/pi/cores.cpp
+@@ -6,6 +6,7 @@
+ #include "bars.h"
+ #include "calm.h"
+ #include "live.h"
++#include "chip.h"
+ #include "../core/pace.h"
+ #include <circle/memory.h>
+ #include <circle/multicore.h>
+@@ -112,6 +113,8 @@
+     return true;
+ }
+ 
++bool cores_think(void) { return think(false); }
++
+ static void wait_for_work(bool writer)                         // until somebody calls. If that is just now it is not lost: "wfi" sees it
+ {
+     asm volatile("msr DAIFSet, #2");
+@@ -317,14 +320,18 @@
+     flow_over(flow, over, NULL);
+     struct flow *const large = flow;
+     bool rests = false;                                        // claw: every other turn of the monitor is enough
++    bool by_chip = false;                                      // the 3D part has made this picture, or the one before: cores 2 and 3 are free then
+ 
+     for (;;) {
+         flow = large;
++        chip_turn();                                           // whatever is on the monitor: core 0 may want the 3D part back
++        if (cores_asked()) chip_hide();                        // it draws into our pages
+         if (run_errand(page)) {
+             if (claw) claw_orb(large, -1, NULL);                                // as if the system had just started: what it took says nothing about pictures
+             turn_look();                                       // the clock has not seen the monitor meanwhile
+             flow_over(flow, over, NULL);
+             last = second = clock_us(), shown_at = planned = turn_number(last), pictures = timed = 0, sum = 0;
++            by_chip = false;
+             quick = 1;                                         // the firmware is still the same, but the last change of the page is too long ago to count from
+         }
+         // The page changes when a turn begins. After that there are three of them, and nobody looks any more at the one that gets drawn now
+@@ -335,18 +342,19 @@
+         const uint64_t grace = waits ? (uint64_t)(turn * 800) : 0;
+         const auto plan = [&]() -> uint64_t {
+             const bool before = writes;
+-            writes = speech_thinks();
++            writes = speech_thinks() && !by_chip;              // a picture of the chip needs no core 3, so nothing has to wait for the text
+             if (writes && !before) slow = pace_writing(&pace, usual[1], usual[0], waits ? turn / 4 : 0, turn);
+-            const uint64_t at = shown_at + (uint64_t)(writes ? slow : rests && pace.turns < 2 ? 2 : pace.turns);
++            const int turns = by_chip ? pace.least : pace.turns;                       // how hot cores drew before says nothing about the chip
++            const uint64_t at = shown_at + (uint64_t)(writes ? slow : rests && turns < 2 ? 2 : turns);
+             return flip_time(at) + grace < clock_us() ? turn_number(clock_us()) + 1 : at;
+         };
+         uint64_t at = plan();
+         // Late enough that it shows the newest sound, and early enough to be ready. While somebody writes the time belongs together: then at once
+-        const uint64_t needs = (uint64_t)((most * 1.25f + 2) * 1000);
++        const uint64_t needs = (uint64_t)(((by_chip ? (float)chip_us() / 1000 : most) * 1.25f + 2) * 1000);
+         pause(writes || flip_time(at) < needs ? 0 : flip_time(at) - needs);
+-        if (!writes && speech_thinks()) at = plan();           // a phrase has come meanwhile
++        if (!writes && !by_chip && speech_thinks()) at = plan();           // a phrase has come meanwhile
+         flow_quality(flow, writes ? 8 : pace.cell);            // the coarse ones take less time, and that goes to the text
+-        __atomic_store_n(&needed, !writes, __ATOMIC_RELEASE);
++        __atomic_store_n(&needed, !writes && !by_chip, __ATOMIC_RELEASE);              // most likely this one is made as the one before
+         times_begin_picture(writes);
+         uint64_t start = clock_us();
+         float dt = (float)(start - last) / 1000000;            // for the sound. The picture moves on by the time at which it will be seen
+@@ -397,16 +405,34 @@
+         prepare(&heard, &m);
+         front.bar = look.bar ? (int)(at % 64) * (screen.w / 64) : -1;
+         uint32_t *to = screen_page(page);
++        if (!by_chip) chip_letters_stop();
+         if (claw && front.console) claw_orb(large, -1, NULL);
+-        else if (claw) flow = claw_orb(large, page, &to);
++        else if (claw && chip_letters_done()) flow = claw_orb(large, page, &to);       // not while core 1 still reads the words of the view that it would give back
+         live_before(!claw || front.console);
+         l.smaller = claw && flow != large ? claw_smaller() : 0;    // around the small orb there is little room for flames
+-        flow_frame(flow, &l, to, screen.pitch);
+-        for (int part = 0; part < FLOW_STEPS; part++) {
+-            if (stop) never_again();
+-            together(part);
++        // The 3D part draws the large orb and nothing else: with a pointer, a console, or somebody who looks from a browser the cores do it, as always
++        const bool chip_before = by_chip;
++        const bool could = claw && flow == large && !l.box && !l.flip && !front.console && !front.said && !front.pointer && front.bar < 0 && !still_there() && !live_watched() && chip_ready();
++        by_chip = could && chip_begin(&l, claw_muted());
++        const bool begun = by_chip;
++        if (begun) {
++            __atomic_store_n(&needed, false, __ATOMIC_RELEASE);
++            free_until(flip_time(at) - 3000);                  // for speech, but only what ends in time
+             turn_look();
++            by_chip = chip_wait(flip_time(at) + grace);        // false: it is stuck. Then the cores make this picture, from the same numbers
++            turn_look();
++            if (!by_chip) free_until(0);
+         }
++        if (!by_chip) {
++            chip_letters_stop();
++            __atomic_store_n(&needed, !writes, __ATOMIC_RELEASE);                      // core 3 comes after its piece of speech
++            flow_frame(flow, &l, to, screen.pitch);
++            for (int part = 0; part < FLOW_STEPS; part++) {
++                if (stop) never_again();
++                together(part);
++                turn_look();
++            }
++        }
+         if (claw && !front.console) claw_points(page);
+         if (live_after()) CMultiCoreSupport::SendIPI(WRITER, IPI_USER);
+         if (still_draw(page) && claw) claw_orb(large, -1, NULL);
+@@ -415,10 +441,12 @@
+         const float took = (float)(end - start) / 1000;
+         float &lately = usual[writes];
+         // If the text has become ready during this picture, core 3 has helped with the rest of it: that is not the time of two cores
+-        if (!writes || speech_thinks()) lately += (lately && took > 2 * lately ? lately : took - lately) / (lately ? 8 : 1);
+-        if (!writes) most = took > most ? took : most - (most - took) / 256;
++        // Pictures of the chip say nothing about the cores, and one that it has begun and the cores have made took both times
++        if (!begun && (!writes || speech_thinks())) lately += (lately && took > 2 * lately ? lately : took - lately) / (lately ? 8 : 1);
++        if (!writes && !begun) most = took > most ? took : most - (most - took) / 256;
+         const bool late = end > flip_time(at) + grace + (uint64_t)(turn * 1000 / 64);
+         if (late) at = turn_number(end) + 1;                   // not now: the monitor is in the middle of a picture
++        if (could && !by_chip) chip_letters_ahead(flip_time(at));      // its first picture needs all of the words
+         pause(flip_time(at));
+         // Core 1 would stand in the call until the page changes, and nobody would help with the speech. If it asks later, but before the same change, then
+         // nothing is different on the monitor, and it helps until then. Core 2 does so until the page has changed. The clock may be off, so it is so many turns
+@@ -433,7 +461,7 @@
+         if (stop) never_again();
+         times_picture((uint32_t)(end - start));
+         const uint64_t asked = clock_us();
+-        const bool flipped = screen_flip(page);
++        const bool flipped = by_chip ? chip_show() : screen_flip(page);
+         const uint32_t answer = (uint32_t)(clock_us() - asked);
+         times_flip(answer);
+         // After many quick answers one that takes clearly longer than a turn, as none does that only waits for the monitor: somebody else's question was in the
+@@ -449,18 +477,20 @@
+         shown_at = turn_number(taken + (uint64_t)(turn * 100));    // the clock follows the monitor and may have gone back a little
+         const bool odd = shown_at != planned;
+         times_held((unsigned)(shown_at - before), odd);        // for the page before this one
+-        if (flipped) seen = page, page = (page + 1) % screen.pages;
++        if (by_chip) { }                                       // it has pages of its own, and ours stay as they are below them
++        else if (flipped) seen = page, page = (page + 1) % screen.pages;
+         else if (refused) page = seen;                         // twice: the one that gets drawn next has to be one that somebody sees, torn or not
+-        refused = !flipped;                                    // once: the same page again. The monitor does not show it, and it may still show the other two
++        if (!by_chip) refused = !flipped;                                    // once: the same page again. The monitor does not show it, and it may still show the other two
+ 
+-        if (!writes) sum += took, timed++;
++        if (!writes && !begun) sum += took, timed++;
+         pictures++;
+-        if (late && !writes) pace_late(&pace, lately + (waits || once ? 0 : (float)answer / 1000), turn);        // a firmware may also need some ms for each answer
++        if (late && !writes && !begun && !chip_before) pace_late(&pace, lately + (waits || once ? 0 : (float)answer / 1000), turn);        // a firmware may also need some ms for each answer
+         // Pictures that take longer than those of the last phrase, because of another look, may be in time and leave nothing for the text. If they are
+         // not late it has to be clearer than at the start of a phrase, or those that are near the limit would change in the middle of it
+         else if (const int more = writes ? pace_writing(&pace, late ? lately : lately * 0.92f, 0, waits ? turn / 4 : 0, turn) : 0; more > slow) slow = more;
+         const bool full = end - second >= 1000000;
+         if (full) pace_second(&pace, timed ? sum / (float)timed : 0, turn);
++        if (by_chip != chip_before || begun != by_chip) quick = 1, waits = false;      // another message, so another kind of answer. How long the cores need stays known
+         alone me(status_lock);
+         drawn.sound = heard;
+         if (!drawn.frames) drawn.since = now();
+@@ -471,6 +501,7 @@
+         if (!full) continue;
+         drawn.fps = (float)pictures * 1000000 / (float)(end - second);
+         if (timed) drawn.ms = sum / (float)timed;
++        else if (by_chip) drawn.ms = (float)chip_us() / 1000;
+         pictures = timed = 0, sum = 0, second = end;
+     }
+ }
+@@ -542,6 +573,7 @@
+         for (int page = 0; page < screen.pages; page++)
+             for (int y = y0; y < y1; y++)
+                 memcpy((char *)screen_page(page) + screen.pitch * y, rows + (y - y0) * screen.w, screen.w * 4);
++        chip_panic(rows, y0, y1);                              // they may lie over our pages
+     }
+     asm volatile("dsb sy");
+ }
+--- a/src/pi/gpu.cpp
++++ b/src/pi/gpu.cpp
+@@ -5,6 +5,7 @@
+ // beside our own page? The message is described here by facts from Linux (vc4_firmware_kms.c: which field is where), none of its code.
+ // "gpu": the 3D part of a Raspberry Pi 3 fills a page and draws a triangle. The lists for it are made in ../core/v3d.c, which names its sources.
+ #include "shell.h"
++#include "chip.h"
+ #include "../core/v3d.h"
+ #include <circle/bcm2835.h>
+ #include <circle/bcmpropertytags.h>
+@@ -119,9 +120,9 @@
+ 
+ // What the display hardware is showing now, from its own lists (Linux: vc4_regs.h, for the numbers). Only looks. The answer of the firmware is a
+ // promise, this is the proof
+-struct shown { int w, h, layers; bool small, line; };
++struct shown { int w, h, layers; bool small, line; };         // small, line: a layer gets its pixels from the first of these places, from the second
+ 
+-static bool look_at_display(struct shown *s)
++static bool look_at_display(struct shown *s, const void *one = small, size_t one_n = sizeof small, const void *two = line, size_t two_n = sizeof line)
+ {
+     *s = { };
+ #if RASPPI == 3
+@@ -142,9 +143,9 @@
+             s->layers++;
+             for (unsigned k = 1; k < size; k++) {
+                 const uint32_t v = read32(display + 0x2000 + 4 * (at + k)) & 0x3fffffff;
+-                const uint32_t a = bus(small) & 0x3fffffff, b = bus(line) & 0x3fffffff;
+-                s->small |= v >= a && v < a + sizeof small;
+-                s->line |= v >= b && v < b + sizeof line;
++                const uint32_t a = bus(one) & 0x3fffffff, b = bus(two) & 0x3fffffff;
++                s->small |= v >= a && v < a + one_n;
++                s->line |= v >= b && v < b + two_n;
+             }
+             at += size;
+         }
+@@ -212,6 +213,7 @@
+     }
+     if (*w[1] && strcmp(w[1], "on")) return s->print("layer, or: layer off\n");
+     if (!screen.w) return s->print("there is no picture to put it on\n");
++    if (chip_busy()) return s->print("the 3D part draws the orb just now: \"chip off\" first\n");
+     if (layer_there) return tell_shown(s);
+     layer_wanted = layer_there = true;                         // no other shell begins as well
+     find_monitor();
+@@ -248,6 +250,7 @@
+ static void set(unsigned r, uint32_t v) { write32(ARM_IO_BASE + 0xC00000 + r, v); }
+ 
+ static struct v3d_work work __attribute__((aligned(4096)));    // far below the first multiple of 256 MB, as all of our program
++static bool gpu_probes;                                        // "gpu" is at work
+ static uint32_t *room;                                         // for the page, with GUARD more pixels at both ends that nobody may touch
+ static struct v3d_page page;
+ enum { GUARD = 16384, UNTOUCHED = 0x5afe5afe };
+@@ -384,11 +387,11 @@
+ 
+ void gpu_probe(Shell *s, char **)
+ {
+-    static bool busy;
+-    if (busy) return s->print("another shell does that just now\n");
++    if (gpu_probes) return s->print("another shell does that just now\n");
++    if (chip_busy()) return s->print("the 3D part draws the orb just now: \"chip off\" first\n");
+     page.w = screen.w ? (screen.w + 15) & ~15 : 1280, page.h = screen.w ? screen.h : 720;
+     if (!v3d_tiles(&page)) return s->print("a page of %dx%d is too large for this test\n", page.w, page.h);
+-    busy = true;
++    gpu_probes = true;
+     if (!room) {                                               // kept for ever: if the hardware is late nobody else has this memory, and Circle would not reuse it
+         uint32_t *p = new uint32_t[(size_t)page.w * page.h + 2 * GUARD + 1024];
+         room = p ? (uint32_t *)(((uintptr_t)p + 4095) & ~(uintptr_t)4095) : NULL;
+@@ -396,7 +399,7 @@
+     }
+     if (room) probe(s);
+     else s->print("there is not enough memory\n");
+-    busy = false;
++    gpu_probes = false;
+ }
+ 
+ #else
+@@ -407,3 +410,5 @@
+ }
+ 
+ #endif
++
++#include "chip.cpp"
+--- a/src/pi/main.cpp
++++ b/src/pi/main.cpp
+@@ -2,6 +2,7 @@
+ // everything else after it.
+ #include "pi.h"
+ #include "still.h"
++#include "chip.h"
+ 
+ const char *still_version(void) { return VERSION; }
+ #include "live.h"
+@@ -241,6 +242,7 @@
+     if (screen_open(settings.width, settings.height)) {
+         shell_start(NULL);
+         cores_start();
++        chip_start();                                          // off until somebody says "chip on"
+     } else {
+         say("screen: the firmware gives no memory for a picture");
+     }
+--- a/src/pi/shell.cpp
++++ b/src/pi/shell.cpp
+@@ -2,6 +2,7 @@
+ // comes in with ssh (remote.cpp). All of them show the log, too.
+ #include "shell.h"
+ #include "claw.h"
++#include "chip.h"
+ #include "../core/loops.h"
+ #include <circle/memory.h>
+ #include <circle/sched/scheduler.h>
+@@ -452,6 +453,7 @@
+     { "reboot", "", "starts again", again },
+     { "layer", "[off]", "tries whether the display hardware enlarges a small picture over ours, for a minute", gpu_layer },
+     { "gpu", "", "tries whether the 3D part of a Raspberry Pi 3 draws for us, and how fast", gpu_probe },
++    { "chip", "[on|off|try [hang]]", "with claw: the 3D part draws the large orb, and the cores rest. try: step by step, beside the cores. hang: also how it comes back", chip_command },
+     { "stand", "SECONDS [deaf]", "core 0 does nothing else for so long, to see what the monitor says then. deaf: without interrupts", stand },
+     { "crash", "", "breaks the system, to see what it looks like. Only the power switch helps after that, or the watchdog after \"try\"", crash },
+     { "loops", "[auto|old|new|deep]", "which loops suit this processor, and how fast each one was at the start", loops },
+--- a/src/pi/update.cpp
++++ b/src/pi/update.cpp
+@@ -9,6 +9,7 @@
+ // Where things lie. Circle leaves the first 512 KB alone, but for a few words that the firmware has put there and a table at 0x70000 (Pi 4). The 16 MB
+ // behind them are for the system, which needs less than half of them: a copy of the new one waits in the other half until somebody wants to keep it.
+ #include "shell.h"
++#include "chip.h"
+ #include "../core/ssh.h"
+ #include <circle/bcm2835.h>
+ #include <circle/bcmpropertytags.h>
+@@ -261,6 +262,7 @@
+         cores_leave(other_core);
+         next += 10000;
+     }
++    chip_leave();                                              // else the 3D part and the layers go on in the memory of the next system
+     if (feeds) watchdog.Start();
+     else watchdog.Stop();                                      // this system may have been on trial itself
+     leaves("a new system was sent");

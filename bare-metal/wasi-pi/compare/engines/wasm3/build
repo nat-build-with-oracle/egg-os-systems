@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# wasm3 as its own CMakeLists.txt builds a release, without WASI and tracing: those come from us. One thread only, so nothing is local to a thread.
+# By clang: for this processor it has preserve_none, the convention that wasm3 takes between its instructions if there is one, and Arm's GCC 15 has not
+set -euo pipefail
+clang="clang --target=aarch64-none-elf -isystem $(dirname "$(command -v "$CC")")/../aarch64-none-elf/include"
+release="-O3 -fomit-frame-pointer -fno-stack-check -fno-stack-protector -fno-asynchronous-unwind-tables"
+settings="-std=gnu11 -DM3_THREAD_LOCAL= -DM3_HAS_THREAD_LOCAL=0"
+
+way() {                                                        # way SOURCE NAME [OPTION ...]
+  local source=$1 name=$2 f
+  shift 2
+  mkdir -p "$name"
+  rm -f "$name"/*.o "$name.a"
+  for f in bind code compile core deterministic env exec function info module parse snapshot validate xxh64; do
+    $clang $FLAGS $release $settings "$@" -c "$source/m3_$f.c" -o "$name/m3_$f.o" &
+  done
+  $CC $FLAGS -O2 $settings "$@" -Wall -Wextra -Wno-unused-parameter -I"$source" -I"$LAB" -c "$HERE/adapter.c" -o "$name/adapter.o"
+  [[ $* != *SUSPEND* ]] || $CC $FLAGS -c "$HERE/clock.S" -o "$name/clock.o"
+  for f in $(jobs -p); do wait "$f"; done
+  $AR rcs "$name.a" "$name"/*.o
+}
+# As the kernel has it: with ../../../patches
+mkdir -p ours
+cp "$SOURCES"/wasm3/source/*.[ch] ours/
+(cd ours && for p in "$LAB"/../patches/*.patch; do git apply -p2 "$p"; done)
+way ours wasm3
+way ours wasm3-suspend -DSUSPEND -Dd_m3HasSnapshots=0          # to save a paused program is another thing, and takes time when a program gets loaded
+way "$SOURCES/wasm3/source" wasm3-unpatched -DUNPATCHED        # as it comes from its people
+
+# As it is, some modules go on although they should stop: one operation on a large region takes long, and nothing looks meanwhile. This is what it takes to close that, with 1 MB of the stack for a program
+mkdir -p limits
+cp ours/*.[ch] limits/
+(cd limits && git apply -p2 "$HERE/limits.patch")
+way limits wasm3-limits -DSUSPEND -DLIMITS -Dd_m3HasSnapshots=0 -Dd_m3MaxNativeStack=1048576
+
+# WRONG=1: one more, wrong on purpose. How many random programs notice it? wrong.patch says more
+[ -n "${WRONG:-}" ] || exit 0
+mkdir -p wrong
+cp ours/*.[ch] wrong/
+(cd wrong && git apply -p2 "$HERE/wrong.patch")
+way wrong wasm3-wrong

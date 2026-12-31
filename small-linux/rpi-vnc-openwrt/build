@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# rpi-vnc-openwrt: from the sources and OpenWrt's packages to the image for an SD card. One command, no hand steps.
+#
+#   ./build            tools + openwrt + program + drivers + image (a step is skipped when its result is there and
+#                      nothing it is made of has changed; the image is made each time)
+#   ./build tools      the docker image with QEMU and all that OpenWrt's image builder wants; QEMU gets compiled, once
+#   ./build openwrt    OpenWrt's image builder and its compiler (SDK), and the sources of Cat Lab OS
+#   ./build cat-lab    only the sources of Cat Lab OS: "web/build emulator" needs no more than these
+#   ./build program    our program, for cable and for Wi-Fi: .work/viewer/cable and wifi (again, when a source is newer)
+#   ./build drivers    those of the official touch displays that OpenWrt does not have: .work/drivers/*.ko
+#   ./build image      .work/out/rpi-vnc-openwrt.img, with the program and the files of image/ and card/ as they are now
+#   ./build shell      a shell in the tool box
+#
+# Everything lands in .work/ next to this script. Nothing is installed on the host. It needs git, curl, docker with buildx, and an x86
+# processor with 64 bits (OpenWrt's compiler is made for that one). BUILD_MEMORY=4g: "tools" does not take more memory than that.
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${RPI_VNC_WORK:-$lab/.work}
+
+openwrt=https://downloads.openwrt.org/releases/25.12.7/targets/bcm27xx
+builder4=(bcm2711/openwrt-imagebuilder-25.12.7-bcm27xx-bcm2711.Linux-x86_64.tar.zst 962c4590e333a2f20c44963d295ddd9bca5e35e9d3582b0b0fbd938e9d546717)
+# The compiler: it knows the kernel of the card, for the drivers
+sdk=(bcm2711/openwrt-sdk-25.12.7-bcm27xx-bcm2711_gcc-14.3.0_musl.Linux-x86_64.tar.zst 8b3a13f5ab99037556db6bd52e3c0e337b44f817d222e65cddde322cf31c4d50)
+# Raspberry Pi's Linux 6.12, for a few drivers: image/drivers
+linux=https://raw.githubusercontent.com/raspberrypi/linux/73f9ff1d14b6117a23b9e089aa1481598ac8eb66/drivers
+# The desktop, the viewer and the settings are those of the version without an operating system
+cat_lab=https://github.com/Soul-Brews-Studio/rpi-vnc-baremetal
+cat_lab_commit=735755e7341d7e9470f61143fd8f58fa60a511ff
+
+tools_tag=rpi-vnc-openwrt-tools:$(cat "$lab"/tools/{Dockerfile,qemu.patch,qemu/pi3.patch} "$lab"/tools/qemu/hw/sd/* "$lab"/tools/qemu/include/hw/sd/* | sha256sum | cut -c1-12)
+
+tools() {
+  if ! docker image inspect "$tools_tag" > /dev/null 2>&1; then
+    [ "$(uname -m)" = x86_64 ] || { echo "the tool box can only be made on a 64-bit x86 computer; this one is $(uname -m)" >&2; exit 1; }
+    docker buildx version > /dev/null 2>&1 || { echo "the tool box needs docker with buildx (docker buildx version should answer)" >&2; exit 1; }
+    docker build -t "$tools_tag" ${BUILD_MEMORY:+--resource memory="$BUILD_MEMORY" --resource memory-swap="$BUILD_MEMORY"} "$lab/tools"
+  fi
+  echo "$tools_tag" > "$work/tools-tag"
+}
+
+# Runs a command in the tool box, as the calling user, with the lab at /lab and .work at /work. in_tools [docker's options] -- COMMAND
+in_tools() {
+  local more=()
+  while [ "$1" != -- ]; do more+=("$1"); shift; done
+  shift
+  [ "$(cat "$work/tools-tag" 2> /dev/null)" = "$tools_tag" ] || tools
+  local link                                                   # a folder in .work may be a link to another place: there it is the same path
+  for link in "$work"/cat-lab "$work"/openwrt/*; do
+    [ ! -L "$link" ] || more+=(-v "$(realpath "$link"):$(readlink "$link"):ro")
+  done
+  docker run --rm -i --user "$(id -u):$(id -g)" --name "owrt-image-build-$$" --memory 3g --memory-swap 3g --cpus "$(($(nproc) < 4 ? $(nproc) : 4))" \
+    -v "$lab:/lab:ro" -v "$work:/work" -e COMMIT="$(commit)" "${more[@]}" "$tools_tag" "$@"
+}
+
+# What the card says about its source
+commit() {
+  local id
+  if ! id=$(git -C "$lab" rev-parse HEAD 2> /dev/null) || [ -n "$(git -C "$lab" rev-parse --show-prefix)" ]; then echo "unknown (not built in a git checkout)"
+  elif [ -n "$(git -C "$lab" status --porcelain)" ]; then echo "$id, changed"
+  else echo "$id"; fi
+}
+
+unpack() {                                                     # unpack NAME FILE SHA256: from OpenWrt to .work/openwrt/NAME
+  local at=$work/openwrt/$1 file=$work/openwrt/download/${2##*/} new=$work/openwrt/$1.new
+  [ ! -L "$at" ] && [ "$(cat "$at/made-with" 2> /dev/null)" != "$3" ] || return 0      # there, and of this version. A link is your own doing
+  mkdir -p "$work/openwrt/download"
+  [ -f "$file" ] || { curl -fL -o "$file.part" "$openwrt/$2" && mv "$file.part" "$file"; }
+  echo "$3  $file" | sha256sum -c --quiet || exit 1
+  rm -rf "$new" "$at"
+  mkdir -p "$new"
+  in_tools -- tar -xf "/work/openwrt/download/${2##*/}" -C "/work/openwrt/$1.new" --strip-components=1
+  echo "$3" > "$new/made-with"
+  mv "$new" "$at"
+}
+
+openwrt() {
+  unpack ib4 "${builder4[@]}"
+  unpack sdk "${sdk[@]}"
+  cat_lab
+}
+
+cat_lab() {
+  local at=$work/cat-lab is
+  if [ ! -e "$at" ]; then
+    [ -d "$at.new/.git" ] || git clone -q "$cat_lab" "$at.new"
+    git -C "$at.new" -c advice.detachedHead=false checkout -q "$cat_lab_commit"
+    mv "$at.new" "$at"
+  fi
+  local its=(git --git-dir="$at/.git" --work-tree="$at" -c advice.detachedHead=false)      # never the repository around .work/
+  is=$("${its[@]}" rev-parse HEAD 2> /dev/null || echo unknown)
+  [ "$is" != "$cat_lab_commit" ] || return 0
+  if [ -L "$at" ]; then echo ".work/cat-lab is your own link: Cat Lab OS at commit $is, not $cat_lab_commit" >&2; return; fi
+  echo "Cat Lab OS in .work/cat-lab goes from commit $is to $cat_lab_commit. To build with another one, make .work/cat-lab a link to it" >&2
+  "${its[@]}" cat-file -e "$cat_lab_commit^{commit}" 2> /dev/null || "${its[@]}" fetch -q origin
+  "${its[@]}" checkout -q "$cat_lab_commit"
+}
+
+program() {
+  local at=$work/viewer made newer
+  made="${sdk[1]} $(realpath "$work/cat-lab")"                 # a link to another Cat Lab OS: its files may be older than the last build
+  if [ -x "$at/cable" ] && [ -x "$at/wifi" ] && [ "$(cat "$at/made-with" 2> /dev/null)" = "$made" ]; then
+    newer=$(find -L "$lab/src" "$work/cat-lab/src" -type f -newer "$at/cable" -print -quit)
+    [ -n "$newer" ] || return 0
+  else
+    rm -rf "$at/obj"                                           # its pictures, too
+  fi
+  mkdir -p "$lab/.work"                                        # where the next line puts it: /lab itself is read-only
+  in_tools -v "$work:/lab/.work" -- /lab/src/linux/build
+  echo "$made" > "$at/made-with"
+}
+
+drivers() {
+  local made sum file at=$work/drivers
+  made=$({ cat "$lab/image/drivers" "$lab/tools/make-drivers.sh"; echo "${sdk[1]}"; } | sha256sum)
+  [ "$(cat "$at/made-with" 2> /dev/null)" != "$made" ] || return 0
+  mkdir -p "$at"
+  while read -r sum file; do
+    [ -f "$at/${file##*/}" ] || curl -sSfL -o "$at/${file##*/}" "$linux/$file"
+    echo "$sum  $at/${file##*/}" | sha256sum -c --quiet || exit 1
+  done < <(sed '/^#/d; /^$/d' "$lab/image/drivers")
+  in_tools -- /lab/tools/make-drivers.sh
+  echo "$made" > "$at/made-with"
+}
+
+# A Pi that runs keeps the card it was started with
+image() { in_tools -v "$(realpath "$work/openwrt/ib4"):/builder" -v "$(realpath "${VIEWER:-$work/viewer}"):/viewer:ro" -- /lab/tools/make-image.sh; }
+
+mkdir -p "$work"
+case "${1:-all}" in
+  tools) tools ;;
+  openwrt) openwrt ;;
+  cat-lab) cat_lab ;;
+  program) program ;;
+  drivers) drivers ;;
+  image) drivers; image ;;
+  shell) shift; in_tools -t -- "${@:-bash}" ;;
+  all) tools; openwrt; program; drivers; image ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
+esac

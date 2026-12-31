@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# WARP: its compiler and its runtime for a processor without an operating system, as its own CMakeLists.txt lists the files. Two ways to run it: without and with
+# the flag that stops a program. WALL=1: a third one, as it would run where the MMU does the checking
+set -euo pipefail
+rm -f ./*.a
+[ ! -d src ] || rm -r src
+cp -r "$SOURCES/warp/src" .
+git apply "$HERE"/*.patch
+common="-I. -I$LAB -std=c++14 -DNDEBUG -DJIT_TARGET_AARCH64 -DBUILTIN_FUNCTIONS=0 -Wall -Wextra"
+checks="-DACTIVE_STACK_OVERFLOW_CHECK=1 -DLINEAR_MEMORY_BOUNDS_CHECKS=1"
+wall="-DACTIVE_STACK_OVERFLOW_CHECK=0 -DLINEAR_MEMORY_BOUNDS_CHECKS=0 -DEAGER_ALLOCATION=1 -DWASI_PI_WALL"
+way() {                                                        # way NAME "WHAT IT IS" SETTINGS: what has to be compiled for it
+  local at=objects-$1 f
+  mkdir -p "$at"
+  for f in src/core/common/*.cpp src/core/runtime/*.cpp src/core/compiler/*.cpp src/core/compiler/{common,frontend}/*.cpp src/core/compiler/backend/*.cpp src/core/compiler/backend/aarch64/*.cpp; do
+    echo "$CXX $FLAGS -O2 $common $3 -c $f -o $at/$(basename "${f%.cpp}").o"
+  done
+  echo "$CXX $FLAGS -O2 $common $3 -Wno-unused-parameter -Wno-missing-field-initializers -c $HERE/adapter.cpp -o $at/adapter.o"
+  echo "extern \"C\" const char engine_name[]; const char engine_name[] = \"WARP 5.0.0 and four changes (25277225), compiles on the Pi$2\";" > "$at/name.cpp"
+  echo "$CXX $FLAGS -c $at/name.cpp -o $at/name.o"
+  echo "$CC $FLAGS -c $HERE/clock.S -o $at/clock.o"
+}
+{
+  way warp "" "$checks -DINTERRUPTION_REQUEST=0"
+  way warp-stop ", stopped by a clock" "$checks -DINTERRUPTION_REQUEST=1"
+  [ -z "${WALL:-}" ] || way warp-wall ", without checks of its own" "$wall -DINTERRUPTION_REQUEST=0"          # not a fair one: here is no wall. See adapter.cpp
+} | xargs -P "${JOBS:-8}" -d '\n' -n 1 sh -c 'exec $0'        # its files are large for a compiler: not all at once
+for at in objects-*; do $AR rcs "${at#objects-}.a" "$at"/*.o; done

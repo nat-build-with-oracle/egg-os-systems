@@ -1,0 +1,595 @@
+diff --git a/include/circle/bcm54213.h b/include/circle/bcm54213.h
+index 02989ef0..54b88d73 100644
+--- a/include/circle/bcm54213.h
++++ b/include/circle/bcm54213.h
+@@ -87,6 +87,9 @@ public:
+ 	// pBuffer must have size FRAME_BUFFER_SIZE
+ 	boolean ReceiveFrame (void *pBuffer, unsigned *pResultLength);
+ 
++	// Sleeps until the next interrupt, a frame triggers one too. Returns at once, if there is a frame already.
++	void SleepUntilInterrupt (void);
++
+ 	// returns TRUE if PHY link is up
+ 	boolean IsLinkUp (void);
+ 
+diff --git a/include/circle/net/tcpconnection.h b/include/circle/net/tcpconnection.h
+index 4d6c1ba9..e8a87e43 100644
+--- a/include/circle/net/tcpconnection.h
++++ b/include/circle/net/tcpconnection.h
+@@ -124,6 +124,8 @@ private:
+ 	
+ 	u32 CalculateISN (void);
+ 	
++	u32 ReceiveWindow (void) const;		// smaller by what waits to be read (section 3.7)
++
+ 	void StartTimer (unsigned nTimer, unsigned nHZ);
+ 	void StopTimer (unsigned nTimer);
+ 	void TimerHandler (unsigned nTimer);
+@@ -174,6 +176,7 @@ private:
+ 	// Receive Sequence Variables
+ 	u32 m_nRCV_NXT;		// receive next
+ 	u32 m_nRCV_WND;		// receive window
++	u32 m_nRCV_Edge;	// its end, as the other side knows it
+ 	//u16 m_nRCV_UP;	// receive urgent pointer
+ 	u32 m_nIRS;		// initial receive sequence number
+ 
+diff --git a/include/circle/usb/usbdevicefactory.h b/include/circle/usb/usbdevicefactory.h
+index b0ca55f4..c42ba455 100644
+--- a/include/circle/usb/usbdevicefactory.h
++++ b/include/circle/usb/usbdevicefactory.h
+@@ -37,6 +37,10 @@ class CUSBDeviceFactory
+ public:
+ 	static CUSBFunction *GetDevice (CUSBFunction *pParent, CString *pName);
+ 
++	// an application can bring its own driver for HID devices: keyboards, mice and so on
++	typedef CUSBFunction *THIDFactory (CUSBFunction *pParent);
++	static void RegisterHIDFactory (THIDFactory *pFactory);
++
+ private:
+ 	// for "int3-0-0" devices
+ 	static CUSBFunction *GetGenericHIDDevice (CUSBFunction *pParent);
+diff --git a/include/circle/usb/usbhostcontroller.h b/include/circle/usb/usbhostcontroller.h
+index 71c52395..b44c1221 100644
+--- a/include/circle/usb/usbhostcontroller.h
++++ b/include/circle/usb/usbhostcontroller.h
+@@ -78,6 +78,9 @@ public:
+ 	// returns TRUE if device tree might have been updated (always TRUE on first call)
+ 	boolean UpdatePlugAndPlay (void) override;
+ 
++	// other tasks go on meanwhile, if NO_BUSY_WAIT is defined
++	static void MsDelay (unsigned nMilliSeconds);
++
+ #if RASPPI <= 4
+ 	static boolean IsActive (void)
+ 	{
+diff --git a/lib/bcm54213.cpp b/lib/bcm54213.cpp
+index 19b03a57..6d195fb2 100644
+--- a/lib/bcm54213.cpp
++++ b/lib/bcm54213.cpp
+@@ -773,6 +773,22 @@ boolean CBcm54213Device::SendFrame (const void *pBuffer, unsigned nLength)
+ 	return TRUE;
+ }
+ 
++void CBcm54213Device::SleepUntilInterrupt (void)
++{
++	const TGEnetRxRing *ring = &m_rx_rings[GENET_DESC_INDEX];
++
++	intrl2_0_writel (UMAC_IRQ_RXDMA_DONE, INTRL2_CPU_CLEAR);
++	intrl2_0_writel (UMAC_IRQ_RXDMA_DONE, INTRL2_CPU_MASK_CLEAR);
++
++	// "wfi" does not sleep, when an interrupt came in between
++	asm volatile ("msr DAIFSet, #2");
++	if ((rdma_ring_readl (ring->index, RDMA_PROD_INDEX) & DMA_P_INDEX_MASK) == (ring->c_index & DMA_C_INDEX_MASK))
++	{
++		asm volatile ("dsb sy; wfi");
++	}
++	asm volatile ("msr DAIFClr, #2");
++}
++
+ boolean CBcm54213Device::ReceiveFrame (void *pBuffer, unsigned *pResultLength)
+ {
+ 	assert (pBuffer != 0);
+@@ -1583,6 +1599,10 @@ void CBcm54213Device::InterruptHandler0 (void)
+ 	// clear interrupts
+ 	intrl2_0_writel(status, INTRL2_CPU_CLEAR);
+ 
++	if (status & UMAC_IRQ_RXDMA_DONE) {	// see SleepUntilInterrupt()
++		intrl2_0_writel(UMAC_IRQ_RXDMA_DONE, INTRL2_CPU_MASK_SET);
++	}
++
+ 	if (status & UMAC_IRQ_TXDMA_DONE) {
+ 		m_TxSpinLock.Acquire ();
+ 
+diff --git a/lib/net/dhcpclient.cpp b/lib/net/dhcpclient.cpp
+index cad21776..6b6761bd 100644
+--- a/lib/net/dhcpclient.cpp
++++ b/lib/net/dhcpclient.cpp
+@@ -30,7 +30,7 @@
+ #include <circle/macros.h>
+ #include <assert.h>
+ 
+-#define RESTART_DELAY		60		// seconds
++#define RESTART_DELAY		1		// seconds
+ 
+ #define DHCP_PORT_SERVER	67
+ #define DHCP_PORT_CLIENT	68
+@@ -103,7 +103,7 @@ PACKED;
+ static const char FromDHCPClient[] = "dhcp";
+ 
+ #define MAX_TRIES	4
+-const unsigned CDHCPClient::s_TimeoutHZ[MAX_TRIES] = {4*HZ, 8*HZ, 16*HZ, 32*HZ};
++const unsigned CDHCPClient::s_TimeoutHZ[MAX_TRIES] = {2*HZ, 3*HZ, 4*HZ, 5*HZ};
+ 
+ CDHCPClient::CDHCPClient (CNetSubSystem *pNetSubSystem, const char *pHostname)
+ :	m_pNetSubSystem (pNetSubSystem),
+@@ -157,6 +157,7 @@ void CDHCPClient::Run (void)
+ 	
+ 	BoundState:
+ 		m_nBoundSince = CTimer::Get ()->GetUptime ();
++		unsigned nSecondsDown = 0;
+ 
+ 		while (CTimer::Get ()->GetUptime () - m_nBoundSince < m_nRenewalTimeValue)
+ 		{
+@@ -167,7 +168,22 @@ void CDHCPClient::Run (void)
+ 				CScheduler::Get ()->Yield ();
+ 			}
+ 
+-			CScheduler::Get ()->Sleep (10);
++			CScheduler::Get ()->Sleep (1);
++
++			// after a while without a cable it may be another network
++			if (!m_pNetSubSystem->GetNetDeviceLayer ()->IsRunning ())
++			{
++				nSecondsDown++;
++			}
++			else if (nSecondsDown < 3)
++			{
++				nSecondsDown = 0;
++			}
++			else
++			{
++				HaltNetwork ();
++				goto InitState;
++			}
+ 		}
+ 
+ 	//RenewingState:
+@@ -786,11 +802,9 @@ void CDHCPClient::ScanOptions (const u8 *pOptions, unsigned nOptionsSize)
+ 
+ boolean CDHCPClient::CheckConfig (void)
+ {
+-	// all addresses and netmask must be set
++	// address and netmask must be set, a small network may have no router and no DNS server
+ 	if (   m_nRxYIAddr     == 0
+-	    || m_nRxSubnetMask == 0
+-	    || m_nRxRouter     == 0
+-	    || m_nRxDNSServer  == 0)
++	    || m_nRxSubnetMask == 0)
+ 	{
+ 		CLogger::Get ()->Write (FromDHCPClient, LogWarning,
+ 					"Network configuration incomplete (%x %x %x %x)",
+@@ -800,7 +814,8 @@ boolean CDHCPClient::CheckConfig (void)
+ 	}
+ 
+ 	// the router and us must be on the same subnet
+-	if ((m_nRxYIAddr & m_nRxSubnetMask) != (m_nRxRouter & m_nRxSubnetMask))
++	if (   m_nRxRouter != 0
++	    && (m_nRxYIAddr & m_nRxSubnetMask) != (m_nRxRouter & m_nRxSubnetMask))
+ 	{
+ 		CLogger::Get ()->Write (FromDHCPClient, LogWarning,
+ 					"Not on same network with router (%x %x %x)",
+diff --git a/lib/net/dnsclient.cpp b/lib/net/dnsclient.cpp
+index b2582276..38a0c5fd 100644
+--- a/lib/net/dnsclient.cpp
++++ b/lib/net/dnsclient.cpp
+@@ -196,11 +196,14 @@ boolean CDNSClient::Resolve (const char *pHostname, CIPAddress *pIPAddress)
+ 			return FALSE;
+ 		}
+ 
+-		CScheduler::Get ()->MsSleep (1000);
+-
+-		nRecvSize = Socket.Receive (RecvBuffer, DNS_MAX_MESSAGE_SIZE, MSG_DONTWAIT);
+-		assert (nRecvSize < DNS_MAX_MESSAGE_SIZE);
+-		if (nRecvSize < 0)
++		// the answer may come at once, and may fill the buffer
++		Socket.SetOptionReceiveTimeout (1000000);
++		nRecvSize = Socket.Receive (RecvBuffer, DNS_MAX_MESSAGE_SIZE, 0);
++		if (nRecvSize == -NET_ERROR_WOULD_BLOCK)
++		{
++			nRecvSize = 0;
++		}
++		else if (nRecvSize < 0)
+ 		{
+ 			return FALSE;
+ 		}
+diff --git a/lib/net/phytask.cpp b/lib/net/phytask.cpp
+index 53cb9cc1..9e99a654 100644
+--- a/lib/net/phytask.cpp
++++ b/lib/net/phytask.cpp
+@@ -42,6 +42,6 @@ void CPHYTask::Run (void)
+ 			return;
+ 		}
+ 
+-		CScheduler::Get ()->MsSleep (2000);
++		CScheduler::Get ()->MsSleep (500);
+ 	}
+ }
+diff --git a/lib/net/retranstimeoutcalc.cpp b/lib/net/retranstimeoutcalc.cpp
+index b10e7bee..5b5ac644 100644
+--- a/lib/net/retranstimeoutcalc.cpp
++++ b/lib/net/retranstimeoutcalc.cpp
+@@ -25,7 +25,7 @@
+ 
+ //#define RTO_DEBUG
+ 
+-#define INITIAL_RTO		(3 * HZ)	// cannot return to 3 secs on data phase, so start with it
++#define INITIAL_RTO		(1 * HZ)	// RFC 6298
+ #define MIN_RTO			(1 * HZ)
+ #define MAX_RTO			(120 * HZ)
+ 
+diff --git a/lib/net/tcpconnection.cpp b/lib/net/tcpconnection.cpp
+index aa934cb4..47f9c678 100644
+--- a/lib/net/tcpconnection.cpp
++++ b/lib/net/tcpconnection.cpp
+@@ -47,10 +47,9 @@
+ #define TCP_MSS_S			(ETH_MAX_LEN - ETH_HEADER_LEN - IP_HEADER_LEN)
+ 
+ #define TCP_CONFIG_MSS			(TCP_MSS_R - TCP_HEADER_LEN)
+-#define TCP_CONFIG_WINDOW		(TCP_CONFIG_MSS * 10)
++#define TCP_CONFIG_WINDOW		(TCP_CONFIG_MSS * 44)
+ 
+ #define TCP_CONFIG_TX_THRESHOLD		0x10000	// TX stops, if this number of bytes is queued
+-#define TCP_CONFIG_RX_THRESHOLD		0x10000	// kicks RX, if this number of bytes is queued
+ 
+ #define TCP_MAX_WINDOW			((u16) -1)	// without Window extension option
+ #define TCP_QUIET_TIME			30	// seconds after crash before another connection starts
+@@ -59,6 +58,7 @@
+ #define HZ_FIN_TIMEOUT			(60 * HZ)	// timeout in FIN-WAIT-2 state
+ 
+ #define MAX_RETRANSMISSIONS		5
++#define MAX_SYN_RETRANSMISSIONS		1	// "nobody is there" is known after 3 seconds
+ 
+ struct TTCPHeader
+ {
+@@ -172,6 +172,7 @@ CTCPConnection::CTCPConnection (CNetConfig	*pNetConfig,
+ 	m_nSND_UP (0),
+ 	m_nRCV_NXT (0),
+ 	m_nRCV_WND (TCP_CONFIG_WINDOW),
++	m_nRCV_Edge (0),
+ 	m_nIRS (0),
+ 	m_nSND_MSS (536),	// RFC 1122 section 4.2.2.6
+ 	m_nIW (4 * m_nSND_MSS),
+@@ -202,7 +203,7 @@ CTCPConnection::CTCPConnection (CNetConfig	*pNetConfig,
+ 	{
+ 		m_RTOCalculator.SegmentSent (m_nISS);
+ 		NEW_STATE (TCPStateSynSent);
+-		m_nRetransmissionCount = MAX_RETRANSMISSIONS;
++		m_nRetransmissionCount = MAX_SYN_RETRANSMISSIONS;
+ 		StartTimer (TCPTimerRetransmission, m_RTOCalculator.GetRTO ());
+ 	}
+ }
+@@ -229,6 +230,7 @@ CTCPConnection::CTCPConnection (CNetConfig	*pNetConfig,
+ 	m_nSND_UP (0),
+ 	m_nRCV_NXT (0),
+ 	m_nRCV_WND (TCP_CONFIG_WINDOW),
++	m_nRCV_Edge (0),
+ 	m_nIRS (0),
+ 	m_nSND_MSS (536),	// RFC 1122 section 4.2.2.6
+ 	m_nIW (4 * m_nSND_MSS),
+@@ -428,6 +430,12 @@ int CTCPConnection::Send (CNetBuffer *pNetBuffer, int nFlags)
+ 		break;
+ 	}
+ 	
++	if (   (nFlags & MSG_DONTWAIT)
++	    && m_TxQueue.GetBytesQueued () >= TCP_CONFIG_TX_THRESHOLD)
++	{
++		return -NET_ERROR_WOULD_BLOCK;		// the other side may never read
++	}
++
+ 	if (   !(nFlags & MSG_DONTWAIT)
+ 	    && m_TxQueue.GetBytesQueued () >= TCP_CONFIG_TX_THRESHOLD)
+ 	{
+@@ -522,9 +530,23 @@ int CTCPConnection::Receive (CNetBuffer **ppNetBuffer, int nFlags)
+ 	size_t nLength = (*ppNetBuffer)->GetLength ();
+ 	assert (nLength <= FRAME_BUFFER_SIZE);
+ 
++	// tell the other side, when there is much more room than it knows of
++	if (   m_State == TCPStateEstablished
++	    && m_nRCV_NXT + ReceiveWindow () - m_nRCV_Edge >= TCP_CONFIG_WINDOW / 2)
++	{
++		SendSegment (TCP_FLAG_ACK, m_nSND_NXT, m_nRCV_NXT);
++	}
++
+ 	return nLength;
+ }
+ 
++u32 CTCPConnection::ReceiveWindow (void) const
++{
++	size_t nQueued = m_RxQueue.GetBytesQueued ();
++
++	return nQueued < TCP_CONFIG_WINDOW ? TCP_CONFIG_WINDOW - nQueued : 0;
++}
++
+ int CTCPConnection::SendTo (CNetBuffer *pNetBuffer, int nFlags,
+ 			    const CIPAddress &rForeignIP, u16 nForeignPort)
+ {
+@@ -1431,16 +1453,10 @@ int CTCPConnection::PacketReceived (CNetBuffer	*pPacket,
+ 
+ 					m_nRCV_NXT = m_ReassemblyQueue.Dequeue (m_nRCV_NXT);
+ 
+-					// m_nRCV_WND should be adjusted here (section 3.7)
+-
+ 					// following ACK could be piggybacked with data
+ 					SendSegment (TCP_FLAG_ACK, m_nSND_NXT, m_nRCV_NXT);
+ 
+-					if (   (nFlags & TCP_FLAG_PUSH)
+-					    || m_RxQueue.GetBytesQueued () >= TCP_CONFIG_RX_THRESHOLD)
+-					{
+-						m_Event.Set ();
+-					}
++					m_Event.Set ();
+ 				}
+ 			}
+ 			else
+@@ -1727,6 +1743,8 @@ boolean CTCPConnection::SendSegment (unsigned nFlags, u32 nSequenceNumber, u32 n
+ 	pHeader->nSequenceNumber 	= le2be32 (nSequenceNumber);
+ 	pHeader->nAcknowledgmentNumber	= nFlags & TCP_FLAG_ACK ? le2be32 (nAcknowledgmentNumber) : 0;
+ 	pHeader->nDataOffsetFlags	= (nDataOffset << TCP_DATA_OFFSET_SHIFT) | nFlags;
++	m_nRCV_WND = ReceiveWindow ();
++	m_nRCV_Edge = m_nRCV_NXT + m_nRCV_WND;
+ 	pHeader->nWindow		= le2be16 (m_nRCV_WND);
+ 	pHeader->nUrgentPointer		= le2be16 (m_nSND_UP);
+ 
+diff --git a/lib/net/udpconnection.cpp b/lib/net/udpconnection.cpp
+index 526468f6..be3b78f6 100644
+--- a/lib/net/udpconnection.cpp
++++ b/lib/net/udpconnection.cpp
+@@ -451,7 +451,8 @@ int CUDPConnection::PacketReceived (CNetBuffer *pPacket,
+ 	TUDPHeader *pHeader = (TUDPHeader *) pPacket->GetPtr ();
+ 	assert (pHeader != 0);
+ 
+-	if (m_nOwnPort != be2le16 (pHeader->nDestPort))
++	if (   m_nOwnPort != be2le16 (pHeader->nDestPort)
++	    || !m_bOpen)			// closed, only waiting for its deletion
+ 	{
+ 		return 0;
+ 	}
+diff --git a/lib/startup64.S b/lib/startup64.S
+index dfa3d3cb..55a07cec 100644
+--- a/lib/startup64.S
++++ b/lib/startup64.S
+@@ -75,6 +75,8 @@
+ 
+ 	.globl	_start
+ _start:					/* normally entered from armstub8 in EL2 after boot */
++	mov	x1, #0xF8		/* x0 is the address of the device tree: keep it where */
++	str	w0, [x1]		/* CMachineInfo looks for it (ARM_DTB_PTR32) */
+ 
+ 	mrs	x0, CurrentEL		/* check if already in EL1t mode? */
+ 	cmp	x0, #4
+diff --git a/lib/usb/usbdevicefactory.cpp b/lib/usb/usbdevicefactory.cpp
+index d2dba725..d2de4a7f 100644
+--- a/lib/usb/usbdevicefactory.cpp
++++ b/lib/usb/usbdevicefactory.cpp
+@@ -56,6 +56,13 @@
+ #include <circle/usb/usbserialft231x.h>
+ #include <circle/usb/usbtouchscreen.h>
+ 
++static CUSBDeviceFactory::THIDFactory *s_pHIDFactory = 0;
++
++void CUSBDeviceFactory::RegisterHIDFactory (THIDFactory *pFactory)
++{
++	s_pHIDFactory = pFactory;
++}
++
+ CUSBFunction *CUSBDeviceFactory::GetDevice (CUSBFunction *pParent, CString *pName)
+ {
+ 	assert (pParent != 0);
+@@ -78,6 +85,15 @@ CUSBFunction *CUSBDeviceFactory::GetDevice (CUSBFunction *pParent, CString *pNam
+ 	{
+ 		pResult = new CUSBStandardHub (pParent);
+ 	}
++	else if (   s_pHIDFactory != 0
++		 && (   pName->Compare ("int3-1-1") == 0
++		     || pName->Compare ("int3-1-2") == 0
++		     || pName->Compare ("int3-0-0") == 0
++		     || pName->Compare ("int3-0-2") == 0
++		     || pName->Compare ("int3-1-0") == 0))
++	{
++		pResult = (*s_pHIDFactory) (pParent);
++	}
+ #ifndef EXCLUDE_USB_STORAGE
+ 	else if (pName->Compare ("int8-6-50") == 0)
+ 	{
+diff --git a/lib/usb/usbhostcontroller.cpp b/lib/usb/usbhostcontroller.cpp
+index 5fa62c59..612e46b4 100644
+--- a/lib/usb/usbhostcontroller.cpp
++++ b/lib/usb/usbhostcontroller.cpp
+@@ -20,6 +20,7 @@
+ #include <circle/usb/usbhostcontroller.h>
+ #include <circle/usb/usbhcirootport.h>
+ #include <circle/usb/usbstandardhub.h>
++#include <circle/sched/scheduler.h>
+ #include <circle/timer.h>
+ #include <assert.h>
+ 
+@@ -77,7 +78,7 @@ boolean CUSBHostController::SetAddress (CUSBEndpoint *pEndpoint, u8 ucDeviceAddr
+ 		return FALSE;
+ 	}
+ 	
+-	CTimer::Get ()->MsDelay (50);		// see USB 2.0 spec (tDSETADDR)
++	MsDelay (50);		// see USB 2.0 spec (tDSETADDR)
+ 	
+ 	return TRUE;
+ }
+@@ -89,7 +90,7 @@ boolean CUSBHostController::SetConfiguration (CUSBEndpoint *pEndpoint, u8 ucConf
+ 		return FALSE;
+ 	}
+ 	
+-	CTimer::Get ()->MsDelay (50);
++	MsDelay (50);
+ 	
+ 	return TRUE;
+ }
+@@ -187,6 +188,15 @@ boolean CUSBHostController::UpdatePlugAndPlay (void)
+ 	return bResult;
+ }
+ 
++void CUSBHostController::MsDelay (unsigned nMilliSeconds)
++{
++#ifdef NO_BUSY_WAIT
++	CScheduler::Get ()->MsSleep (nMilliSeconds);
++#else
++	CTimer::Get ()->MsDelay (nMilliSeconds);
++#endif
++}
++
+ void CUSBHostController::PortStatusChanged (CUSBHCIRootPort *pRootPort)
+ {
+ 	assert (m_bPlugAndPlay);
+diff --git a/lib/usb/usbstandardhub.cpp b/lib/usb/usbstandardhub.cpp
+index 8960b1c1..c69b30af 100644
+--- a/lib/usb/usbstandardhub.cpp
++++ b/lib/usb/usbstandardhub.cpp
+@@ -281,7 +281,7 @@ boolean CUSBStandardHub::EnumeratePorts (void)
+ 				nMsDelay = nUSBPowerDelay;
+ 			}
+ 		}
+-		CTimer::Get ()->MsDelay (nMsDelay);
++		CUSBHostController::MsDelay (nMsDelay);
+ 	}
+ 
+ 	// now detect devices, reset and initialize them
+@@ -325,7 +325,7 @@ boolean CUSBStandardHub::EnumeratePorts (void)
+ 			continue;
+ 		}
+ 
+-		CTimer::Get ()->MsDelay (100);
++		CUSBHostController::MsDelay (100);
+ 		
+ 		if (pHost->ControlMessage (pEndpoint0,
+ 			REQUEST_IN | REQUEST_CLASS | REQUEST_TO_OTHER,
+diff --git a/lib/usb/xhcidevice.cpp b/lib/usb/xhcidevice.cpp
+index 764cb74d..f81a0cb3 100644
+--- a/lib/usb/xhcidevice.cpp
++++ b/lib/usb/xhcidevice.cpp
+@@ -242,22 +242,24 @@ boolean CXHCIDevice::Initialize (boolean bScanDevices)
+ 	}
+ 
+ 	// init scratchpad
+-	assert (nMaxScratchpadBufs > 0);
+-	m_pScratchpadBuffers = AllocateSharedMem (XHCI_PAGE_SIZE * nMaxScratchpadBufs,
+-						  XHCI_PAGE_SIZE);
+-	m_pScratchpadBufferArray = (u64 *) AllocateSharedMem (sizeof (u64) * nMaxScratchpadBufs);
+-	if (   m_pScratchpadBuffers == 0
+-	    || m_pScratchpadBufferArray == 0)
++	if (nMaxScratchpadBufs > 0)	// a controller may do without
+ 	{
+-		return FALSE;	// logger message was generated inside AllocateSharedMem()
+-	}
++		m_pScratchpadBuffers = AllocateSharedMem (XHCI_PAGE_SIZE * nMaxScratchpadBufs,
++							  XHCI_PAGE_SIZE);
++		m_pScratchpadBufferArray = (u64 *) AllocateSharedMem (sizeof (u64) * nMaxScratchpadBufs);
++		if (   m_pScratchpadBuffers == 0
++		    || m_pScratchpadBufferArray == 0)
++		{
++			return FALSE;	// logger message was generated inside AllocateSharedMem()
++		}
+ 
+-	for (unsigned i = 0; i < nMaxScratchpadBufs; i++)
+-	{
+-		m_pScratchpadBufferArray[i] = XHCI_TO_DMA (m_pScratchpadBuffers) + XHCI_PAGE_SIZE*i;
+-	}
++		for (unsigned i = 0; i < nMaxScratchpadBufs; i++)
++		{
++			m_pScratchpadBufferArray[i] = XHCI_TO_DMA (m_pScratchpadBuffers) + XHCI_PAGE_SIZE*i;
++		}
+ 
+-	m_pSlotManager->AssignScratchpadBufferArray (m_pScratchpadBufferArray);
++		m_pSlotManager->AssignScratchpadBufferArray (m_pScratchpadBufferArray);
++	}
+ 
+ 	// create root hub
+ 	m_pRootHub = new CXHCIRootHub (nMaxPorts, this);
+diff --git a/lib/usb/xhciendpoint.cpp b/lib/usb/xhciendpoint.cpp
+index a845481e..cb2c616a 100644
+--- a/lib/usb/xhciendpoint.cpp
++++ b/lib/usb/xhciendpoint.cpp
+@@ -557,8 +557,7 @@ TXHCIInputContext *CXHCIEndpoint::GetInputContextSetMaxPacketSize (void)
+ 		sizeof pInputContext->Device);
+ 
+ 	// set input control context
+-	pInputContext->Control.AddContextFlags = 2;		// set A1
+-	pInputContext->Control.DropContextFlags = 2;		// set D1
++	pInputContext->Control.AddContextFlags = 2;		// set A1 (D0 and D1 are reserved)
+ 
+ 	// set EP context
+ 	TXHCIEndpointContext *pEPContext = &pInputContext->Device.Endpoint[0];
+@@ -583,9 +582,17 @@ TXHCIInputContext *CXHCIEndpoint::GetInputContextConfigureEndpoint (void)
+ 
+ 	// set input control context
+ 	assert (XHCI_IS_ENDPOINTID (m_uchEndpointID));
+-	pInputContext->Control.AddContextFlags = 1 << m_uchEndpointID;
++	pInputContext->Control.AddContextFlags = 1 << m_uchEndpointID | 1;	// with A0
+ 	pInputContext->Control.DropContextFlags = 1 << m_uchEndpointID;
+ 
++	// set slot context (A0), it has the number of the last endpoint context
++	assert (m_pDevice != 0);
++	pInputContext->Device.Slot = m_pDevice->GetDeviceContext ()->Slot;
++	if (pInputContext->Device.Slot.ContextEntries < m_uchEndpointID)
++	{
++		pInputContext->Device.Slot.ContextEntries = m_uchEndpointID;
++	}
++
+ 	// set EP context
+ 	TXHCIEndpointContext *pEPContext = &pInputContext->Device.Endpoint[m_uchEndpointID-1];
+ 
+diff --git a/lib/usb/xhciroothub.cpp b/lib/usb/xhciroothub.cpp
+index 780a58fd..a65755c3 100644
+--- a/lib/usb/xhciroothub.cpp
++++ b/lib/usb/xhciroothub.cpp
+@@ -57,7 +57,7 @@ boolean CXHCIRootHub::Initialize (void)
+ 		}
+ 	}
+ 
+-	CTimer::Get ()->MsDelay (nMsDelay);	// give root ports some time to settle
++	CUSBHostController::MsDelay (nMsDelay);	// give root ports some time to settle
+ 
+ 	for (unsigned nPort = 0; nPort < m_nPorts; nPort++)
+ 	{
+diff --git a/lib/usb/xhcirootport.cpp b/lib/usb/xhcirootport.cpp
+index 3ac67762..36f258fe 100644
+--- a/lib/usb/xhcirootport.cpp
++++ b/lib/usb/xhcirootport.cpp
+@@ -72,7 +72,7 @@ boolean CXHCIRootPort::Initialize (void)
+ 		}
+ 	}
+ 
+-	CTimer::Get ()->MsDelay (100);		// give device after reset some time to settle
++	CUSBHostController::MsDelay (100);		// give device after reset some time to settle
+ 
+ 	TUSBSpeed PortSpeed = GetPortSpeed ();
+ 	if (PortSpeed == USBSpeedUnknown)
+diff --git a/lib/usb/xhciusbdevice.cpp b/lib/usb/xhciusbdevice.cpp
+index d7d4c2e4..98b3dea6 100644
+--- a/lib/usb/xhciusbdevice.cpp
++++ b/lib/usb/xhciusbdevice.cpp
+@@ -136,7 +136,7 @@ boolean CXHCIUSBDevice::Initialize (void)
+ 		return FALSE;
+ 	}
+ 
+-	CTimer::Get ()->MsDelay (50);
++	CUSBHostController::MsDelay (50);
+ 
+ 	SetAddress (m_uchSlotID);
+ 
+@@ -297,8 +297,7 @@ TXHCIInputContext *CXHCIUSBDevice::GetInputContextEnableHubFunction (void)
+ 	memcpy (&pInputContext->Device, m_pDeviceContext, sizeof pInputContext->Device);
+ 
+ 	// set input control context
+-	pInputContext->Control.AddContextFlags = 1;	// set A0
+-	pInputContext->Control.DropContextFlags = 1;	// set D0
++	pInputContext->Control.AddContextFlags = 1;	// set A0 (D0 and D1 are reserved)
+ 
+ 	// set slot context
+ 	const TUSBHubInfo *pHubInfo = GetHubInfo ();

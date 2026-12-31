@@ -1,0 +1,30 @@
+# How this Raspberry Pi starts. What people change is in flow.txt.
+# https://www.raspberrypi.com/documentation/computers/config_txt.html
+
+arm_64bit=1
+kernel_address=0x80000
+
+# The same card starts a Raspberry Pi 4 Model B and a Raspberry Pi 3 Model A+. Each takes its own system
+[pi4]
+kernel=kernel8-rpi4.img
+[pi3+]
+kernel=kernel8.img
+[all]
+
+# On a Raspberry Pi 4 the monitor belongs into the HDMI socket next to the power socket (HDMI 0). The other one stays dark.
+# All of the monitor, and a picture even if the monitor is switched on after the Pi
+disable_overscan=1
+hdmi_force_hotplug=1
+
+# Three pages of up to 1200 lines, one after the other: the firmware allows twice this height
+max_framebuffer_height=1800
+
+# No rainbow before our own picture, and a steady clock from the start
+disable_splash=1
+initial_turbo=0
+
+# Never add program_usb_boot_mode=1 for a 3 A+: it changes the chip for good. By Raspberry Pi's
+# documentation the board can then not get its system over a USB cable (rpiboot) any more
+
+# For looking for faults with a serial cable (115200 8N1 on GPIO 14 and 15): the firmware tells what it does. Takes longer.
+#uart_2ndstage=1

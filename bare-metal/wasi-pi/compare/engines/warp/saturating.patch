@@ -1,0 +1,165 @@
+--- a/src/core/compiler/backend/aarch64/aarch64_backend.cpp
++++ b/src/core/compiler/backend/aarch64/aarch64_backend.cpp
+@@ -4466,6 +4466,22 @@
+       return result;
+     }
+ 
++    case OPCode::I32_TRUNC_SAT_F32_S:
++    case OPCode::I32_TRUNC_SAT_F32_U:
++    case OPCode::I32_TRUNC_SAT_F64_S:
++    case OPCode::I32_TRUNC_SAT_F64_U:
++    case OPCode::I64_TRUNC_SAT_F32_S:
++    case OPCode::I64_TRUNC_SAT_F32_U:
++    case OPCode::I64_TRUNC_SAT_F64_S:
++    case OPCode::I64_TRUNC_SAT_F64_U: { // what the processor does by itself: the nearest number that there is, and 0 for NaN
++      // coverity[autosar_cpp14_a8_5_2_violation]
++      constexpr auto ops = make_array(make_array(FCVTZS_wD_sN), make_array(FCVTZU_wD_sN), make_array(FCVTZS_wD_dN), make_array(FCVTZU_wD_dN),
++                                      make_array(FCVTZS_xD_sN), make_array(FCVTZU_xD_sN), make_array(FCVTZS_xD_dN), make_array(FCVTZU_xD_dN));
++      StackElement const result{emitInstruction(ops[static_cast<uint32_t>(opcode) - static_cast<uint32_t>(OPCode::I32_TRUNC_SAT_F32_S)], arg0Ptr,
++                                                nullptr, targetHint, RegMask::none(), false)
++                                    .element};
++      return result;
++    }
+     case OPCode::F32_CONVERT_I32_S:
+     case OPCode::F32_CONVERT_I32_U:
+     case OPCode::F32_CONVERT_I64_S:
+--- a/src/core/compiler/common/Common.cpp
++++ b/src/core/compiler/common/Common.cpp
+@@ -64,7 +64,7 @@
+              (static_cast<uint32_t>(opcode) <= static_cast<uint32_t>(OPCode::I64_LOAD32_U))) {
+     return 1_U32;
+   } else {
+-    assert(opcode >= OPCode::I32_EQZ && opcode <= OPCode::I64_EXTEND32_S);
++    assert(opcode >= OPCode::I32_EQZ && opcode <= OPCode::I64_TRUNC_SAT_F64_U);
+     return (getArithArgs(opcode).arg1Type == MachineType::INVALID) ? 1_U32 : 2_U32;
+   }
+ }
+--- a/src/core/compiler/common/Common.hpp
++++ b/src/core/compiler/common/Common.hpp
+@@ -49,7 +49,7 @@
+ ///
+ /// @brief ArithArg annotation for each arithmetic WebAssembly opcode
+ ///
+-constexpr std::array<ArithArg, 128U> arithArgs {{
++constexpr std::array<ArithArg, 136> arithArgs {{
+ 	/*I32 COMPARISONS*/ 	{/*I32_EQZ */ MachineType::I32, MachineType::INVALID, MachineType::I32, false}, {/*I32_EQ*/ MachineType::I32, MachineType::I32, MachineType::I32, true}, {/*I32_NE*/ MachineType::I32, MachineType::I32, MachineType::I32, true}, {/*I32_LT_S*/ MachineType::I32, MachineType::I32, MachineType::I32, false}, {/*I32_LT_U*/ MachineType::I32, MachineType::I32, MachineType::I32, false}, {/*I32_GT_S*/ MachineType::I32, MachineType::I32, MachineType::I32, false}, {/*I32_GT_U*/ MachineType::I32, MachineType::I32, MachineType::I32, false}, {/*I32_LE_S*/ MachineType::I32, MachineType::I32, MachineType::I32, false}, {/*I32_LE_U*/ MachineType::I32, MachineType::I32, MachineType::I32, false}, {/*I32_GE_S*/ MachineType::I32, MachineType::I32, MachineType::I32, false}, {/*I32_GE_U*/ MachineType::I32, MachineType::I32, MachineType::I32, false},
+ 	/*I64 COMPARISONS*/ 	{/*I64_EQZ */ MachineType::I64, MachineType::INVALID, MachineType::I32, false}, {/*I64_EQ*/ MachineType::I64, MachineType::I64, MachineType::I32, true}, {/*I64_NE*/ MachineType::I64, MachineType::I64, MachineType::I32, true}, {/*I64_LT_S*/ MachineType::I64, MachineType::I64, MachineType::I32, false}, {/*I64_LT_U*/ MachineType::I64, MachineType::I64, MachineType::I32, false}, {/*I64_GT_S*/ MachineType::I64, MachineType::I64, MachineType::I32, false}, {/*I64_GT_U*/ MachineType::I64, MachineType::I64, MachineType::I32, false}, {/*I64_LE_S*/ MachineType::I64, MachineType::I64, MachineType::I32, false}, {/*I64_LE_U*/ MachineType::I64, MachineType::I64, MachineType::I32, false}, {/*I64_GE_S*/ MachineType::I64, MachineType::I64, MachineType::I32, false}, {/*I64_GE_U*/ MachineType::I64, MachineType::I64, MachineType::I32, false},
+ 	/*F32 COMPARISONS*/ 	{/*F32_EQ*/ MachineType::F32, MachineType::F32, MachineType::I32, true}, {/*F32_NE*/ MachineType::F32, MachineType::F32, MachineType::I32, true}, {/*F32_LT*/ MachineType::F32, MachineType::F32, MachineType::I32, false}, {/*F32_GT*/ MachineType::F32, MachineType::F32, MachineType::I32, false}, {/*F32_LE*/ MachineType::F32, MachineType::F32, MachineType::I32, false}, {/*F32_GE*/ MachineType::F32, MachineType::F32, MachineType::I32, false},
+@@ -64,6 +64,7 @@
+ 	/*F64 CONVERSIONS*/ 	{/*F64_CONVERT_I32_S*/ MachineType::I32, MachineType::INVALID, MachineType::F64, false}, {/*F64_CONVERT_I32_U*/ MachineType::I32, MachineType::INVALID, MachineType::F64, false}, {/*F64_CONVERT_I64_S*/ MachineType::I64, MachineType::INVALID, MachineType::F64, false}, {/*F64_CONVERT_I64_U*/ MachineType::I64, MachineType::INVALID, MachineType::F64, false}, {/*F64_PROMOTE_F32*/ MachineType::F32, MachineType::INVALID, MachineType::F64, false},
+ 	/*REINTERPRETATIONS*/ 	{/*I32_REINTERPRET_F32*/ MachineType::F32, MachineType::INVALID, MachineType::I32, false}, {/*I64_REINTERPRET_F64*/ MachineType::F64, MachineType::INVALID, MachineType::I64, false}, {/*F32_REINTERPRET_I32*/ MachineType::I32, MachineType::INVALID, MachineType::F32, false}, {/*F64_REINTERPRET_I64*/ MachineType::I64, MachineType::INVALID, MachineType::F64, false},
+ 	/*SIGN EXTENSION OPS*/ 	{/*I32_EXTEND8_S*/ MachineType::I32, MachineType::INVALID, MachineType::I32, false}, {/*I32_EXTEND16_S*/ MachineType::I32, MachineType::INVALID, MachineType::I32, false}, {/*I64_EXTEND8_S*/ MachineType::I64, MachineType::INVALID, MachineType::I64, false}, {/*I64_EXTEND16_S*/ MachineType::I64, MachineType::INVALID, MachineType::I64, false},{/*I64_EXTEND32_S*/ MachineType::I64, MachineType::INVALID, MachineType::I64, false},
++	/*SATURATING TRUNCATION*/ 	{/*I32_TRUNC_SAT_F32_S*/ MachineType::F32, MachineType::INVALID, MachineType::I32, false}, {/*I32_TRUNC_SAT_F32_U*/ MachineType::F32, MachineType::INVALID, MachineType::I32, false}, {/*I32_TRUNC_SAT_F64_S*/ MachineType::F64, MachineType::INVALID, MachineType::I32, false}, {/*I32_TRUNC_SAT_F64_U*/ MachineType::F64, MachineType::INVALID, MachineType::I32, false}, {/*I64_TRUNC_SAT_F32_S*/ MachineType::F32, MachineType::INVALID, MachineType::I64, false}, {/*I64_TRUNC_SAT_F32_U*/ MachineType::F32, MachineType::INVALID, MachineType::I64, false}, {/*I64_TRUNC_SAT_F64_S*/ MachineType::F64, MachineType::INVALID, MachineType::I64, false}, {/*I64_TRUNC_SAT_F64_U*/ MachineType::F64, MachineType::INVALID, MachineType::I64, false},
+ }};
+ // clang-format on
+ 
+@@ -72,7 +73,7 @@
+ /// @brief Whether an opcode can trap
+ ///
+ // coverity[autosar_cpp14_m3_4_1_violation]
+-constexpr std::array<bool, 128> opcodeMightTrap {{
++constexpr std::array<bool, 136> opcodeMightTrap {{
+ 	/*I32 COMPARISONS*/ 	/*I32_EQZ */ false, /*I32_EQ*/ false, /*I32_NE*/ false, /*I32_LT_S*/ false, /*I32_LT_U*/ false, /*I32_GT_S*/ false, /*I32_GT_U*/ false, /*I32_LE_S*/ false, /*I32_LE_U*/ false, /*I32_GE_S*/ false, /*I32_GE_U*/ false,
+ 	/*I64 COMPARISONS*/ 	/*I64_EQZ */ false, /*I64_EQ*/ false, /*I64_NE*/ false, /*I64_LT_S*/ false, /*I64_LT_U*/ false, /*I64_GT_S*/ false, /*I64_GT_U*/ false, /*I64_LE_S*/ false, /*I64_LE_U*/ false, /*I64_GE_S*/ false, /*I64_GE_U*/ false,
+ 	/*F32 COMPARISONS*/ 	/*F32_EQ*/ false, /*F32_NE*/ false, /*F32_LT*/ false, /*F32_GT*/ false, /*F32_LE*/ false, /*F32_GE*/ false,
+@@ -87,10 +88,11 @@
+ 	/*F64 CONVERSIONS*/ 	/*F64_CONVERT_I32_S*/ false, /*F64_CONVERT_I32_U*/ false, /*F64_CONVERT_I64_S*/ false, /*F64_CONVERT_I64_U*/ false, /*F64_PROMOTE_F32*/ false,
+ 	/*REINTERPRETATIONS*/ 	/*I32_REINTERPRET_F32*/ false, /*I64_REINTERPRET_F64*/ false, /*F32_REINTERPRET_I32*/ false, /*F64_REINTERPRET_I64*/ false,
+ 	/*SIGN EXTENSION OPS*/ 	/*I32_EXTEND8_S*/ false, /*I32_EXTEND16_S*/ false, /*I64_EXTEND8_S*/ false, /*I64_EXTEND16_S*/ false, /*I64_EXTEND32_S*/ false,
++	/*SATURATING TRUNCATION*/ 	/*I32_TRUNC_SAT_F32_S*/ false, /*I32_TRUNC_SAT_F32_U*/ false, /*I32_TRUNC_SAT_F64_S*/ false, /*I32_TRUNC_SAT_F64_U*/ false, /*I64_TRUNC_SAT_F32_S*/ false, /*I64_TRUNC_SAT_F32_U*/ false, /*I64_TRUNC_SAT_F64_S*/ false, /*I64_TRUNC_SAT_F64_U*/ false,
+ }};
+ // clang-format on
+ 
+-static_assert(arithArgs.size() == (static_cast<uint32_t>(OPCode::I64_EXTEND32_S) - static_cast<uint32_t>(OPCode::I32_EQZ) + 1U),
++static_assert(arithArgs.size() == (static_cast<uint32_t>(OPCode::I64_TRUNC_SAT_F64_U) - static_cast<uint32_t>(OPCode::I32_EQZ) + 1U),
+               "ArithArgs array wrong size");
+ 
+ /// @brief Get the ArithArg structure for a given instruction
+@@ -391,7 +393,7 @@
+   /// @param opcode OPCode to check
+   /// @return bool Whether the OPCode can lead to a WebAssembly trap
+   static inline bool opcodeCanTrap(OPCode const opcode) VB_NOEXCEPT {
+-    assert(opcode >= OPCode::I32_EQZ && opcode <= OPCode::I64_EXTEND32_S);
++    assert(opcode >= OPCode::I32_EQZ && opcode <= OPCode::I64_TRUNC_SAT_F64_U);
+     return opcodeMightTrap[static_cast<uint32_t>(opcode) - static_cast<uint32_t>(OPCode::I32_EQZ)];
+   }
+ 
+--- a/src/core/compiler/common/OPCode.hpp
++++ b/src/core/compiler/common/OPCode.hpp
+@@ -265,15 +265,15 @@
+   I64_EXTEND16_S = 0xC3,
+   I64_EXTEND32_S = 0xC4,
+ 
+-  // SATURATING TRUNCATION
+-  I32_TRUNC_SAT_F32_S = SCALAR_EXTEND_OP_CODE_PREFIX | 0U,
+-  I32_TRUNC_SAT_F32_U = SCALAR_EXTEND_OP_CODE_PREFIX | 1U,
+-  I32_TRUNC_SAT_F64_S = SCALAR_EXTEND_OP_CODE_PREFIX | 2U,
+-  I32_TRUNC_SAT_F64_U = SCALAR_EXTEND_OP_CODE_PREFIX | 3U,
+-  I64_TRUNC_SAT_F32_S = SCALAR_EXTEND_OP_CODE_PREFIX | 4U,
+-  I64_TRUNC_SAT_F32_U = SCALAR_EXTEND_OP_CODE_PREFIX | 5U,
+-  I64_TRUNC_SAT_F64_S = SCALAR_EXTEND_OP_CODE_PREFIX | 6U,
+-  I64_TRUNC_SAT_F64_U = SCALAR_EXTEND_OP_CODE_PREFIX | 7U,
++  // SATURATING TRUNCATION: behind the others, so that they are in the tables of Common.hpp. In a module: SCALAR_EXTEND_OP_CODE, then 0 to 7
++  I32_TRUNC_SAT_F32_S = 0xC5,
++  I32_TRUNC_SAT_F32_U = 0xC6,
++  I32_TRUNC_SAT_F64_S = 0xC7,
++  I32_TRUNC_SAT_F64_U = 0xC8,
++  I64_TRUNC_SAT_F32_S = 0xC9,
++  I64_TRUNC_SAT_F32_U = 0xCA,
++  I64_TRUNC_SAT_F64_S = 0xCB,
++  I64_TRUNC_SAT_F64_U = 0xCC,
+ };
+ 
+ ///
+--- a/src/core/compiler/frontend/Frontend.cpp
++++ b/src/core/compiler/frontend/Frontend.cpp
+@@ -852,9 +852,15 @@
+     if (firstByte == static_cast<uint8_t>(OPCode::VECTOR_EXTEND_OP_CODE)) {
+       throw FeatureNotSupportedException(ErrorCode::Simd_feature_not_implemented);
+     }
++    if (extendOpCode < 8U) {
++      ret = static_cast<OPCode>(static_cast<uint32_t>(OPCode::I32_TRUNC_SAT_F32_S) + extendOpCode);
++    }
+   } else {
+     // coverity[autosar_cpp14_a7_2_1_violation]
+     ret = static_cast<OPCode>(static_cast<uint16_t>(firstByte));
++    if ((ret >= OPCode::I32_TRUNC_SAT_F32_S) && (ret <= OPCode::I64_TRUNC_SAT_F64_U)) { // these need their prefix
++      throw ValidationException(ErrorCode::Unknown_instruction);
++    }
+   }
+   return ret;
+ }
+@@ -2501,7 +2507,15 @@
+       case OPCode::I32_EXTEND16_S:
+       case OPCode::I64_EXTEND8_S:
+       case OPCode::I64_EXTEND16_S:
+-      case OPCode::I64_EXTEND32_S: {
++      case OPCode::I64_EXTEND32_S:
++      case OPCode::I32_TRUNC_SAT_F32_S:
++      case OPCode::I32_TRUNC_SAT_F32_U:
++      case OPCode::I32_TRUNC_SAT_F64_S:
++      case OPCode::I32_TRUNC_SAT_F64_U:
++      case OPCode::I64_TRUNC_SAT_F32_S:
++      case OPCode::I64_TRUNC_SAT_F32_U:
++      case OPCode::I64_TRUNC_SAT_F64_S:
++      case OPCode::I64_TRUNC_SAT_F64_U: {
+         validationStack_.validateArithmeticElement(instruction);
+ 
+         if (currentFrameIsUnreachable()) {
+@@ -2530,16 +2544,6 @@
+         break;
+       }
+ 
+-      case OPCode::I32_TRUNC_SAT_F32_S:
+-      case OPCode::I32_TRUNC_SAT_F32_U:
+-      case OPCode::I32_TRUNC_SAT_F64_S:
+-      case OPCode::I32_TRUNC_SAT_F64_U:
+-      case OPCode::I64_TRUNC_SAT_F32_S:
+-      case OPCode::I64_TRUNC_SAT_F32_U:
+-      case OPCode::I64_TRUNC_SAT_F64_S:
+-      case OPCode::I64_TRUNC_SAT_F64_U: {
+-        throw FeatureNotSupportedException(ErrorCode::Non_trapping_float_to_int_conversions_not_implemented);
+-      }
+       case OPCode::REF_NULL:
+       case OPCode::REF_IS_NULL:
+       case OPCode::REF_FUNC: {

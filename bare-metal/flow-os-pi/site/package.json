@@ -1,0 +1,23 @@
+{
+  "name": "flow-os-pi-page",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.tsx",
+    "check": "tsc --noEmit",
+    "test": "bun build.tsx && bun test"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "@types/bun": "1.5.0",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "daisyui": "5.8.3",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.1.2"
+  }
+}

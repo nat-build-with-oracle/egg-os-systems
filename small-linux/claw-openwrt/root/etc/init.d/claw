@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# What belongs to us. procd starts each of these again a second after it ends
+START=10
+USE_PROCD=1
+
+run() {                                          # NAME PROGRAM ...
+	local name=$1; shift
+	procd_open_instance "$name"
+	procd_set_param command "$@"
+	procd_set_param respawn 3600 1 0
+	procd_close_instance
+}
+once() {
+	procd_open_instance "$1"
+	procd_set_param command "$2"
+	procd_close_instance
+}
+
+start_service() {
+	. /etc/openwrt_release
+	echo "<5>claw: OPENWRT: $DISTRIB_DESCRIPTION, Linux $(uname -r), procd is number $(pidof procd), $(sed -n 's/^MemAvailable: *\([0-9]*\).*/\1/p' /proc/meminfo) kB available" > /dev/kmsg
+	/etc/rc
+	# Until now procd has fed the watchdog. From here on it is the keeper, who feeds it only as long as its own work goes on
+	ubus call system watchdog '{ "magicclose": true }' > /dev/null
+	ubus call system watchdog '{ "stop": true }' > /dev/null
+	run keeper /usr/bin/keeper
+	once drivers /etc/drivers
+	# The system that is here for the card has no HAT, no orb and nobody who talks
+	[ ! -x /usr/bin/hat ] || once hat /etc/hat
+	if [ -x /usr/bin/orb ]; then run term /usr/bin/term --left 248; else run term /usr/bin/term; fi
+	[ ! -x /usr/bin/talk ] || run talk /usr/bin/talk
+	[ ! -s /etc/dropbear/authorized_keys ] || run ssh /etc/ssh
+}

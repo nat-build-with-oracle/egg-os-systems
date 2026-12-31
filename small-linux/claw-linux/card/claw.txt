@@ -1,0 +1,21 @@
+# claw-linux: what this Pi may reach. It stands on the card of net-boot-pi, beside boot.txt, and nowhere else. A line with # says nothing.
+# Whoever has this card can read it. Never commit it when it is filled in. "just claw-linux mine" on the computer writes it.
+
+# The door to the model: http, an address (no name), a port, and the path before /chat/completions.
+# With tools/pass-on.py on black: http://192.0.2.1:6417/api/coding/paas/v4
+#
+# Or straight to the model, without another computer: https, its name, and the path before /chat/completions. Then the key of the model lies beside this file, in model.key,
+# one line, and there is no token. Whoever has this card has that key: take one of its own for this Pi, which can be taken back.
+door =
+# The token of this Pi. It opens only that door, and it is not the key of the model
+token =
+model =
+# Who is asked for the time, for the certificates. Nothing: time.cloudflare.com. Only with https
+time =
+# The tools of thClaws. Nothing: Ls,Read,Write,Edit,Grep,Glob,Bash. "all": all it has, and each question is three times as long. Or names, with commas
+tools =
+
+# A computer to look at, with herdr on it: name@address. The key for it lies beside this file: claw.key
+look =
+# Who that computer is: the first two words of its /etc/ssh/ssh_host_ed25519_key.pub
+look_host_key =

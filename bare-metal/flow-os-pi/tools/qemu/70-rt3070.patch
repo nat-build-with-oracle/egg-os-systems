@@ -1,0 +1,26 @@
+A Wi-Fi stick with Ralink's RT3070: new/hw/usb/dev-rt3070.c. It has no emulation anywhere else.
+
+--- a/hw/usb/Kconfig
++++ b/hw/usb/Kconfig
+@@ -105,6 +105,11 @@
+     default y
+     depends on USB
+ 
++config USB_RT3070
++    bool
++    default y
++    depends on USB
++
+ config USB_SERIAL
+     bool
+     default y
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -44,6 +44,7 @@
+ system_ss.add(when: 'CONFIG_USB_STORAGE_UAS', if_true: files('dev-uas.c'))
+ system_ss.add(when: 'CONFIG_USB_AUDIO', if_true: files('dev-audio.c'))
+ system_ss.add(when: 'CONFIG_USB_GOMIC', if_true: files('dev-gomic.c'))
++system_ss.add(when: 'CONFIG_USB_RT3070', if_true: files('dev-rt3070.c'))
+ system_ss.add(when: 'CONFIG_USB_SERIAL', if_true: files('dev-serial.c'))
+ system_ss.add(when: 'CONFIG_USB_NETWORK', if_true: files('dev-network.c'))
+ system_ss.add(when: 'CONFIG_PC87560', if_true: files('pc87560-ohci.c'))

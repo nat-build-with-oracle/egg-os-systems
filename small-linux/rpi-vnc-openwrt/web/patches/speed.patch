@@ -1,0 +1,212 @@
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -168,6 +168,9 @@
+     uint8_t boot_config;
+ 
+     const SDProto *proto;
++    bool inserted;                              /* sd_get_inserted() */
++    uint8_t **pieces;                           /* what was read once */
++    uint64_t n_pieces, n_kept;
+ 
+     /* Runtime changeables */
+ 
+@@ -968,6 +971,16 @@
+     return sd->wp_switch;
+ }
+ 
++static void sd_forget(SDState *sd)              /* that was another card */
++{
++    for (uint64_t n = 0; n < sd->n_pieces; n++) {
++        g_free(sd->pieces[n]);
++    }
++    g_free(sd->pieces);
++    sd->pieces = NULL;
++    sd->n_pieces = sd->n_kept = 0;
++}
++
+ static void sd_cardchange(void *opaque, bool load, Error **errp)
+ {
+     SDState *sd = opaque;
+@@ -976,6 +989,9 @@
+     bool inserted = sd_get_inserted(sd);
+     bool readonly = sd_get_readonly(sd);
+ 
++    sd->inserted = inserted;
++    sd_forget(sd);
++
+     if (inserted) {
+         trace_sdcard_inserted(readonly);
+         sd_reset(dev);
+@@ -1129,10 +1145,51 @@
+     },
+ };
+ 
++/*
++ * A card is read 512 bytes at a time. In a web page each trip to its file
++ * unwinds the whole stack of the processor, so read 64 KB at once, and keep
++ * them.
++ */
++#define SD_PIECE (64 * KiB)
++#define SD_KEEP  (96 * MiB / SD_PIECE)
++
++static uint8_t *sd_kept(SDState *sd, uint64_t addr, uint32_t len, bool fetch)
++{
++    const uint64_t n = addr / SD_PIECE;
++
++    if (!sd->pieces) {
++        const int64_t size = blk_getlength(sd->blk);
++
++        sd->n_pieces = size < 0 ? 0 : size / SD_PIECE;
++        sd->pieces = g_new0(uint8_t *, sd->n_pieces + 1);
++    }
++    if (n >= sd->n_pieces || (addr + len - 1) / SD_PIECE != n) {
++        return NULL;
++    }
++    if (!sd->pieces[n] && fetch && sd->n_kept < SD_KEEP) {
++        uint8_t *piece = g_malloc(SD_PIECE);
++
++        if (blk_pread(sd->blk, n * SD_PIECE, SD_PIECE, piece, 0) < 0) {
++            g_free(piece);
++            return NULL;
++        }
++        sd->pieces[n] = piece;
++        sd->n_kept++;
++    }
++    return sd->pieces[n] ? sd->pieces[n] + addr % SD_PIECE : NULL;
++}
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
++    const uint8_t *kept;
++
+     trace_sdcard_read_block(addr, len);
+     addr += sd_part_offset(sd);
++    kept = sd->blk ? sd_kept(sd, addr, len, true) : NULL;
++    if (kept) {
++        memcpy(sd->data, kept, len);
++        return;
++    }
+     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
+@@ -1140,8 +1197,14 @@
+ 
+ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+ {
++    uint8_t *kept;
++
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
++    kept = sd->blk ? sd_kept(sd, addr, len, false) : NULL;
++    if (kept) {
++        memcpy(kept, sd->data, len);
++    }
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }
+@@ -2514,7 +2577,7 @@
+     sd_rsp_type_t rtype;
+     int rsplen;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd->inserted) {
+         return 0;
+     }
+ 
+@@ -2691,7 +2754,7 @@
+     int i;
+     const uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd->inserted) {
+         return length;
+     }
+ 
+@@ -2722,11 +2785,8 @@
+         break;
+ 
+     case 25:  /* CMD25:  WRITE_MULTIPLE_BLOCK */
+-        /*
+-         * Only read one byte at a time. We will be called again with the
+-         * remaining.
+-         */
+-        length = 1;
++        /* Not more than the rest of the block. We will be called again. */
++        length = MIN(length, blk_len - sd->data_offset);
+ 
+         if (sd->data_offset == 0) {
+             /* Start of the block - let's check the address is valid */
+@@ -2741,7 +2801,8 @@
+                 }
+             }
+         }
+-        sd->data[sd->data_offset++] = value[0];
++        memcpy(sd->data + sd->data_offset, value, length);
++        sd->data_offset += length;
+         if (sd->data_offset >= blk_len) {
+             /* TODO: Check CRC before committing */
+             sd->state = sd_programming_state;
+@@ -2842,7 +2903,7 @@
+     uint32_t blk_len;
+     uint8_t *value = buf;
+ 
+-    if (!sd->blk || !blk_is_inserted(sd->blk)) {
++    if (!sd->inserted) {
+         memset(buf, dummy_byte, length);
+         return length;
+     }
+@@ -2880,17 +2941,12 @@
+         break;
+ 
+     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
+-        /*
+-         * We will only read one byte at a time. We will be called again with
+-         * the remaining buffer.
+-         */
+-        length = 1;
+-
++        /* Not more than the rest of the block. We will be called again. */
+         if (sd->data_offset == 0) {
+             if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
+                                   sd->data_start, blk_len)) {
+                 *value = dummy_byte;
+-                return length;
++                return 1;
+             }
+             partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
+                     & EXT_CSD_PART_CONFIG_ACC_MASK;
+@@ -2900,7 +2956,9 @@
+                 sd_blk_read(sd, sd->data_start, blk_len);
+             }
+         }
+-        *value = sd->data[sd->data_offset++];
++        length = MIN(length, blk_len - sd->data_offset);
++        memcpy(value, sd->data + sd->data_offset, length);
++        sd->data_offset += length;
+ 
+         if (sd->data_offset >= blk_len) {
+             sd->data_start += blk_len;
+@@ -3180,6 +3238,7 @@
+             return;
+         }
+         blk_set_dev_ops(sd->blk, &sd_block_ops, sd);
++        sd->inserted = sd_get_inserted(sd);
+     }
+     if (!QEMU_IS_ALIGNED(sd->boot_part_size, 128 * KiB) ||
+         sd->boot_part_size > 255 * 128 * KiB) {
+--- a/tcg/wasm64.c
++++ b/tcg/wasm64.c
+@@ -29,8 +29,11 @@
+ #include <emscripten.h>
+ #include "wasm64.h"
+ 
+-/* TBs executed more than this value will be compiled to wasm */
+-#define INSTANTIATE_NUM 1500
++/*
++ * TBs executed more than this value will be compiled to wasm. While Linux
++ * starts, most of its code runs a few hundred times and never again.
++ */
++#define INSTANTIATE_NUM 5000
+ 
+ #define EM_JS_PRE(ret, name, args, body...) EM_JS(ret, name, args, body)
+ 

@@ -1,0 +1,25 @@
+wasm3 computed a wrong number in a valid program. It counts how many values of the stack live in each of its slots. A block that takes a parameter set the count of
+the parameter's slots to 1, although a value further down can live there, too: a local that was read twice. So the slots were given away too early, and that value
+became another number. Now the block counts one user more.
+
+A random program found it (compare/dice.py); test/programs/number.wat shows it. Compilers rarely write a block with a parameter: none of the 159 programs that we
+looked at has one.
+
+--- a/source/m3_compile.c
++++ b/source/m3_compile.c
+@@ -6239,7 +6239,14 @@
+         Push(o, type, slot);
+ 
+         if (slot >= o->slotFirstDynamicIndex && slot != c_slotUnused) {
+-_           (MarkSlotsAllocatedByType(o, slot, type));
++            if (not IsSlotAllocated(o, slot)) {
++_               (MarkSlotsAllocatedByType(o, slot, type));
++            } else {
++                // a value further down the stack lives in the same slots: both came from one local
++                for (u16 s = 0; s < GetTypeNumSlots(type); ++s) {
++_                   (IncrementSlotUsageCount(o, slot + s));
++                }
++            }
+         }
+     }
+ 

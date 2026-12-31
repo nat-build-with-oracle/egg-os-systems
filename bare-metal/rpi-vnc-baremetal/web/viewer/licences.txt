@@ -1,0 +1,28 @@
+Cat Lab OS in a web page: its parts and their licences
+
+This page is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as
+published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It comes
+without any warranty. The whole texts of all licences are below.
+
+This is not a product of Raspberry Pi Ltd and is not endorsed by them; "Raspberry Pi" is their trademark.
+
+Our program (viewer.wasm) and the page around it (index.html, style.css, page.js, board.js, demo.js, vnc.txt)
+    GPL-3.0-or-later, https://github.com/Soul-Brews-Studio/rpi-vnc-baremetal, the page in its folder web/viewer
+The sitting kitten in ink, cat.png, icon.png and in viewer.wasm
+    The logo of Cat Lab, our own, drawn again by AI. It may be passed on with this program under GPL-3.0-or-later; as a sign
+    it stands for Cat Lab
+The large pictures of the kitten, in viewer.wasm
+    AI-generated. GPL-3.0-or-later, as far as anybody can own them, in src/art of the same project
+The letters on the monitor, in viewer.wasm: Inter 4.1
+    SIL Open Font License 1.1, https://github.com/rsms/inter. Changed: only the format, and some characters were left out
+The keyboard layouts, in viewer.wasm: xkeyboard-config
+    MIT and similar, https://gitlab.freedesktop.org/xkeyboard-config/xkeyboard-config. Changed: only which symbol each key gives
+zlib 1.4, in viewer.wasm: unpacks the pictures
+    zlib licence, https://github.com/madler/zlib/releases/tag/v1.4
+Emscripten 7.0.5: what joins page and program, in viewer.js and viewer.wasm
+    MIT or University of Illinois/NCSA, https://github.com/emscripten-core/emscripten
+Libraries that came with Emscripten, in viewer.wasm
+    musl, the C library: MIT. libc++ and libc++abi: Apache-2.0 with LLVM exceptions. dlmalloc by Doug Lea: public domain (CC0)
+
+Circle and the firmware of the Raspberry Pi are not in this page.
+

@@ -1,0 +1,31 @@
+# claw-linux: herdr and the real thClaws on a Raspberry Pi 3 A+, on a small Linux from the network. Every recipe is a line around ./build, ./run or ./prove
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# from the sources to .work/serve/claw-linux (or one step: tools, root, pack)
+build *step:
+    ./build "$@"
+
+# claw.txt and claw.key for the card of net-boot-pi, and the line for the computer to look at. ./build says which lines there are
+mine *lines:
+    ./build mine "$@"
+
+# give this system to a Pi with the card of net-boot-pi, until Ctrl-C. Prints the lines for boot.txt
+serve:
+    ./build serve
+
+# an emulated Pi 3 A+, with a false model and a false computer to look at; ./run says what else there is
+up *options:
+    ./run up "$@"
+
+# everything that the README claims, in the emulator
+prove *parts:
+    ./prove "$@"
+
+# stop the emulated Pi and throw its card away
+rm:
+    ./run rm

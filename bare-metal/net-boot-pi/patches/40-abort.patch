@@ -1,0 +1,118 @@
+A program can give a TCP connection up: CSocket::Abort(), the ABORT of RFC 793, section 3.8. The destructor of a socket is patient: what the other side has not
+confirmed goes out again and again, for up to two minutes. For a request that nobody waits for any more that is wrong: if it gets through late, the server sends
+the whole answer, 32 MB for a root, to nobody, and the new download has to share the way with it.
+Private until Nat releases it, as 10-from-flow-os.patch.
+
+--- a/include/circle/net/socket.h
++++ b/include/circle/net/socket.h
+@@ -66,6 +66,11 @@
+ 	/// \return Newly created socket to be used to communicate with the remote host (0 on error)
+ 	CSocket *Accept (CIPAddress *pForeignIP, u16 *pForeignPort);
+ 
++	/// \brief Give the connection up: nothing is sent any more, and the other side gets a RESET (TCP)
++	/// \return Status (0 success, < 0 on error)
++	/// \note The destructor lets the other side take all data first, for up to two minutes.
++	int Abort (void);
++
+ 	/// \brief Send a message to a remote host
+ 	/// \param pBuffer Pointer to the message
+ 	/// \param nLength Length of the message
+--- a/include/circle/net/transportlayer.h
++++ b/include/circle/net/transportlayer.h
+@@ -51,6 +51,7 @@
+ 	int Accept (CIPAddress *pForeignIP, u16 *pForeignPort, int hConnection);
+ 
+ 	int Disconnect (int hConnection);
++	int Abort (int hConnection);
+ 
+ 	int Send (CNetBuffer *pData, int nFlags, int hConnection);
+ 
+--- a/include/circle/net/netconnection.h
++++ b/include/circle/net/netconnection.h
+@@ -55,6 +55,7 @@
+ 	virtual int Connect (void) = 0;
+ 	virtual int Accept (CIPAddress *pForeignIP, u16 *pForeignPort) = 0;
+ 	virtual int Close (void) = 0;
++	virtual int Abort (void)			{ return Close (); }
+ 	
+ 	virtual int Send (CNetBuffer *pData, int nFlags) = 0;
+ 	virtual int Receive (CNetBuffer **ppBuffer, int nFlags) = 0;
+--- a/include/circle/net/tcpconnection.h
++++ b/include/circle/net/tcpconnection.h
+@@ -77,6 +77,7 @@
+ 	int Connect (void);
+ 	int Accept (CIPAddress *pForeignIP, u16 *pForeignPort);
+ 	int Close (void);
++	int Abort (void);
+ 	
+ 	int Send (CNetBuffer *pData, int nFlags);
+ 	int Receive (CNetBuffer **ppBuffer, int nFlags);
+--- a/lib/net/socket.cpp
++++ b/lib/net/socket.cpp
+@@ -246,6 +246,20 @@
+ 	return pNewSocket;
+ }
+ 
++int CSocket::Abort (void)
++{
++	if (m_hConnection < 0)
++	{
++		return -NET_ERROR_NOT_CONNECTED;
++	}
++
++	assert (m_pTransportLayer != 0);
++	int nResult = m_pTransportLayer->Abort (m_hConnection);
++	m_hConnection = -1;
++
++	return nResult;
++}
++
+ int CSocket::Send (const void *pBuffer, unsigned nLength, int nFlags)
+ {
+ 	if (m_hConnection < 0)
+--- a/lib/net/transportlayer.cpp
++++ b/lib/net/transportlayer.cpp
+@@ -372,6 +372,18 @@
+ 	return ((CNetConnection *) m_pConnection[hConnection])->Close ();
+ }
+ 
++int CTransportLayer::Abort (int hConnection)
++{
++	assert (hConnection >= 0);
++	if (   hConnection >= (int) m_pConnection.GetCount ()
++	    || m_pConnection[hConnection] == 0)
++	{
++		return -NET_ERROR_INVALID_VALUE;
++	}
++
++	return ((CNetConnection *) m_pConnection[hConnection])->Abort ();
++}
++
+ int CTransportLayer::Send (CNetBuffer *pNetBuffer, int nFlags, int hConnection)
+ {
+ 	assert (hConnection >= 0);
+--- a/lib/net/tcpconnection.cpp
++++ b/lib/net/tcpconnection.cpp
+@@ -420,6 +420,22 @@
+ 	return 0;
+ }
+ 
++// RFC 793 section 3.8. Process() of the transport layer deletes it, and what still comes for it gets a RESET too.
++// The other side takes a RESET only with the number that it waits for (RFC 5961): that depends on whether our last data got through
++int CTCPConnection::Abort (void)
++{
++	if (m_State > TCPStateSynSent)
++	{
++		SendSegment (TCP_FLAG_RESET, m_nSND_UNA);
++		if (m_nSND_UNA != m_nSND_NXT) SendSegment (TCP_FLAG_RESET, m_nSND_NXT);
++	}
++
++	NEW_STATE (TCPStateClosed);
++	Close ();
++
++	return 0;
++}
++
+ int CTCPConnection::Send (CNetBuffer *pNetBuffer, int nFlags)
+ {
+ 	if (nFlags & ~(MSG_DONTWAIT | MSG_MORE))

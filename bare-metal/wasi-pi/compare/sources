@@ -1,0 +1,10 @@
+wasm3 https://github.com/wasm3/wasm3 28ecb9af6d2040e474a70f7cb7f43666740141fb
+wamr https://github.com/wasm-micro-runtime/wasm-micro-runtime 0fa421193212b3fb45c7f59ec53662cc2851fcc7
+wasmi https://github.com/wasmi-labs/wasmi 73043945031ca07ab283bcad9d0d45c0c01cb4c7
+toywasm https://github.com/yamt/toywasm 0462f000e110ad0752de67d9a256727d97c21e2d
+silverfir https://github.com/mbbill/Silverfir-nano d3e4edec4f52b8294b491e3c8ec9b2ca8b844407
+wasmtime https://github.com/bytecodealliance/wasmtime f2806c6e85233af950703a0b7df4a804458563ed
+warp https://github.com/wasm-ecosystem/wasm-compiler 25277225deefcfbd4db306682c5f1f4656eb62a9
+spec2 https://github.com/WebAssembly/spec fffc6e12fa454e475455a7b58d3b5dc343980c10
+spec3 https://github.com/WebAssembly/spec 9d36019973201a19f9c9ebb0f10828b2fe2374aa
+coremark https://github.com/eembc/coremark 96a71e474305e2ba177bcc5427a46f5429582bc8

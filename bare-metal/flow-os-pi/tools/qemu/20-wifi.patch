@@ -1,0 +1,394 @@
+The Wi-Fi chip of the Raspberry Pi 4 on its SDIO bus (new/hw/sd/bcm43455.c), and what QEMU 11.2.0 needs for it:
+- The SD bus takes other cards than memory cards.
+- The Arasan controller passes the interrupt of a card on (normal interrupt status, bit 8).
+- The DMA controller takes requests for 128 bit wide writes, as Circle's driver makes them; the width does not change what arrives.
+- The board has the chip, always. "-net nic,model=bcm43455,netdev=..." is what lies behind its access point.
+
+--- a/hw/arm/bcm2838_peripherals.c
++++ b/hw/arm/bcm2838_peripherals.c
+@@ -11,6 +11,7 @@
+ #include "qemu/module.h"
+ #include "hw/arm/raspi_platform.h"
+ #include "hw/arm/bcm2838_peripherals.h"
++#include "hw/sd/bcm43455.h"
+ 
+ #define CLOCK_ISP_OFFSET        0xc11000
+ #define CLOCK_ISP_SIZE          0x100
+@@ -54,6 +55,12 @@
+     object_initialize_child(obj, "genet", &s->genet, TYPE_BCM2838_GENET);
+     qemu_configure_nic_device(DEVICE(&s->genet), true, NULL);
+ 
++    /* Wi-Fi: soldered to the board, so it is always there */
++    s->wlan = qdev_new(TYPE_BCM43455);
++    object_property_add_child(obj, "wlan", OBJECT(s->wlan));
++    object_unref(OBJECT(s->wlan));
++    qemu_configure_nic_device(s->wlan, false, NULL);
++
+     /* GPIO */
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_BCM2838_GPIO);
+ 
+@@ -141,6 +148,10 @@
+                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->emmc2),
+                                 0));
+ 
++    if (!qdev_realize(s->wlan, BUS(&s_base->sdhci.sdbus), errp)) {
++        return;
++    }
++
+     /* According to DTS, EMMC and EMMC2 share one irq */
+     if (!qdev_realize(DEVICE(&s->mmc_irq_orgate), NULL, errp)) {
+         return;
+--- a/hw/dma/bcm2835_dma.c
++++ b/hw/dma/bcm2835_dma.c
+@@ -86,11 +86,7 @@
+         }
+         xlen_td = xlen;
+ 
+-        if (ch->ti & BCM2708_DMA_D_WIDTH) {
+-            qemu_log_mask(LOG_UNIMP, "%s: 128bit transfers not yet supported", __func__);
+-            ch->cs |= BCM2708_DMA_ERR;
+-            break;
+-        }
++        /* The bits for 128 bit wide accesses change the speed, not the data */
+ 
+         /*
+          * Datasheet implies 32bit or 128bit transfers only
+--- a/hw/sd/core.c
++++ b/hw/sd/core.c
+@@ -25,7 +25,6 @@
+ #include "qemu/module.h"
+ #include "qapi/error.h"
+ #include "qemu/cutils.h"
+-#include "sdmmc-internal.h"
+ #include "trace.h"
+ 
+ static inline const char *sdbus_name(SDBus *sdbus)
+@@ -41,7 +40,7 @@
+     if (!kid) {
+         return NULL;
+     }
+-    return SDMMC_COMMON(kid->child);
++    return SD_BUS_CARD(kid->child);
+ }
+ 
+ static void sdbus_write_dump(const char *bus_name, const void *buf, size_t len)
+@@ -70,7 +69,7 @@
+     uint8_t dat_lines = 0b1111; /* 4 bit bus width */
+ 
+     if (slave) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(slave);
+ 
+         if (sc->get_dat_lines) {
+             dat_lines = sc->get_dat_lines(slave);
+@@ -87,7 +86,7 @@
+     bool cmd_line = true;
+ 
+     if (slave) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(slave);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(slave);
+ 
+         if (sc->get_cmd_line) {
+             cmd_line = sc->get_cmd_line(slave);
+@@ -104,7 +103,7 @@
+ 
+     trace_sdbus_set_voltage(sdbus_name(sdbus), millivolts);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         assert(sc->set_voltage);
+         sc->set_voltage(card, millivolts);
+@@ -118,7 +117,7 @@
+ 
+     trace_sdbus_command(sdbus_name(sdbus), req->cmd, req->arg);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         return sc->do_command(card, req, resp, respsz);
+     }
+@@ -132,7 +131,7 @@
+ 
+     sdbus_write_dump(sdbus_name(sdbus), &value, 1);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         sc->write_data(card, &value, 1);
+     }
+@@ -144,7 +143,7 @@
+ 
+     sdbus_write_dump(sdbus_name(sdbus), buf, length);
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         while (length > 0) {
+             size_t written = sc->write_data(card, buf, length);
+@@ -163,7 +162,7 @@
+     uint8_t value = 0;
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         sc->read_data(card, &value, 1);
+     }
+@@ -177,7 +176,7 @@
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         while (length > 0) {
+             size_t read = sc->read_data(card, buf, length);
+@@ -196,7 +195,7 @@
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         return sc->receive_ready(card);
+     }
+@@ -209,7 +208,7 @@
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         return sc->data_ready(card);
+     }
+@@ -222,7 +221,7 @@
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         return sc->get_inserted(card);
+     }
+@@ -235,7 +234,7 @@
+     SDState *card = get_card(sdbus);
+ 
+     if (card) {
+-        SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
++        SDCardClass *sc = SD_BUS_CARD_GET_CLASS(card);
+ 
+         return sc->get_readonly(card);
+     }
+@@ -263,6 +262,16 @@
+     }
+ }
+ 
++void sdbus_set_card_irq(SDBus *sdbus, bool level)
++{
++    SDBusClass *sbc = SD_BUS_GET_CLASS(sdbus);
++    BusState *qbus = BUS(sdbus);
++
++    if (sbc->set_card_irq) {
++        sbc->set_card_irq(qbus->parent, level);
++    }
++}
++
+ void sdbus_reparent_card(SDBus *from, SDBus *to)
+ {
+     SDState *card = get_card(from);
+@@ -281,7 +290,7 @@
+         return;
+     }
+ 
+-    sc = SDMMC_COMMON_GET_CLASS(card);
++    sc = SD_BUS_CARD_GET_CLASS(card);
+     readonly = sc->get_readonly(card);
+ 
+     sdbus_set_inserted(from, false);
+@@ -290,6 +299,11 @@
+     sdbus_set_readonly(to, readonly);
+ }
+ 
++static void sd_bus_card_class_init(ObjectClass *klass, const void *data)
++{
++    DEVICE_CLASS(klass)->bus_type = TYPE_SD_BUS;
++}
++
+ static const TypeInfo sd_bus_types[] = {
+     {
+         .name           = TYPE_SD_BUS,
+@@ -297,6 +311,13 @@
+         .instance_size  = sizeof(SDBus),
+         .class_size     = sizeof(SDBusClass),
+     },
++    {
++        .name           = TYPE_SD_BUS_CARD,
++        .parent         = TYPE_DEVICE,
++        .abstract       = true,
++        .class_size     = sizeof(SDCardClass),
++        .class_init     = sd_bus_card_class_init,
++    },
+ };
+ 
+ DEFINE_TYPES(sd_bus_types)
+--- a/hw/sd/meson.build
++++ b/hw/sd/meson.build
+@@ -5,7 +5,13 @@
+ system_ss.add(when: 'CONFIG_SSI_SD', if_true: files('ssi-sd.c'))
+ 
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_mmc.c'))
+-system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_sdhost.c'))
++system_ss.add(when: 'CONFIG_RASPI', if_true: files(
++  'bcm2835_sdhost.c',
++  'bcm43455.c',
++  'bcm43455-ap.c',
++  'bcm43455-firmware.c',
++  'bcm43455-wpa.c',
++))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_sdhci.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-sdhost.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_sdhci.c'))
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -3256,7 +3256,6 @@
+     device_class_set_props(dc, sdmmc_common_properties);
+     dc->vmsd = &sd_vmstate;
+     device_class_set_legacy_reset(dc, sd_reset);
+-    dc->bus_type = TYPE_SD_BUS;
+     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
+ 
+     sc->set_voltage = sd_set_voltage;
+@@ -3319,7 +3318,7 @@
+ static const TypeInfo sd_types[] = {
+     {
+         .name           = TYPE_SDMMC_COMMON,
+-        .parent         = TYPE_DEVICE,
++        .parent         = TYPE_SD_BUS_CARD,
+         .abstract       = true,
+         .instance_size  = sizeof(SDState),
+         .class_size     = sizeof(SDCardClass),
+--- a/hw/sd/sdhci.c
++++ b/hw/sd/sdhci.c
+@@ -220,8 +220,16 @@
+ /* Return true if IRQ was pending and delivered */
+ static bool sdhci_update_irq(SDHCIState *s)
+ {
+-    bool pending = sdhci_slotint(s);
++    bool pending;
+ 
++    /* This bit is not latched: it shows the interrupt line of the card */
++    if (s->card_irq && (s->norintstsen & SDHC_NISEN_CARDINT)) {
++        s->norintsts |= SDHC_NIS_CARDINT;
++    } else {
++        s->norintsts &= ~SDHC_NIS_CARDINT;
++    }
++
++    pending = sdhci_slotint(s);
+     qemu_set_irq(s->irq, pending);
+ 
+     return pending;
+@@ -303,6 +311,14 @@
+     }
+ }
+ 
++static void sdhci_set_card_irq(DeviceState *dev, bool level)
++{
++    SDHCIState *s = (SDHCIState *)dev;
++
++    s->card_irq = level;
++    sdhci_update_irq(s);
++}
++
+ static void sdhci_reset(SDHCIState *s)
+ {
+     DeviceState *dev = DEVICE(s);
+@@ -1784,6 +1800,7 @@
+ 
+     sbc->set_inserted = sdhci_set_inserted;
+     sbc->set_readonly = sdhci_set_readonly;
++    sbc->set_card_irq = sdhci_set_card_irq;
+ }
+ 
+ /* --- qdev i.MX eSDHC --- */
+--- a/hw/sd/trace-events
++++ b/hw/sd/trace-events
+@@ -36,6 +36,25 @@
+ sdhci_write_dataport(uint16_t data_count) "write buffer filled with %u bytes of data"
+ sdhci_capareg(const char *desc, uint16_t val) "%s: %u"
+ 
++# bcm43455.c, bcm43455-ap.c, bcm43455-firmware.c
++bcm43455_cmd52(const char *what, unsigned fn, uint32_t addr, uint8_t val) "%s function %u @%05x: %02x"
++bcm43455_cmd53(const char *what, unsigned fn, uint32_t addr, uint32_t len) "%s function %u @%05x, %u bytes"
++bcm43455_reg_read(uint32_t addr, uint32_t val) "@%08x -> %08x"
++bcm43455_reg_write(uint32_t addr, uint32_t val) "@%08x <- %08x"
++bcm43455_irq(bool level, uint32_t status, uint32_t mask) "%d (status %08x, mask %08x)"
++bcm43455_arrived(const char *what, size_t len, const char *sum) "%s, %zu bytes, SHA-256 %s"
++bcm43455_fault(const char *why) "%s"
++bcm43455_command(uint32_t cmd, const char *how, const char *name, int status) "%u %s %s -> %d"
++bcm43455_event(uint32_t type, uint32_t status, uint32_t reason, uint16_t flags) "%u, status %u, reason %u, flags %u"
++bcm43455_scan(int channels, int ssids, int dwell) "%d channels, %d names, %d ms each"
++bcm43455_join(const char *ssid, int channel, uint32_t wsec, uint32_t wpa_auth) "'%s' on channel %d, wsec %x, wpa_auth %x"
++bcm43455_key(const char *what, bool pairwise, uint32_t index, uint64_t pn) "%s: pairwise %d, index %u, packet number %" PRIu64
++bcm43455_drop(const char *why, int more, size_t len) "%s (%d), %zu bytes"
++bcm43455_network(const char *ssid, int channel, bool up, bool wpa2, int others) "'%s' on channel %d, up %d, WPA2 %d, %d neighbours"
++bcm43455_handshake(const char *what, int tries) "%s, %d"
++bcm43455_deauth(uint16_t reason) "reason %u"
++bcm43455_refused(const char *why) "%s"
++
+ # sd.c
+ sdcard_normal_command(const char *proto, const char *cmd_desc, uint8_t cmd, uint32_t arg, const char *mode, const char *state) "%s %20s/ CMD%02d arg 0x%08x (mode %s, state %s)"
+ sdcard_app_command(const char *proto, const char *acmd_desc, uint8_t acmd, uint32_t arg, const char *mode, const char *state) "%s %23s/ACMD%02d arg 0x%08x (mode %s, state %s)"
+--- a/include/hw/arm/bcm2838_peripherals.h
++++ b/include/hw/arm/bcm2838_peripherals.h
+@@ -82,6 +82,7 @@
+     BCM2838PcieHostState pcie_host;
+     BCM2838GenetState genet;
+     BCM2838GpioState gpio;
++    DeviceState *wlan;
+ 
+     OrIRQState mmc_irq_orgate;
+     OrIRQState dma_7_8_irq_orgate;
+--- a/include/hw/sd/sd.h
++++ b/include/hw/sd/sd.h
+@@ -84,6 +84,14 @@
+ #define TYPE_SD_CARD "sd-card"
+ OBJECT_DECLARE_TYPE(SDState, SDCardClass, SD_CARD)
+ 
++/*
++ * Whatever sits on a SD bus. The memory cards are one kind (sd.c, where
++ * SDState has a meaning), SDIO cards are another. To the bus a card is no
++ * more than the methods of SDCardClass.
++ */
++#define TYPE_SD_BUS_CARD "sd-bus-card"
++DECLARE_OBJ_CHECKERS(SDState, SDCardClass, SD_BUS_CARD, TYPE_SD_BUS_CARD)
++
+ #define TYPE_SD_CARD_SPI "sd-card-spi"
+ DECLARE_INSTANCE_CHECKER(SDState, SD_CARD_SPI, TYPE_SD_CARD_SPI)
+ 
+@@ -162,6 +170,8 @@
+      */
+     void (*set_inserted)(DeviceState *dev, bool inserted);
+     void (*set_readonly)(DeviceState *dev, bool readonly);
++    /* A SDIO card wants attention, or no longer: a level, not an edge */
++    void (*set_card_irq)(DeviceState *dev, bool level);
+ };
+ 
+ /* Functions to be used by qdevified callers (working via
+@@ -234,5 +244,6 @@
+ /* Functions to be used by SD devices to report back to qdevified controllers */
+ void sdbus_set_inserted(SDBus *sd, bool inserted);
+ void sdbus_set_readonly(SDBus *sd, bool inserted);
++void sdbus_set_card_irq(SDBus *sd, bool level);
+ 
+ #endif /* HW_SD_H */
+--- a/include/hw/sd/sdhci.h
++++ b/include/hw/sd/sdhci.h
+@@ -87,6 +87,7 @@
+     uint16_t data_count;   /* current element in FIFO buffer */
+     uint8_t  stopped_state;/* Current SDHC state */
+     bool     pending_insert_state;
++    bool     card_irq;     /* Interrupt line of a SDIO card */
+     /* Buffer Data Port Register - virtual access point to R and W buffers */
+     /* Software Reset Register - always reads as 0 */
+     /* Force Event Auto CMD12 Error Interrupt Reg - write only */

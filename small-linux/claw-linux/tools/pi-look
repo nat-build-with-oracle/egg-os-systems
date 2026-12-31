@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""For the computer that the Pi may look at: the only command that its key can run. In ~/.ssh/authorized_keys there, one line:
+
+  restrict,from="ADDRESS-OF-THE-PI",command="/PATH/pi-look" ssh-ed25519 ... claw-linux
+
+With "pi-look --agents" the list has the agents of the usual session, too: name, state and folder, and nothing of what stands in their panes.
+
+"restrict" takes away the terminal and every kind of forwarding. The Pi may say "list" or "see PANE"; whatever else it says gets nothing.
+It sees one herdr session, "pi", and nothing goes into a pane: "herdr terminal session observe" only reads."""
+import json, os, pathlib, re, subprocess, sys
+
+HERDR = [os.environ.get("PI_LOOK_HERDR") or str(pathlib.Path.home() / ".local/bin/herdr"), "--session", "pi"]
+for name in [n for n in os.environ if n.startswith("HERDR_")]: del os.environ[name]          # nothing leads to another session
+
+
+def clean(name): return re.sub(r"[^\w\u0e00-\u0e7f .:/@#-]", "", str(name))[:60]
+
+
+def panes():
+    r = subprocess.run([*HERDR, "pane", "list"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+    if r.returncode and sys.argv[1:] == ["--agents"]: return []
+    if r.returncode: sys.exit("the session \"pi\" does not run here")
+    return json.loads(r.stdout)["result"]["panes"]
+
+
+asked = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+if asked == "list":
+    for p in sorted(panes(), key=lambda p: not p.get("focused")):
+        name = p.get("label") or p.get("agent") or pathlib.PurePath(p.get("cwd") or "/").name or "/"
+        print(p["pane_id"], p.get("agent_status", ""), clean(name), sep="\t")
+    if sys.argv[1:] == ["--agents"]:
+        r = subprocess.run([HERDR[0], "agent", "list"], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+        for a in json.loads(r.stdout)["result"]["agents"] if r.returncode == 0 else []:
+            folder = pathlib.PurePath(a.get("cwd") or "/").name; name = a.get("name") or a.get("agent") or "?"
+            print("-", a.get("agent_status", ""), clean(name if name == folder else f"{name}  {folder}"), sep="\t")
+elif (m := re.fullmatch(r"see (w[0-9A-Za-z]{1,8}:p[0-9A-Za-z]{1,8})", asked)) and (p := next((p for p in panes() if p["pane_id"] == m[1]), None)):
+    rows = (p.get("scroll") or {}).get("viewport_rows") or 40
+    os.execv(HERDR[0], [*HERDR, "terminal", "session", "observe", m[1], "--cols", "200", "--rows", str(rows)])
+else: sys.exit("only: list, see PANE")

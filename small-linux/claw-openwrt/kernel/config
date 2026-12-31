@@ -1,0 +1,28 @@
+CONFIG_TARGET_bcm27xx=y
+CONFIG_TARGET_bcm27xx_bcm2710=y
+CONFIG_TARGET_bcm27xx_bcm2710_DEVICE_rpi-3=y
+# /dev is filled by the kernel: our first program needs it before procd
+CONFIG_KERNEL_DEVTMPFS=y
+# keeper.c leaves the loader a note in the memory (this restart is wanted), and recorder.c keeps its log there over a restart
+CONFIG_KERNEL_DEVMEM=y
+# /proc/PID/pagemap: without it the search of ./prove direct for the key of the model can read no memory at all, and finds nothing for that reason
+CONFIG_KERNEL_PROC_PAGE_MONITOR=y
+# The drivers, from the same build
+CONFIG_PACKAGE_kmod-drm-vc4=y
+CONFIG_PACKAGE_kmod-i2c-bcm2835=y
+CONFIG_PACKAGE_kmod-sound-core=y
+CONFIG_PACKAGE_kmod-sound-soc-core=y
+CONFIG_PACKAGE_kmod-sound-soc-bcm2835-i2s=y
+CONFIG_PACKAGE_kmod-sound-soc-spdif=y
+CONFIG_PACKAGE_kmod-hwmon-raspberrypi=y
+CONFIG_PACKAGE_kmod-usb-hid=y
+CONFIG_PACKAGE_kmod-hid-generic=y
+CONFIG_PACKAGE_kmod-input-evdev=y
+CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+CONFIG_PACKAGE_kmod-usb-net-rndis=y
+CONFIG_PACKAGE_kmod-usb-net-asix=y
+CONFIG_PACKAGE_kmod-rt2800-usb=y
+CONFIG_PACKAGE_kmod-brcmfmac=y

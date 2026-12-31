@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Wasmtime for a processor without an operating system, built by Cargo as its own people build a release, with link-time optimisation as in their C library.
+# There it can run finished code only. So tool compiles every module of the comparison here, also the official tests and the broken files, and the board finds
+# the result by the sums of the module. A "prepare" would be the way for one file, but then run.py leaves the broken files out for all ways
+set -euo pipefail
+exec > >(tee /work/out/compare/wasmtime-build.log) 2>&1
+rm -f ./*.a
+build() { cargo build --locked --manifest-path "$HERE/Cargo.toml" --target-dir "$@"; }
+
+build target/tool --profile tool -p tool
+tool=target/tool/tool/tool stamp=$(sha256sum target/tool/tool/tool)
+[ "$(cat store/stamp 2>/dev/null)" = "$stamp" ] || { rm -rf store; mkdir store; echo "$stamp" > store/stamp; }
+
+# The caches are on, so memory is ordinary memory and may be read at any address. The other setting avoids fault 835769 of the processor
+rust="-C target-cpu=cortex-a53 -C target-feature=-strict-align,+fix-cortex-a53-835769"
+way() {                                                        # way NAME WORDS CARGO'S OPTIONS ...
+  local name=$1 words=$2; shift 2
+  STORE=$PWD/store/$name NAME="Wasmtime 52.0.1 (f2806c6e), $words" RUSTFLAGS="$rust ${more:-}" build "target/$name" --release -p board --target aarch64-unknown-none "$@"
+  # Rust brings a memcpy and its like. The C library has better ones
+  "${AR%ar}objcopy" $(printf -- '--localize-symbol=%s ' memcpy memmove memset memcmp bcmp strlen) "target/$name/aarch64-unknown-none/release/libboard.a" "$name.a"
+}
+way wasmtime-native "compiled beforehand by Cranelift"
+way wasmtime-native-epoch "compiled beforehand by Cranelift, stopped by epochs" --features epoch
+way wasmtime-native-fixed "compiled beforehand by Cranelift, memory stays where it is" --features fixed
+way wasmtime-pulley "compiled beforehand for Pulley, interpreted" --features pulley
+more="--cfg=pulley_assume_llvm_makes_tail_calls" way wasmtime-pulley-tail "compiled beforehand for Pulley, interpreted with tail calls" --features pulley
+"$tool" store $(ls ./*.a | xargs -n1 basename -s .a) -- /work/compare/programs/*.wasm /work/compare/spec-"$(sha256sum "$LAB/spec.py" | cut -c1-8)"/*/*.bin /work/compare/broken/*.bin
+
+# To look at: the code of the programs, its sections and whether the faults of the processor are in it. run.py looks into the engine only
+"$tool" /work/out/compare/wasmtime-code wasmtime-native -- /work/compare/programs/coremark.wasm > /dev/null
+for p in /work/compare/programs/*.wasm; do
+  rm -rf one; "$tool" one wasmtime-native -- "$p" > /dev/null; echo "== $(basename "$p")"
+  for f in one/*/*; do echo "$f $(stat -c %s "$f")"; "${AR%ar}readelf" -SW "$f" | awk '/^ *\[ *[1-9]/ { sub(/\[ */, "["); print "   ", $2, $6 }' | paste -sd' '; python3 -I /flow/tools/a53.py "$f" || true; done
+done

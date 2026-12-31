@@ -1,0 +1,7 @@
+::sysinit:/usr/bin/recorder
+null::sysinit:/etc/rc
+null::once:/etc/drivers
+null::once:/etc/glow
+null::respawn:/usr/bin/keeper
+null::respawn:/usr/bin/trial
+::askfirst:-/bin/sh

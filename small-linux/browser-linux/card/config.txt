@@ -1,0 +1,13 @@
+# How this Raspberry Pi 3 A+ starts. What people change is in browser.txt.
+arm_64bit=1
+kernel=kernel8.img
+initramfs root.gz followkernel
+disable_overscan=1
+hdmi_force_hotplug=1
+framebuffer_width=1280
+framebuffer_height=720
+framebuffer_depth=32
+framebuffer_ignore_alpha=1
+disable_splash=1
+boot_delay=0
+enable_uart=1

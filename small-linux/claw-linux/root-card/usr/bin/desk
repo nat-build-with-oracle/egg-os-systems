@@ -1,0 +1,13 @@
+#!/bin/sh
+# What stands on the monitor of a Pi that is here for its card: what upgrade.c has said so far
+was='?'
+printf '\033[?25l'
+while :; do
+  is=$(cat /run/state/report 2> /dev/null)
+  if [ "$is" != "$was" ]; then
+    was=$is; printf '\033[2J\033[H\n  \033[1mCARD UPGRADE\033[0m\n\n'
+    [ -n "$is" ] || printf '  The card gets a newer loader, and a place to keep a system.\n  Nothing is written without a signed order over the network.\n'
+    echo "$is" | sed -e 's/^/  /' -e "s/^  STOP.*/$(printf '\033[1;31m')&$(printf '\033[0m')/" -e "s/^  DONE.*/$(printf '\033[1;32m')&$(printf '\033[0m')/"
+  fi
+  usleep 300000
+done

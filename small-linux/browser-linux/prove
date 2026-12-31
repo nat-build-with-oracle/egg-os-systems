@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Everything that the README claims, with the card of ./build in emulated Raspberry Pis 3 A+. In the emulator only: nothing here says what a real board does.
+
+  ./prove                  all parts, several Pis at once (JOBS=4). It needs the internet
+  ./prove straight faults  these parts
+  ./prove leak             not in "all parts": the pages again, with 0.25 MB lost at each page on purpose. Good if the check of "pages" notices it
+
+What each Pi said, and pictures of its monitor: .work/prove/"""
+import base64, concurrent.futures, hashlib, importlib.machinery, importlib.util, json, os, pathlib, re, secrets, shutil, subprocess, sys, time
+
+LAB = pathlib.Path(__file__).resolve().parent; WORK = pathlib.Path(os.environ.get("BROWSER_LINUX_WORK", LAB / ".work")).resolve(); OUT = WORK / "prove"
+sys.dont_write_bytecode = True
+PARTS = ["pages", "several", "faults", "straight", "crash", "wifi", "settings", "network", "network-wifi", "wifi-wrong", "wifi-none"]
+
+
+class Agent:
+    def __init__(self, pi, token=None):
+        self.p = subprocess.Popen(["docker", "exec", "-i", "-e", f"MCP_TOKEN={token or pi.token()}", pi.NAME, "python3", "-IB", "/lab/tools/mcp.py", f"http://{(re.findall(r'ADDRESS: ([0-9.]+)', pi.serial()) or ['10.0.5.15'])[-1]}:9222/mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def __call__(self, tool, **a):
+        self.p.stdin.write(json.dumps([tool, a]) + "\n"); self.p.stdin.flush(); return json.loads(self.p.stdout.readline())
+
+
+def one(part):
+    os.environ["BROWSER_LINUX_NAME"] = f"browser-prove-{part}-{hashlib.sha256(str(LAB).encode()).hexdigest()[:4]}"      # another checkout has other ones
+    l = importlib.machinery.SourceFileLoader("run", str(LAB / "run")); pi = importlib.util.module_from_spec(importlib.util.spec_from_loader("run", l)); l.exec_module(pi)
+    bad = 0; mark = 0; shots = 0; lines = []
+
+    def tell(good, what):
+        nonlocal bad; bad += not good; line = f"{'ok  ' if good else 'BAD '} {part}: {what}"; lines.append(line); print(line, flush=True)
+
+    def here(): nonlocal mark; mark = len(pi.serial())
+    def said(words, seconds):
+        begin = time.time()
+        while time.time() - begin < seconds:
+            if words in pi.serial()[mark:]: return time.time() - begin or .01
+            time.sleep(.1)
+        return 0
+
+    def shot():
+        nonlocal shots; shots += 1; name = f"{part}-{shots}.png"; shutil.copy(pi.picture(), OUT / name); return name
+
+    def expect(words, what, seconds=90): t = said(words, seconds); time.sleep(.5); tell(t, f"{what}: \"{words}\" after {t:.1f} s ({shot()})"); return t
+    def free(): return int(re.search(r"MemAvailable: *(\d+)", pi.shell("cat /proc/meminfo"))[1]) // 1024
+    def memory():                                              # who holds it, in MB. MemAvailable, the page cache that Linux gives back, files in the memory (root, /tmp), the kernel, and what each program has of its own
+        text = pi.shell("cat /proc/meminfo; grep -E '^(Name|RssAnon):' /proc/[0-9]*/status"); m = {k: int(v) / 1024 for k, v in re.findall(r"(?m)^(\w+): +(\d+) kB", text)}; names = dict(re.findall(r"/proc/(\d+)/status:Name:\s*(\S+)", text)); own = {}
+        for p, kb in re.findall(r"/proc/(\d+)/status:RssAnon:\s*(\d+)", text): own[names.get(p, "?")] = own.get(names.get(p, "?"), 0) + int(kb) / 1024
+        # The browser has a process for the front and one for each agent's pages. That one is called "exe"
+        return {"free": m["MemAvailable"], "cache": m["Cached"] - m["Shmem"], "files": m["Shmem"], "kernel": m["Slab"], "pages of the browser": own.get("exe", 0), "its front": own.get("blood-browser", 0), "our program": own.get("browser-pi", 0)}
+    def start(size="1280x720", plug=True, **more):
+        pi.rm(); pi.new(**more); pi.power(True, size)
+        if plug: pi.plug()
+
+    try:
+        if part == "straight":
+            start(); before = hashlib.sha256((pi.RUN / "card.img").read_bytes()).hexdigest(); expect("STATE: READY", "from power-on, without a hand")
+            tell("TIME: 20" in pi.serial(), "the time: " + re.search(r"TIME: (.*)|$", pi.serial())[0]); tell(True, f"free memory without a page: {free()} MB of 512")
+            a = Agent(pi); here(); r = a("goto", url="https://example.com/"); tell(not r["error"] and "Example Domain" in r["text"], f"an https page opens, {r['ms']} ms: {r['text'][-60:]}")
+            expect("MONITOR: https://example.com/", "the monitor shows it", 30)
+            r = a("markdown"); tell("documentation examples" in r["text"], f"an agent reads it, {r['ms']} ms")
+            r = a("screenshot"); png = base64.b64decode(r["image"] or ""); (OUT / "straight-agent.png").write_bytes(png); tell(png[:4] == b"\x89PNG", f"an agent gets a picture, {len(png)} bytes, {r['ms']} ms")
+            here(); r = a("click", text="Learn more"); tell("iana.org" in r["text"], f"an agent clicks a link, {r['ms']} ms: {r['text'][-60:]}"); expect("MONITOR: https://www.iana.org", "the monitor follows", 30)
+            here(); r = a("goto", url="https://th.wikipedia.org/wiki/%E0%B9%81%E0%B8%A1%E0%B8%A7"); tell(not r["error"], (r["error"] or "")[-160:] + f"a long page in Thai, {r['ms']} ms"); expect("MONITOR: https://th.wikipedia.org", "on the monitor", 60)
+            r = a("goto", url="http://10.0.5.2/"); tell("BLOCKED" in (r["error"] or ""), f"an address of the home network stays closed: {(r['error'] or '')[-90:]}")
+            tell("command not" not in pi.shell("ps") and "browser-pi" in pi.shell("ps"), f"free memory with one page: {free()} MB"); a("end")
+            pi.power(False); tell(hashlib.sha256((pi.RUN / "card.img").read_bytes()).hexdigest() == before, "the card is the same, byte by byte"); pi.power(True); mark = 0; pi.plug(); expect("STATE: READY", "again after the plug was pulled")
+        elif part == "faults":
+            start(plug=False); expect("STATE: NO ADAPTER", "without an adapter"); here(); pi.plug(); pi.cable(False); expect("STATE: NO CABLE", "without a cable")
+            pi.dhcp(False); here(); pi.cable(True); expect("STATE: NO ADDRESS", "nobody gives out addresses"); here(); pi.internet(False); pi.dhcp(True); expect("STATE: NO INTERNET", "an address, no internet")
+            here(); pi.internet(True); expect("STATE: READY", "then all is there: it goes on by itself")
+            a = Agent(pi); r = a("goto", url="https://example.com/"); tell(not r["error"], (r["error"] or "")[-160:] + f"and works, {r['ms']} ms"); wrong = Agent(pi, "wrong" * 5); here(); r = wrong("goto", url="https://example.com/"); tell("401" in r["error"], "a wrong token: " + r["error"][:60]); expect("WRONG TOKEN", "the monitor names it", 10)
+            here(); pi.internet(False); expect("STATE: NO INTERNET", "the internet breaks away", 90); here(); pi.internet(True); expect("STATE: READY", "and comes back")
+            here(); pi.cable(False); expect("STATE: NO CABLE", "the cable gets pulled out"); here(); pi.cable(True); expect("STATE: READY", "and back in"); here(); pi.unplug(); expect("STATE: NO ADAPTER", "the adapter gets pulled out"); here(); pi.plug(); expect("STATE: READY", "and back in")
+            r = a("goto", url="https://example.com/"); tell(not r["error"], (r["error"] or "")[-160:] + f"the agent goes on, {r['ms']} ms")
+        elif part == "crash":
+            start(); expect("STATE: READY", "ready"); a = Agent(pi); a("goto", url="https://example.com/"); here(); pi.shell("for p in /proc/[0-9]*; do read -r x < $p/cmdline 2>/dev/null; case $(cat $p/cmdline 2>/dev/null | tr '\\0' ' ') in *blood-browser*serve*) kill -9 ${p#/proc/};; esac; done")
+            expect("STATE: BROWSER STARTS", "the browser is killed", 20); expect("STATE: READY", "it starts again by itself", 30); r = a("goto", url="https://example.com/"); r = a("goto", url="https://example.com/") if r["error"] else r; tell(not r["error"], (r["error"] or "")[-160:] + f"the agent opens its page anew, {r['ms']} ms")
+            r = a("evaluate", expression="(()=>{const a=[];for(;;)a.push(new Array(1e6).fill(7).map(String))})()", timeoutMs=60000); tell(True, f"a page that eats memory: {(r['error'] or r['text'])[:110]}, free after it: {free()} MB"); a("new"); r = a("goto", url="https://example.com/"); tell(not r["error"], (r["error"] or "")[-160:] + f"and the next page opens, {r['ms']} ms ({shot()})")
+            here(); pi.shell("for p in /proc/[0-9]*; do case $(cat $p/cmdline 2>/dev/null | tr '\\0' ' ') in /usr/bin/browser-pi*) kill -9 ${p#/proc/};; esac; done"); expect("STATE: READY", "our own program is killed: init starts it again", 60)
+            here(); time.sleep(6); tell("STATE:" not in pi.serial()[mark:], "and stays ready: no other state in the next 6 s")
+            many = [Agent(pi) for _ in range(8)]; rs = [m("goto", url="https://example.com/") for m in many]; gone = pi.serial().count("too many agents"); tell(all(not r["error"] for r in rs) and gone == 2, f"eight agents, one after the other; six browsers at most: {gone} gave way; free: {free()} MB")
+        elif part == "several":                                # three agents at work at the same time, with long pages
+            start(); expect("STATE: READY", "ready"); names = (LAB / "tools/pages.txt").read_text().split(); low = []; errors = []; good = [0] * 3
+            def work(k):
+                a = Agent(pi)
+                for n in names[k * 14:k * 14 + 14]:
+                    r = a("goto", url=f"https://en.wikipedia.org/wiki/{n}")
+                    if r["error"]: errors.append(r["error"][-70:]); r = a("new"); r = a("goto", url=f"https://en.wikipedia.org/wiki/{n}")
+                    good[k] += not r["error"]
+            with concurrent.futures.ThreadPoolExecutor(3) as t: list(t.map(work, range(3)))
+            log = pi.serial(); low = [int(x) for x in re.findall(r"DOOR: (\d+) MB left", log)]; kills = pi.shell("dmesg | grep -c 'Out of memory'")
+            tell(sum(good) >= 40, f"three agents with 14 long pages each: {good} opened, some at the second try ({len(errors)}: {sorted(set(errors))[:2]})"); tell(kills.strip() == "0", f"the door took a browser away {len(low)} times, with {low} MB left; the kernel had to stop a program {kills} times")
+            tell(log.count("STATE: READY") == 1, f"it was READY all the time, free now: {free()} MB ({shot()})")
+        elif part == "wifi":
+            start(plug=False, air="own"); expect("STATE: READY", "over the Pi's own Wi-Fi, without a hand"); a = Agent(pi); r = a("goto", url="https://example.com/"); tell(not r["error"], (r["error"] or "")[-160:] + f"a page opens, {r['ms']} ms"); tell(True, f"free memory with one page: {free()} MB")
+            here(); pi.plug("second"); expect("ADDRESS: 10.0.5.16", "a cable is plugged in, too: it goes first", 30); expect("STATE: READY", "ready over the cable", 30); tell("eth0" in pi.shell("route -n | grep ^0.0.0.0") and "wlan0" not in pi.shell("route -n | grep ^0.0.0.0"), "the way out leads over the cable only")
+            here(); pi.unplug(); expect("ADDRESS: 10.0.5.15", "the cable is out: back to the Wi-Fi", 40); expect("STATE: READY", "and ready", 30); r = a("goto", url="https://example.com/"); tell(not r["error"], (r["error"] or "")[-160:] + f"the agent goes on, {r['ms']} ms")
+            text = pi.serial(); tell("cat lab" not in text and "warm paws" not in text, "neither the name nor the password of the Wi-Fi is in the log")
+        elif part == "wifi-wrong":
+            start(plug=False, air="own", lines=("wifi=cat lab", "wifi_password=cold paws")); expect("STATE: WRONG PASSWORD", "a wrong password"); tell("cold paws" not in pi.serial(), "it is not in the log")
+        elif part == "wifi-none":
+            start(plug=False, air="own", lines=("wifi=dog lab", "wifi_password=warm paws")); expect("STATE: NETWORK NOT FOUND", "a network that is not there")
+        elif part == "settings":
+            start(secret=""); expect("STATE: BAD SETTINGS", "a card without a token")
+        elif part in ("network", "network-wifi"):              # the card has the loader's boot.txt, and no browser.txt
+            air = "both" if part == "network-wifi" else ""; name = part + "-x"; token = secrets.token_hex(24)
+            r = subprocess.run([LAB / "build", "pack", "--emulator", "--name", name, "--token-sha256", hashlib.sha256(token.encode()).hexdigest()], capture_output=True, text=True); tell(not r.returncode, "packed for the server of net-boot-pi, with the SHA-256 of a token " + r.stderr[-200:])
+            tell(not any(token.encode() in p.read_bytes() for p in (WORK / "serve" / name).iterdir()), "the token itself is not in what the server gives out")
+            start(net_boot=True, air=air, system=name, secret=token, plug=not air)
+            if air: pi.plug_stick()
+            expect("START: " + name, "net-boot-pi has loaded and checked it" + (", over the Wi-Fi stick" if air else ""), 200)
+            if not air: expect("STATE: NO ADAPTER", "our Linux runs. In the emulator it does not see the adapter that the loader has used", 60); here(); pi.unplug(); time.sleep(1); pi.plug()
+            expect("STATE: READY", "our Linux takes the Wi-Fi from boot.txt, and is ready" if air else "adapter out and in again: ready", 100)
+            a = Agent(pi); r = a("goto", url="https://example.com/"); tell(not r["error"], (r["error"] or "")[-160:] + f"an agent with that token opens a page, {r['ms']} ms"); w = Agent(pi, "wrong" * 5); r = w("goto", url="https://example.com/"); tell("401" in (r["error"] or ""), "another token does not get in")
+            here(); time.sleep(20); tell("STATE:" not in pi.serial()[mark:], f"20 s later it is still there: the watchdog gets fed ({shot()})")
+            here(); pi.button(True); time.sleep(1.5); picture = shot(); pi.button(False); time.sleep(3); tell("RESTART" not in pi.serial()[mark:], f"the button of the HAT for 1.5 s: no restart ({picture})")
+            here(); pi.button(True); expect("RESTART: the button", "the button for 3 s", 10); pi.button(False); expect("START: " + name, "the board starts again, and the loader gets the system anew", 200)
+            text = pi.serial()[mark:]; tell("has not said that it arrived" not in text and "note stays" not in text, "the loader does not take it for a failure")
+            if not air: expect("STATE: NO ADAPTER", "our Linux runs again, without the adapter as before", 60); pi.unplug(); time.sleep(1); pi.plug()
+            expect("STATE: READY", "ready again" if air else "adapter out and in again: ready", 100)
+            tell("warm paws" not in pi.serial() and token not in pi.serial(), "neither the password of the Wi-Fi nor the token is in the log")
+        elif part in ("pages", "leak"):
+            start(); expect("STATE: READY", "ready"); a = Agent(pi); names = (LAB / "tools/pages.txt").read_text().split(); a("goto", url="https://example.com/"); time.sleep(3); first = free(); errors = []; ms = []; seen = []
+            table = open(OUT / f"{part}-memory.tsv", "w", buffering=1)
+            def note(where):
+                m = memory()
+                if not table.tell(): print("after page", *m, sep="\t", file=table)
+                print(where, *(round(v) for v in m.values()), sep="\t", file=table); return m
+            for i, n in enumerate(names):
+                r = a("goto", url=f"https://en.wikipedia.org/wiki/{n}"); ms.append(r["ms"]); note(f"{i + 1} {n}")
+                if r["error"]: errors.append(f"{n}: {r['error'][-80:]}")
+                if part == "leak": pi.shell("busybox dd if=/dev/zero bs=65536 count=4 >> /tmp/lost")
+                if i % 20 == 19: a("goto", url="https://example.com/"); time.sleep(25); seen.append(note(f"{i + 1}, then example.com"))   # always with the same small page open: what the browser keeps, not how large the last page is
+            ms.sort(); tell(len(errors) <= 2, f"{len(names)} pages in one browser, one after the other: {len(errors)} errors, half of them within {ms[len(ms) // 2]} ms, the slowest {ms[-1]} ms {errors[:2]}")
+            # One reading moves by some 15 MB up and down, so four are compared with four: after 40 to 100 pages, when the two stores of the browser are full (16 MB each at most),
+            # and after 140 to 200. 12 MB less is a loss of 0.12 MB a page; a smaller one is not seen here. 180: far from the 130 MB at which the door takes browsers away
+            left = [round(m["free"]) for m in seen]; less = (sum(left[1:5]) - sum(left[6:10])) / 4; level = less <= 12; enough = min(left) >= 180
+            tell(level and enough if part == "pages" else not level, ("free memory stays level" if part == "pages" else "0.25 MB lost at each page on purpose, and the check notices it") + f", {less:.0f} MB less in the last 100 pages (12 are allowed)" + f": {first} MB before the first; {left} after each 20 pages, with example.com open; its pages hold {[round(m['pages of the browser']) for m in seen]} MB, page cache {[round(m['cache']) for m in seen]} MB ({shot()})")
+            a("end"); time.sleep(3); tell(True, f"without the agent: {free()} MB")
+    except Exception as e: tell(False, f"stopped: {type(e).__name__}: {e}")
+    finally:
+        starts = pi.serial().count("] browser-pi "); wanted = {"crash": 2, "network": 2, "network-wifi": 2}.get(part, 1); tell(starts == wanted, f"our program has started {starts} times, as it should: the board did not start again by itself")
+        (OUT / f"{part}.log").write_text("\n".join(lines) + "\n\n" + pi.serial()); pi.rm()
+    return bad
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--one"]: sys.exit(min(one(sys.argv[2]), 100))
+    parts = sys.argv[1:] or PARTS
+    if set(parts) - {*PARTS, "leak"}: sys.exit(__doc__)
+    OUT.mkdir(parents=True, exist_ok=True); subprocess.run([LAB / "build", "tools-name"], check=True, stdout=subprocess.DEVNULL)
+    if any(p.startswith("network") for p in parts): subprocess.run([LAB / "build", "loader"], check=True)      # once, not each part at the same time
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as all: bad = sum(all.map(lambda p: subprocess.run([sys.executable, "-B", __file__, "--one", p]).returncode, parts))
+    print(f"{bad} BAD" if bad else "all good, in the emulator"); sys.exit(bool(bad))

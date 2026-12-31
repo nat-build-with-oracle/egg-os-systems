@@ -1,0 +1,738 @@
+Cat Lab OS (rpi-vnc-baremetal) with a Wi-Fi stick at the USB port, and with the way into the network large on the monitor. Beside it stand the files of ../src and
+of flow-os-pi/src/pi/ralink*. Made so that the owner of Cat Lab OS could take it as one patch.
+
+diff --git a/src/core/core.h b/src/core/core.h
+index b70c4d1..d77830a 100644
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -34,6 +34,7 @@ struct settings {
+     bool idle_dns;                  // dns was filled in, but with DHCP the network names its own: they say that, too
+     char error[200];                // the first thing in the file that makes no sense, in words for the screen; empty: all is well
+ };
++size_t boot_txt(char *t, size_t n);                            // the settings of net-boot-pi become ours, in the same place; how long they are then
+ void settings_read(struct settings *s, const char *file, size_t size);          // file NULL: there is none on the card
+ 
+ // ---- auth.c: how a VNC server checks a password
+diff --git a/src/core/desk.c b/src/core/desk.c
+index b41b4ca..84018b8 100644
+--- a/src/core/desk.c
++++ b/src/core/desk.c
+@@ -1,6 +1,7 @@
+ // Cat Lab OS: how this Pi looks when it does not show the remote picture. A start with the cat, then a desktop: a bar on top, windows that
+ // say in words what is going on, and a dock with the four steps to a picture. And the small panel that shows how busy the Pi is.
+ #include "desk.h"
++#include "air.h"
+ #include <string.h>
+ 
+ enum { INK = 0x1d1d1f, SOFT = 0x55555c, DIM = 0x6e6e76, ORANGE = 0xf08a24, GREEN = 0x28c840, RED = 0xff5f57, YELLOW = 0xfebc2e,
+@@ -169,8 +170,11 @@ static const char *const hints[WIFI_JOINED + 1] = {            // short: this wi
+     [WIFI_NO_FILES] = "Write the image to the SD card again",
+     [WIFI_NO_CHIP] = "If it stays so, take the power away for some seconds",
+     [WIFI_NOT_THERE] = "Is it switched on, and near enough? " WIFI_REACH,
+-    [WIFI_NOT_WPA2] = "This version joins only networks with a WPA2 password",
++    [WIFI_NOT_WPA2] = "This version needs WPA2 with AES and a password",
+     [WIFI_REFUSED] = "The usual reason is a wrong password in vnc.txt",
++    [WIFI_NO_ANSWER] = "Is it near enough? Does the router let only certain devices in?",
++    [WIFI_STICK_OUT] = "Put it back, or start this Pi without it",
++    [WIFI_STICK_DEAD] = "Take it out and put it back, or start this Pi without it",
+ };
+ #endif
+ 
+@@ -383,6 +387,9 @@ void desk_draw(struct canvas *c, struct canvas *behind, const struct desk *d, st
+     const int front = shell_front(sh);
+     if (sh->all || sh->wall != d->wall) {
+         ground(behind, d->wall);
++#ifdef WIFI
++        if (d->air) air_line(behind, d->air);
++#endif
+         for (int i = 0; i < WINDOWS; i++) if (sh->order[i] != front) window(behind, d, sh, sh->order[i]);
+     }
+     if (behind->px != c->px) memcpy(c->px, behind->px, (size_t)c->w * c->h * sizeof *c->px);
+diff --git a/src/core/desktop.h b/src/core/desktop.h
+index 86a9d6c..bc9de42 100644
+--- a/src/core/desktop.h
++++ b/src/core/desktop.h
+@@ -62,7 +62,9 @@ bool paint_picture(struct canvas *c, const uint8_t *file, size_t n);
+ 
+ // ---- the words while there is no picture: waiting.c makes them, or the program itself
+ 
+-enum wifi { WIFI_STARTS, WIFI_NO_FILES, WIFI_NO_CHIP, WIFI_LOOKS, WIFI_NOT_THERE, WIFI_NOT_WPA2, WIFI_JOINS, WIFI_REFUSED, WIFI_JOINED };
++enum wifi { WIFI_STARTS, WIFI_NO_FILES, WIFI_NO_CHIP, WIFI_LOOKS, WIFI_NOT_THERE, WIFI_NOT_WPA2, WIFI_JOINS, WIFI_REFUSED,
++            WIFI_NO_ANSWER, WIFI_STICK_OUT, WIFI_STICK_DEAD, WIFI_JOINED };       // we use a Wi-Fi stick, and somebody has pulled it out; or it answers no more
++#define CARD_SILENT "This Pi cannot read its SD card"      // settings.error, when that is the reason and not the file
+ #define WAITING_LINES 5
+ enum trouble { NO_TROUBLE, AGAIN, STUCK };                 // it did not work, but we try again; or it needs somebody's help
+ struct waiting {
+@@ -102,6 +104,7 @@ struct desk {                       // what there is to show. It must stay as it
+ #elif defined WIFI
+     enum wifi wifi;
+     const char *network;            // the name of the Wi-Fi network; empty: there is none in vnc.txt, or something is wrong in there
++    const struct air_words *air;    // the same for somebody two metres away, or NULL: air.h
+ #else
+     bool port, cable;               // the network port works; its cable is in
+ #endif
+diff --git a/src/core/paint.c b/src/core/paint.c
+index 8ffbd4a..e4884b5 100644
+--- a/src/core/paint.c
++++ b/src/core/paint.c
+@@ -294,7 +294,7 @@ static void ink(struct canvas *c, int x, int y, int w, int h, int high, const ui
+     // Makes darker what is there, as ink does. The file is "high" pixels high: smaller than that, each pixel is the mean of k x k, or lines get lost
+     if (w < 1 || h < 1 || w > 2000 || h > 2000) return;
+     const int k = h < high ? high / h : 1;
+-    struct canvas p = { malloc((size_t)w * k * h * k * sizeof *p.px), w * k, h * k };
++    struct canvas p = { scratch((size_t)w * k * h * k * sizeof *p.px), w * k, h * k };
+     const struct rect r = on(c, (struct rect){ x, y, w, h });
+     if (p.px && paint_picture(&p, file, n)) {
+         for (int i = r.y; i < r.y + r.h; i++) {
+@@ -306,7 +306,6 @@ static void ink(struct canvas *c, int x, int y, int w, int h, int high, const ui
+             }
+         }
+     }
+-    free(p.px);
+ }
+ 
+ void paint_cat(struct canvas *c, int x, int y, int high) { ink(c, x, y, high * 452 / 700, high, 700, cat, cat_size); }
+diff --git a/src/core/settings.c b/src/core/settings.c
+index 12b5129..8a414e8 100644
+--- a/src/core/settings.c
++++ b/src/core/settings.c
+@@ -256,7 +256,7 @@ static void finish_wifi(struct settings *s)
+ 
+ void settings_read(struct settings *s, const char *file, size_t size)
+ {
+-    *s = (struct settings){ .server = "find", .port = 5900, .rotate = -1, .keyboard = "us" };
++    *s = (struct settings){ .server = "find", .port = 5900, .rotate = -1, .keyboard = "us", .desktop = true };
+     if (!file) {
+         text(s->error, sizeof s->error, "There is no vnc.txt on the SD card");
+         return;
+diff --git a/src/core/waiting.c b/src/core/waiting.c
+index 9baa196..357ca2a 100644
+--- a/src/core/waiting.c
++++ b/src/core/waiting.c
+@@ -13,8 +13,10 @@ const char *wifi_title(const char *network, enum wifi now)
+     static const char *const all[] = {
+         [WIFI_STARTS] = "Starting the Wi-Fi", [WIFI_NO_FILES] = "The files for the Wi-Fi are missing",
+         [WIFI_NO_CHIP] = "The Wi-Fi chip does not answer", [WIFI_LOOKS] = "Looking for the Wi-Fi network",
+-        [WIFI_NOT_THERE] = "The Wi-Fi network is not there", [WIFI_NOT_WPA2] = "This Wi-Fi network has no WPA2",
++        [WIFI_NOT_THERE] = "The Wi-Fi network is not there", [WIFI_NOT_WPA2] = "This Wi-Fi network does not fit",
+         [WIFI_JOINS] = "Joining the Wi-Fi network", [WIFI_REFUSED] = "The Wi-Fi network refuses this Pi",
++        [WIFI_NO_ANSWER] = "The Wi-Fi network does not let us in",
++        [WIFI_STICK_OUT] = "The Wi-Fi stick was pulled out", [WIFI_STICK_DEAD] = "The Wi-Fi stick does not answer",
+         [WIFI_JOINED] = "In the Wi-Fi network",
+     };
+     return *network ? all[now] : "The Wi-Fi is not set up yet";
+@@ -31,10 +33,14 @@ static bool no_wifi(struct waiting *w, const struct settings *s, const struct si
+         [WIFI_LOOKS] = { "", "", NO_TROUBLE },
+         [WIFI_NOT_THERE] = { "Is it switched on, and near enough? Its name in vnc.txt has to be exact, "
+                              "with capital and small letters", WIFI_REACH, AGAIN },
+-        [WIFI_NOT_WPA2] = { "This version joins only networks with a WPA2 password", "", AGAIN },
++        [WIFI_NOT_WPA2] = { "This version needs WPA2 with AES and a password. The router may not use TKIP, nor require 802.11w", "", AGAIN },
+         [WIFI_JOINS] = { "", "", NO_TROUBLE },
+         [WIFI_REFUSED] = { "The usual reason is a wrong password. Put the SD card into a computer, "
+                            "correct wifi_password in vnc.txt, and start again", "", AGAIN },
++        [WIFI_NO_ANSWER] = { "It is there, but it did not come as far as the password. Is it near enough? Does the router let only certain devices in?",
++                             "This Pi tries it again and again", AGAIN },
++        [WIFI_STICK_OUT] = { "Plug it in again, or start this Pi without it: then it uses its own Wi-Fi", "", AGAIN },
++        [WIFI_STICK_DEAD] = { "Pull it out and plug it in again, or start this Pi without it: then it uses its own Wi-Fi", "", AGAIN },
+     };
+     w->title = wifi_title(s->wifi, now->wifi);
+     if (!*s->wifi) {
+@@ -61,12 +67,14 @@ void waiting_words(struct waiting *w, const struct settings *s, const struct sit
+     *w = (struct waiting){ .step = !cable ? 0 : !*now->address ? 1 : !now->connected ? 2 : !now->complete ? 3 : 4 };
+     if (*s->error) {
+         const bool missing = !strncmp(s->error, "There is no vnc.txt", 19);    // see settings_read
++        const bool silent = !strcmp(s->error, CARD_SILENT);
+         w->trouble = STUCK;
+-        w->title = missing ? "The settings file is missing" : "The settings file has a mistake";
++        w->title = silent ? "The SD card cannot be read" : missing ? "The settings file is missing" : "The settings file has a mistake";
+         add(w, s->error);
+         add(w, "");
+-        add(w, missing ? "Put the SD card into a computer, copy vnc.txt to it, and start again"
+-                       : "Put the SD card into a computer, correct vnc.txt, and start again");
++        add(w, silent ? "Take the power away, take the card out and put it in again. If that does not help, write the image to another card"
++               : missing ? "Put the SD card into a computer, copy vnc.txt to it, and start again"
++                         : "Put the SD card into a computer, correct vnc.txt, and start again");
+ #ifdef WIFI
+     } else if (no_wifi(w, s, now)) {
+ #else
+diff --git a/src/pi/Makefile b/src/pi/Makefile
+index 36b400e..209ede3 100644
+--- a/src/pi/Makefile
++++ b/src/pi/Makefile
+@@ -10,10 +10,13 @@ ART = cable.art look.art connect.art
+ ifeq ($(strip $(RASPPI)), 3)
+ TARGET = kernel8-rpi3
+ DEFINE += -DWIFI
+-PI += wifi
++PI += wifi stick stick-chip stick-air
++CORE += air boot-txt
+ ART = alone.art
+ # Two faults of this processor, errata 843419 and 835769: the linker keeps away from them, in Circle's part, too
+ LDFLAGS += --fix-cortex-a53-843419 --fix-cortex-a53-835769
++# The compiler, too, for 835769 (a multiplication right after a load or store). No emulator shows them; tools/a53.py of Flow OS looks whether they are avoided
++CFLAGS += -mfix-cortex-a53-835769
+ WLANLIBS = $(addprefix $(CIRCLEHOME)/addon/, wlan/hostap/wpa_supplicant/libwpa_supplicant.a wlan/libwlan.a fatfs/libfatfs.a SDCard/libsdcard.a)
+ endif
+ 
+diff --git a/src/pi/main.cpp b/src/pi/main.cpp
+index e07c538..debc921 100644
+--- a/src/pi/main.cpp
++++ b/src/pi/main.cpp
+@@ -85,6 +85,9 @@ int main(void)
+ 
+     static struct settings s;
+     settings_read(&s, found ? file : NULL, n);
++#ifdef WIFI
++    if (!wifi_card_works) text(s.error, sizeof s.error, "%s", CARD_SILENT);
++#endif
+     if (*s.error) say("%s", s.error);
+ #ifdef WIFI
+     if (s.start) say("start in vnc.txt does nothing in this version");
+diff --git a/src/pi/net.cpp b/src/pi/net.cpp
+index 71939f0..2f099c5 100644
+--- a/src/pi/net.cpp
++++ b/src/pi/net.cpp
+@@ -53,12 +53,13 @@ struct network net_state(void)
+     return n;
+ }
+ 
+-// The Wi-Fi chip has an interrupt line of its own to its SDIO controller. "wfi" does not sleep when an interrupt came in between.
++// The Wi-Fi chip on the board has an interrupt line of its own to its SDIO controller, which nobody has set up if we use a stick. "wfi" does not sleep
++// when an interrupt came in between.
+ void net_sleep(void)
+ {
+     enum { INTERRUPT = 0x30, CARD = 1 << 8 };
+     asm volatile("msr DAIFSet, #2");
+-    if (!net || !(read32(ARM_EMMC_BASE + INTERRUPT) & CARD)) asm volatile("dsb sy; wfi");
++    if (!net || !wifi_on_board() || !(read32(ARM_EMMC_BASE + INTERRUPT) & CARD)) asm volatile("dsb sy; wfi");
+     asm volatile("msr DAIFClr, #2");
+ }
+ #else
+diff --git a/src/pi/pi.h b/src/pi/pi.h
+index b73b8bc..0f2bf30 100644
+--- a/src/pi/pi.h
++++ b/src/pi/pi.h
+@@ -5,6 +5,9 @@
+ // (usb.cpp), the connection to the server, and the main loop (both in view.cpp).
+ #pragma once
+ #include "../core/core.h"
++#ifdef WIFI
++#include "../core/air.h"
++#endif
+ 
+ // ---- main.cpp
+ 
+@@ -12,6 +15,10 @@ void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));      // a
+ uint32_t now(void);                                                        // in ms, since the start
+ void let_others(unsigned ms = 0);                                          // work, for at least so long
+ 
++#ifdef WIFI
++#include "stick.h"
++#endif
++
+ // ---- view.cpp
+ 
+ [[noreturn]] void view(const struct settings *s);
+@@ -59,6 +66,8 @@ void net_sleep(void);                          // nobody has anything to do: unt
+ 
+ #ifdef WIFI
+ size_t wifi_card(char *to, size_t size, bool *found);                      // vnc.txt
++extern bool wifi_card_works;                                   // it could be read at all
++void wifi_arrived(void);                                       // the monitor shows something. Whoever has loaded us over the network waits for that
+ void wifi_start(const struct settings *s);     // calls net_use(), when the chip works
+ enum wifi wifi_state(void);
+ bool wifi_country(const char *two_letters);    // its radio rules are known
+diff --git a/src/pi/usb.cpp b/src/pi/usb.cpp
+index 4772a1b..1168d25 100644
+--- a/src/pi/usb.cpp
++++ b/src/pi/usb.cpp
+@@ -2,6 +2,10 @@
+ #include "pi.h"
+ #include <circle/sched/scheduler.h>
+ #include <circle/synchronize.h>
++#ifdef WIFI
++#include <circle/memio.h>
++#include <circle/usb/dwhci.h>
++#endif
+ #include <circle/usb/usbdevicefactory.h>
+ #include <circle/usb/usbhcidevice.h>
+ #include <circle/usb/usbhid.h>
+@@ -127,10 +131,19 @@ public:
+         CUSBHCIDevice usb(CInterruptSystem::Get(), CTimer::Get(), TRUE);
+         if (!usb.Initialize()) {
+             say("input: the USB ports do not work");
++#ifdef WIFI
++            usb_looked = true;
++#endif
+             for (;;) let_others(1000);                         // and not return: that would take the driver apart
+         }
+         for (;; let_others(50)) {
+             usb.UpdatePlugAndPlay();
++#ifdef WIFI
++            const enum port was = usb_port;
++            usb_port = (enum port)usb.GetRootPortState();
++            if (was != PORT_EMPTY && usb_port == PORT_EMPTY) wifi_port_empty();
++            usb_looked = true;
++#endif
+             for (Input *i : Input::keyboards)
+                 if (i) i->show(keys_lights(keys));
+         }
+diff --git a/src/pi/view.cpp b/src/pi/view.cpp
+index 055fe61..63075b3 100644
+--- a/src/pi/view.cpp
++++ b/src/pi/view.cpp
+@@ -111,6 +111,42 @@ static struct canvas still, behind;                            // the desktop wi
+ static unsigned rate;                                          // KB/s from the server
+ static bool there;                                             // the desktop is on the monitor. When a connection ends, the last picture stays for a moment
+ static bool starting = true;                                   // the first seconds: the cat, and not yet the desktop
++#ifdef WIFI
++static struct air_words air_words;                             // of the way into the Wi-Fi, for somebody two metres away
++static bool air_news = true;                                   // the page does not say them yet
++static bool skip;                                              // somebody has pressed a key or a button: on to the desktop
++
++static const char *reached(void) { return network.wifi == WIFI_JOINED ? network.address : ""; }        // where somebody reaches this Pi now
++
++static bool air_look(void)                                     // true: they are new
++{
++    static uint64_t last;
++    static unsigned waits;                                     // so long, in all, we were in the network without an address: a weak one comes and goes
++    struct air_words w;
++    const uint64_t t = ms();
++    if (*network.address) waits = 0;
++    else if (network.wifi == WIFI_JOINED && t - last < 2000) waits += (unsigned)(t - last);
++    last = t;
++    const struct air air = wifi_air();
++    air_say(&w, conf.wifi, conf.error, network.wifi, &air, reached(), waits);
++    if (!memcmp(&w, &air_words, sizeof w)) return false;
++    if (strcmp(w.state, air_words.state) || strcmp(w.way, air_words.way) || strcmp(w.hint, air_words.hint))
++        say("on the monitor: %s | %s%s%s", w.way, w.state, *w.hint ? " | " : "", w.hint);
++    air_words = w;
++    return air_news = true;
++}
++
++// The way into the network has the monitor for itself until the address was there for 6 s, or something was wrong for 12 s, or a minute has brought
++// neither. Then comes the desktop, which goes on saying it
++static bool air_first(void)
++{
++    static uint64_t since;
++    static int was = -1;
++    const int now_is = air_words.address ? 2 : air_words.trouble ? 1 : 0;
++    if (now_is != was) was = now_is, since = ms();
++    return !skip && !(now_is && after(since + (now_is == 2 ? 6000 : 12000))) && !(now_is != 2 && after(began + 60000));
++}
++#endif
+ 
+ static const struct canvas *wall(int step, bool trouble)       // a picture for what goes on
+ {
+@@ -136,13 +172,27 @@ static const struct canvas *wall(int step, bool trouble)       // a picture for
+ static void move(void)                                         // several times a second while something goes on, and for each move of the mouse
+ {
+     struct rect r[DESK_MOVES] = { { 0, 0, screen.w, screen.h } };
++#ifdef WIFI
++    if (starting) {
++        air_look();
++        const bool all = air_news;
++        air_news = false;
++        air_page(&screen, &air_words, (unsigned)(ms() - began), all);
++        r[0] = all ? (struct rect){ 0, 0, screen.w, screen.h } : air_moves(&screen);
++    }
++#else
+     static bool begun;                                         // the cat is on the monitor: from now on only the bar grows
+     if (starting) {
+         desk_start(&screen, (unsigned)(ms() - began), !begun);
+         begun = true;
+     }
++#endif
+     else desk_move(&screen, &still, &desk, &shell, now(), r);
+     for (struct rect &one : r) if (one.w) screen_show(one);
++#ifdef WIFI
++    static bool arrived;
++    if (!arrived) arrived = true, wifi_arrived();
++#endif
+ }
+ 
+ static void paint(void)                                        // all of the desktop
+@@ -186,22 +236,35 @@ static void waiting(void)                                      // the desktop wi
+     bool cable = network.cable || ms() - began < 5000;         // the port needs some seconds to see that there is one
+     s = { network.port, cable, "", "", "", connected(), connected() && complete, (unsigned)((ms() - since) / 1000) };
+ #endif
++#ifdef WIFI
++    text(s.address, sizeof s.address, "%s", reached());
++#else
+     text(s.address, sizeof s.address, "%s", network.address);
++#endif
+     text(s.server, sizeof s.server, "%s", server);
+     text(s.reason, sizeof s.reason, "%s", reason);
+     text(name, sizeof name, "%s", connected() ? vnc.name : "");
+     waiting_words(&desk.words, &conf, &s, said, sizeof said);
++#ifdef WIFI
++    if (air_look()) shell.all = true;
++    if (starting && !air_first()) starting = false, say("the desktop comes");
++#else
+     starting = !*s.address && desk.words.trouble != STUCK && ms() - began < 5000;
++#endif
+     news = false;
++#ifdef WIFI
++    if (starting) return move();
++#else
+     if (starting && !stats) return move();
+     starting = false;
++#endif
+     if (!still.px) still = { (uint32_t *)malloc((size_t)screen.w * screen.h * sizeof *still.px), screen.w, screen.h };
+     if (!behind.px) behind = { (uint32_t *)malloc((size_t)screen.w * screen.h * sizeof *still.px), screen.w, screen.h };
+     desk.wall = wall(desk.words.step, desk.words.trouble == STUCK);
+     desk.address = s.address;
+     desk.seconds = s.seconds;
+ #ifdef WIFI
+-    desk.wifi = s.wifi, desk.network = conf.wifi;
++    desk.wifi = s.wifi, desk.network = conf.wifi, desk.air = &air_words;
+ #else
+     desk.port = s.port, desk.cable = s.cable;
+ #endif
+@@ -318,7 +381,11 @@ static void show_remote(void)
+     if (by_hand && mouse.there && controls()) tell_server(mouse.x, mouse.y, 0);          // its pointer comes to the hand
+ }
+ 
++#ifdef WIFI                                                    // never while somebody drags a window, or reads the address
++static bool shows_itself(void) { return wish != STAY && !shell.buttons && !starting; }
++#else
+ static bool shows_itself(void) { return wish != STAY && !shell.buttons; }              // never while somebody drags a window
++#endif
+ 
+ static void host_updated(void *)
+ {
+@@ -464,7 +531,8 @@ static void look(void)                                         // at the network
+ {
+ #ifdef WIFI
+     static const char *const words[] = { "starts", "has no files on the card", "its chip does not answer", "looks for it", "is not there",
+-                                         "has no WPA2", "joins", "refuses us", "joined" };
++                                         "has no WPA2", "joins", "refuses us", "does not let us in", "the stick is out", "the stick does not answer", "joined" };
++    static_assert(sizeof words / sizeof *words == WIFI_JOINED + 1, "a word for each state");
+     static struct network old = { WIFI_STARTS, false, "?" };
+     network = net_state();
+     if (*conf.wifi && (network.wifi != old.wifi || strcmp(network.address, old.address)))
+@@ -574,12 +642,18 @@ static void answer(enum ask what)                              // what a hand on
+ 
+ static void send_key(void *, uint32_t keysym, bool down)
+ {
++#ifdef WIFI
++    if (starting && down) skip = news = true;
++#endif
+     if (there) answer(shell_key(&shell, &desk, keysym, down));
+     else if (controls()) rfb_key(&vnc, keysym, down);
+ }
+ 
+ static void send_pointer(void *, int x, int y, int buttons)
+ {
++#ifdef WIFI
++    if (starting && buttons) skip = news = true, muted |= buttons;             // it counts for this page, and not for what comes behind it
++#endif
+     if (!after(early)) muted |= buttons;
+     muted &= buttons;
+     buttons &= ~muted;
+@@ -634,6 +708,10 @@ static void every_second(void)
+     if (conf.desktop && !*conf.error && !searches() && *network.address && !seen_count && !nobody) look_for_servers();
+     if (!drawn) waiting();
+     else if (stats) screen_show(panel());
++#ifdef WIFI
++    static unsigned seconds;
++    if (++seconds % 30 == 10) say("memory: %u KB are used", memory_used());                    // ../../prove looks whether it grows
++#endif
+ }
+ 
+ static boolean rests(CTask *, const char *name, TTaskState state, TTaskFlags flags, void *)
+diff --git a/src/pi/wifi.cpp b/src/pi/wifi.cpp
+index 9a3226c..1809c48 100644
+--- a/src/pi/wifi.cpp
++++ b/src/pi/wifi.cpp
+@@ -1,11 +1,16 @@
+-// Wi-Fi, the only network of a Raspberry Pi 3 Model A+: the chip (its driver is Circle's, which has it from Plan 9) and the keys
++// Wi-Fi, the only network of a Raspberry Pi 3 Model A+: a stick at the USB port, if one is plugged in at the start (ralink.cpp), or the chip on
++// the board: that chip (its driver is Circle's, which has it from Plan 9) and the keys
+ // (wpa_supplicant). Only WPA2, with a password.
+ #include "pi.h"
+ #include <SDCard/emmc.h>
++#include <circle/bcmwatchdog.h>
+ #include <circle/interrupt.h>
+ #include <circle/net/netsubsystem.h>
+ #include <circle/sched/scheduler.h>
++#include <circle/synchronize.h>
+ #include <circle/timer.h>
++#include <circle/usb/usbdevice.h>
++#include <circle/usb/usbfunction.h>
+ #include <fatfs/ff.h>
+ #include <string.h>
+ #include <wlan/bcm4343.h>
+@@ -15,6 +20,7 @@ extern "C" int pbkdf2_sha1(const char *passphrase, const u8 *ssid, size_t ssid_l
+ extern "C" int wpa_driver_circle_knows_country(const char *two_letters);
+ extern "C" int ether4330silent;                                 // the chip has worked, and does not answer any more
+ const char *wpa_supplicant_status(int *freq, int *level, int *failures, int *seen, int *wpa2);
++int wpa_supplicant_heard(void);
+ 
+ #define FIRMWARE "SD:/firmware/"                               // the program of the chip: on the card beside ours, and not in it
+ 
+@@ -22,6 +28,48 @@ static struct settings conf;
+ static enum wifi state = WIFI_STARTS;
+ static bool joins;                                             // wpa_supplicant works
+ static uint32_t began;
++static struct air air;
++
++// What Circle finds no driver for, see OwnUSBDevice(). A Wi-Fi stick calls itself 0xff, "a thing of its maker"
++CUSBFunction *own_stick(CUSBFunction *parent, const char *name);
++CUSBFunction *OwnUSBDevice(CUSBFunction *parent, const char *name)
++{
++    CUSBFunction *f = own_stick(parent, name);
++    if (f) parent->GetDevice()->SetUsedByTasks();              // what they wait for ends when it is pulled out
++    const TUSBDeviceDescriptor *d = parent->GetDevice()->GetDeviceDescriptor();
++    if (!f && d && parent->GetInterfaceClass() == 0xff && !stick_plugged()) {
++        const unsigned id = (unsigned)d->idVendor << 16 | d->idProduct;
++        if (air.stranger != id) say("usb: %04x:%04x is not known here", d->idVendor, d->idProduct);
++        air.stranger = id;
++    }
++    return f;
++}
++
++struct air wifi_air(void)
++{
++    if (!stick_plugged()) air.failed = false;                  // what was wrong with it left together with it
++    struct air a = air;
++    a.late = air.way == air::AIR_BOARD && !air.failed && stick_plugged();
++    a.silent = air.way == air::AIR_BOARD && usb_port == PORT_SILENT;
++    a.why = stick_trouble;
++    a.answer = air.way == air::AIR_STICK ? stick_answer : "";
++    return a;
++}
++
++void wifi_arrived(void)
++{
++    enum : uintptr_t { MARK = 0x61000 };                       // see ../../../net-boot-pi/src/arrived.h
++    if (memcmp((const void *)MARK, "NETBOOT", 8)) return;
++    CBcmWatchdog watchdog;
++    watchdog.Stop();
++    memset((void *)MARK, 0, 64);
++    CleanAndInvalidateDataCacheRange(MARK, 64);
++    say("net-boot-pi has loaded us, and may stop watching now");
++}
++
++void wifi_port_empty(void) { air.stranger = 0; }
++
++bool wifi_on_board(void) { return air.way == air::AIR_BOARD; }
+ 
+ static bool has_files(void)
+ {
+@@ -32,6 +80,7 @@ static bool has_files(void)
+     return true;
+ }
+ 
++bool wifi_card_works;
+ size_t wifi_card(char *to, size_t size, bool *found)
+ {
+     static FATFS files;
+@@ -39,16 +88,19 @@ size_t wifi_card(char *to, size_t size, bool *found)
+     FIL f;
+     UINT n = 0;
+     *found = false;
+-    if (!card.Initialize() || f_mount(&files, "SD:", 1) != FR_OK) say("card: it cannot be read");
+-    else if (f_open(&f, "SD:/vnc.txt", FA_READ) == FR_OK) {
+-        *found = f_read(&f, to, size, &n) == FR_OK;
++    wifi_card_works = card.Initialize() && f_mount(&files, "SD:", 1) == FR_OK;
++    const bool ours = wifi_card_works && f_open(&f, "SD:/vnc.txt", FA_READ) == FR_OK;
++    if (ours || (wifi_card_works && f_open(&f, "SD:/boot.txt", FA_READ) == FR_OK)) {
++        wifi_card_works = *found = f_read(&f, to, size, &n) == FR_OK;
+         f_close(&f);
++        if (!ours) say("card: the settings are those of net-boot-pi"), n = boot_txt(to, n);
+     }
++    if (!wifi_card_works) say("card: it cannot be read");
+     return n;
+ }
+ 
+ // What wpa_supplicant wants to know. Name and key are in hexadecimal digits, so any character may be in them.
+-static void configuration(char *to, size_t size)
++static void configuration(char *to, size_t size, bool stick)
+ {
+     char name[65] = "", key[65];
+     const size_t n = strlen(conf.wifi);
+@@ -60,8 +112,9 @@ static void configuration(char *to, size_t size)
+         pbkdf2_sha1(conf.wifi_password, (const u8 *)conf.wifi, n, 4096, k, sizeof k);
+         for (size_t i = 0; i < sizeof k; i++) text(key + 2 * i, 3, "%02x", k[i]);
+     }
+-    // scan_ssid: calls it by its name, because some networks hide that
+-    text(to, size, "country=%s\nnetwork={\nssid=%s\nscan_ssid=1\npsk=%s\nproto=WPA2\nkey_mgmt=WPA-PSK\n}\n", conf.wifi_country, name, key);
++    // scan_ssid: calls it by its name, because some networks hide that. The stick's driver has no TKIP, and wpa_supplicant would join all the same
++    text(to, size, "country=%s\nnetwork={\nssid=%s\nscan_ssid=1\npsk=%s\nproto=WPA2\nkey_mgmt=WPA-PSK\n%s}\n", conf.wifi_country, name, key,
++         stick ? "pairwise=CCMP\ngroup=CCMP\n" : "");
+ }
+ 
+ class Air : public CTask
+@@ -70,18 +123,37 @@ public:
+     Air(void) { SetName("wifi"); }
+     void Run(void) override
+     {
+-        if (!has_files()) {
+-            state = WIFI_NO_FILES;
+-            return;
++        for (int i = 0; i < 160 && !usb_looked; i++) let_others(50);           // 8 s at most: is there a stick? It goes first
++        if (usb_port != PORT_EMPTY && !stick_plugged()) say("Wi-Fi: no stick yet, but something is at the USB port");
++        for (int i = 0; i < 300 && usb_port == PORT_BUSY; i++) let_others(50);                 // some answer only at the second or third try. 15 s at most
++        for (int i = 0; i < 50 && usb_port == PORT_WORKS && !stick_plugged(); i++) let_others(50);         // perhaps a hub, and what is in it comes later
++        CBcm4343Device *chip = NULL;
++        if (stick_plugged()) {
++            air.way = air::AIR_STICK;
++            began = now();
++            stick_make();
++            *stick_trouble = 0;
++            chip = stick_look();
++            air.failed = !chip;
+         }
+-        auto chip = new CBcm4343Device(FIRMWARE);
++        const bool stick = chip;
++        began = now(), state = WIFI_STARTS;
++        if (!stick) {
++            air.way = air::AIR_BOARD;
++            say("Wi-Fi: the chip on the board%s", air.failed ? ", because the stick does not start" : ", there is no stick");
++            if (!has_files()) {
++                state = WIFI_NO_FILES;
++                return;
++            }
++            chip = new CBcm4343Device(FIRMWARE);
++        } else say("Wi-Fi: the stick at the USB port");
+         // It tries this again and again, until the chip works
+-        if (!chip->Initialize() || !net_use(NetDeviceTypeWLAN)) {
++        if ((!stick && !chip->Initialize()) || !net_use(NetDeviceTypeWLAN)) {
+             state = WIFI_NO_CHIP;
+             return;
+         }
+         static char text[300];                                 // read when the task of wpa_supplicant begins
+-        configuration(text, sizeof text);
++        configuration(text, sizeof text, stick);
+         (new CWPASupplicant(text))->Initialize();
+         joins = true;
+     }
+@@ -100,8 +172,20 @@ enum wifi wifi_state(void)
+ {
+     static bool looks;                                         // for the network
+     static uint32_t since;
+-    if (!joins) return state == WIFI_STARTS && now() - began > 10000 ? state = WIFI_NO_CHIP : state;
+-    if (ether4330silent) {
++    if (!joins) return state == WIFI_STARTS && now() - began > 20000 ? state = WIFI_NO_CHIP : state;
++    if (air.way == air::AIR_STICK && !stick_plugged()) {
++        looks = false;
++        return state = WIFI_STICK_OUT;
++    }
++    if (air.way == air::AIR_STICK && stick_dead()) {
++        looks = false;
++        return state = WIFI_STICK_DEAD;
++    }
++    if (air.way == air::AIR_STICK && !stick_ready()) {         // it is being started, again or for the first time after it was plugged in
++        looks = false;
++        return state = WIFI_STARTS;
++    }
++    if (air.way == air::AIR_BOARD && ether4330silent) {
+         looks = false;
+         return state = WIFI_NO_CHIP;
+     }
+@@ -110,15 +194,22 @@ enum wifi wifi_state(void)
+     if (!strcmp(s, "COMPLETED")) {
+         looks = false;
+         if (state != WIFI_JOINED) say("Wi-Fi: joined, %d MHz, %d dBm", mhz, dbm);
++        if (air.way == air::AIR_STICK) *stick_trouble = 0;     // it works. Otherwise the reason stays on the monitor, until somebody has read it
+         return state = WIFI_JOINED;
+     }
+-    if (refused) return state = WIFI_REFUSED;
++    air.dbm = dbm, air.heard = wpa_supplicant_heard();
++    if (refused > 0) return state = WIFI_REFUSED;
++    if (refused < -1 && seen) {                                // one time may be bad luck
++        looks = false;
++        return state = WIFI_NO_ANSWER;
++    }
+     if (strcmp(s, "SCANNING") && strcmp(s, "DISCONNECTED") && strcmp(s, "INACTIVE") && strcmp(s, "OFF")) {
+         looks = false;
+         return state = WIFI_JOINS;
+     }
+     if (!looks) looks = true, since = now();
+     if (state != WIFI_NOT_THERE && state != WIFI_NOT_WPA2 && now() - since < 12000) return state = WIFI_LOOKS;
+-    if (wpa2) return state = WIFI_LOOKS;                       // it is there now, or was a moment ago: it gets joined next, or forgotten
++    if (wpa2 > 0) return state = WIFI_LOOKS;                   // it is there now, or was a moment ago: it gets joined next, or forgotten
++    air.unfit = wpa2 == -1 ? air::AIR_TKIP : wpa2 == -2 ? air::AIR_PROTECTED : air::AIR_NO_WPA2;
+     return state = seen ? WIFI_NOT_WPA2 : WIFI_NOT_THERE;
+ }
+diff --git a/test/all.sh b/test/all.sh
+index f8f646d..dbaf7f8 100755
+--- a/test/all.sh
++++ b/test/all.sh
+@@ -57,7 +57,7 @@ all() {         # FUNCTION NAME...: at the same time
+   done
+ }
+ # shellcheck disable=SC2046
+-all run_test $(tests -v '^fuzz-') settings-wifi waiting-wifi desk-wifi shell-wifi desk-pios shell-pios
++all run_test $(tests -v '^fuzz-') settings-wifi waiting-wifi desk-wifi shell-wifi boot-txt-wifi desk-pios shell-pios
+ # shellcheck disable=SC2046
+ [ "$seconds" = 0 ] || all run_fuzzer $(tests '^fuzz-') fuzz-settings-wifi fuzz-shell-wifi fuzz-shell-pios
+ [ "$failed" = 0 ] && echo "all passed" || echo "some failed"
+diff --git a/test/settings.c b/test/settings.c
+index 50c6474..df67bf3 100644
+--- a/test/settings.c
++++ b/test/settings.c
+@@ -57,7 +57,7 @@ static const char *describe(const struct settings *s)          // only what is n
+     if (s->port != 5900) SAY("port=%d ", s->port);
+     if (s->view_only) SAY("view_only ");
+     if (s->stats) SAY("stats ");
+-    if (s->desktop) SAY("desktop ");
++    if (!s->desktop) SAY("no-desktop ");
+     if (*s->user) SAY("user=%s ", s->user);
+     if (*s->password) SAY("password=%s ", s->password);
+     if (s->fixed) SAY("address=%s/%s ", dotted(s->address), dotted(s->mask));
+@@ -144,8 +144,8 @@ static void files(void)
+     TRY("everything filled in",
+         "server = 192.0.2.20\nport = 5901\nuser = anna\npassword = secret\nview_only = yes\nwifi = cafe\n"
+         "wifi_password = 12345678\nwifi_country = TH\naddress = 192.0.2.10/24\ngateway = 192.0.2.1\ndns = 198.51.100.53\n"
+-        "resolution = 1280x720\nkeyboard = us,th\nstats = yes\ndesktop = yes\nstart = /usr/bin/x\n",
+-        "server=192.0.2.20 port=5901 view_only stats desktop user=anna password=secret address=192.0.2.10/255.255.255.0 "
++        "resolution = 1280x720\nkeyboard = us,th\nstats = yes\ndesktop = no\nstart = /usr/bin/x\n",
++        "server=192.0.2.20 port=5901 view_only stats no-desktop user=anna password=secret address=192.0.2.10/255.255.255.0 "
+         "gateway=192.0.2.1 dns=198.51.100.53 resolution=1280x720 keyboard=us,th " WIFI_SAID "start ");
+     settings_read(&s, NULL, 0);
+     check("no file", describe(&s), "ERROR There is no vnc.txt on the SD card");
+@@ -173,8 +173,8 @@ static void forgiving(void)
+         "stats ERROR vnc.txt, line 6: there is no setting \"prot\"");
+     TRY("no line end at the end", "port = 5901", "port=5901 ");
+     TRY("spaces and capitals", "  Server=mac.local  \n\tView_Only =  YES\n", "server=mac.local view_only ");
+-    TRY("the desktop", "desktop = yes\n", "desktop ");
+-    TRY("... and not", "desktop = yes\ndesktop = no\n", "");
++    TRY("no desktop", "desktop = no\n", "no-desktop ");
++    TRY("... and yes", "desktop = no\ndesktop = yes\n", "");
+     TRY("tabs", "\tstats\t=\tyes\t\n", "stats ");
+     TRY("a password with = and #", "password = a=b#c\n", "password=a=b#c ");
+     TRY("spaces inside of a password", "password =  a  b \n", "password=a  b ");
+diff --git a/test/waiting.c b/test/waiting.c
+index 4cd7a03..5f88723 100644
+--- a/test/waiting.c
++++ b/test/waiting.c
+@@ -40,6 +40,9 @@ static const struct one {
+     { "a mistake in the file", { NET, .error = "vnc.txt, line 43: there is no setting \"prot\"" }, { UP, .seconds = 2 },
+       "The settings file has a mistake", "vnc.txt, line 43: there is no setting \"prot\" | "
+       "Put the SD card into a computer, correct vnc.txt, and start again", 1, STUCK },
++    { "the card is silent", { NET, .error = CARD_SILENT }, { ONLINE, .seconds = 60 },
++      "The SD card cannot be read", "This Pi cannot read its SD card | "
++      "Take the power away, take the card out and put it in again. If that does not help, write the image to another card", 2, STUCK },
+     { "no file", { NET, .error = "There is no vnc.txt on the SD card" }, { ONLINE, .seconds = 60 },
+       "The settings file is missing", "There is no vnc.txt on the SD card | "
+       "Put the SD card into a computer, copy vnc.txt to it, and start again", 2, STUCK },
+@@ -61,8 +64,15 @@ static const struct one {
+     { "not there", { NET }, { .wifi = WIFI_NOT_THERE }, "The Wi-Fi network is not there",
+       "cafe Is it switched on, and near enough? Its name in vnc.txt has to be exact, with capital and small letters "
+       "This version looks at 2.4 GHz only", 0, AGAIN },
+-    { "no WPA2", { NET }, { .wifi = WIFI_NOT_WPA2 }, "This Wi-Fi network has no WPA2",
+-      "cafe This version joins only networks with a WPA2 password", 0, AGAIN },
++    { "no WPA2", { NET }, { .wifi = WIFI_NOT_WPA2 }, "This Wi-Fi network does not fit",
++      "cafe This version needs WPA2 with AES and a password. The router may not use TKIP, nor require 802.11w", 0, AGAIN },
++    { "it does not let us in", { NET }, { .wifi = WIFI_NO_ANSWER }, "The Wi-Fi network does not let us in",
++      "cafe It is there, but it did not come as far as the password. Is it near enough? Does the router let only certain devices in? "
++      "This Pi tries it again and again", 0, AGAIN },
++    { "the stick is out", { NET }, { .wifi = WIFI_STICK_OUT }, "The Wi-Fi stick was pulled out",
++      "cafe Plug it in again, or start this Pi without it: then it uses its own Wi-Fi", 0, AGAIN },
++    { "the stick is dead", { NET }, { .wifi = WIFI_STICK_DEAD, .address = "192.0.2.10" }, "The Wi-Fi stick does not answer",
++      "cafe Pull it out and plug it in again, or start this Pi without it: then it uses its own Wi-Fi", 0, AGAIN },
+     { "joins", { NET }, { .wifi = WIFI_JOINS }, "Joining the Wi-Fi network", "cafe", 0, NO_TROUBLE },
+     { "wrong password", { NET }, { .wifi = WIFI_REFUSED, .address = "192.0.2.10" }, "The Wi-Fi network refuses this Pi",
+       "cafe The usual reason is a wrong password. Put the SD card into a computer, correct wifi_password in vnc.txt, and start again", 0, AGAIN },

@@ -1,0 +1,78 @@
+The two PWM channels of the Raspberry Pi 3 (new/hw/audio/bcm2835_pwm.c), which are its 3.5 mm socket. The DMA waits for their FIFO, as it does for
+that of the I2S block. "-global bcm2835-pwm.record=FILE" writes down what comes out of the pins. A Raspberry Pi 4 has them at another place: not here.
+
+--- a/hw/arm/bcm2835_peripherals.c
++++ b/hw/arm/bcm2835_peripherals.c
+@@ -66,6 +66,9 @@
+     /* I2S */
+     object_initialize_child(obj, "i2s", &s->i2s, TYPE_BCM2838_I2S);
+ 
++    /* PWM: the 3.5 mm socket */
++    object_initialize_child(obj, "pwm", &s->pwm, TYPE_BCM2835_PWM);
++
+     /* GPIO */
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_BCM2838_GPIO);
+     qdev_prop_set_bit(DEVICE(&s->gpio), "pi3", true);
+@@ -302,6 +305,24 @@
+     qdev_connect_gpio_out_named(DEVICE(&s->i2s), "dreq", BCM2838_I2S_DREQ_RX,
+                                 qdev_get_gpio_in_named(DEVICE(&s_base->dma),
+                                     "dreq", BCM2835_DREQ_PCM_RX));
++
++    /* PWM: here, too */
++    object_property_set_link(OBJECT(&s->pwm), "gpio", OBJECT(&s->gpio),
++                             &error_abort);
++    object_property_set_link(OBJECT(&s->pwm), "dma", OBJECT(&s_base->dma),
++                             &error_abort);
++    qdev_connect_clock_in(DEVICE(&s->pwm), "clk",
++                          qdev_get_clock_out(DEVICE(&s_base->cprman),
++                                             "pwm-out"));
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pwm), errp)) {
++        return;
++    }
++    memory_region_add_subregion(&s_base->peri_mr, PWM_OFFSET,
++                sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->pwm), 0));
++    s_base->dma.paced |= BIT(BCM2835_DREQ_PWM);
++    qdev_connect_gpio_out_named(DEVICE(&s->pwm), "dreq", 0,
++                                qdev_get_gpio_in_named(DEVICE(&s_base->dma),
++                                    "dreq", BCM2835_DREQ_PWM));
+ }
+ 
+ void bcm_soc_peripherals_common_realize(DeviceState *dev, Error **errp)
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -10,6 +10,7 @@
+ system_ss.add(when: 'CONFIG_PCSPK', if_true: files('pcspk.c'))
+ system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files(
++  'bcm2835_pwm.c',
+   'bcm2838_i2s.c',
+   'hat_codec.c',
+   'respeaker-2mic.c',
+--- a/include/hw/arm/bcm2835_peripherals.h
++++ b/include/hw/arm/bcm2835_peripherals.h
+@@ -29,6 +29,7 @@
+ #include "hw/sd/sdhci.h"
+ #include "hw/sd/bcm2835_sdhost.h"
+ #include "hw/gpio/bcm2838_gpio.h"
++#include "hw/audio/bcm2835_pwm.h"
+ #include "hw/audio/bcm2838_i2s.h"
+ #include "hw/timer/bcm2835_systmr.h"
+ #include "hw/usb/hcd-dwc2.h"
+@@ -102,6 +103,7 @@
+     Bcm2835ThermalState thermal;
+     BCM2838GpioState gpio;
+     BCM2838I2SState i2s;
++    BCM2835PWMState pwm;
+     DeviceState *wlan;
+ };
+ 
+--- a/include/hw/dma/bcm2835_dma.h
++++ b/include/hw/dma/bcm2835_dma.h
+@@ -55,6 +55,7 @@
+ /* DREQ lines: the numbers for PERMAP, and for the input lines "dreq" */
+ #define BCM2835_DREQ_PCM_TX 2
+ #define BCM2835_DREQ_PCM_RX 3
++#define BCM2835_DREQ_PWM    5
+ 
+ struct BCM2835DMAState {
+     /*< private >*/

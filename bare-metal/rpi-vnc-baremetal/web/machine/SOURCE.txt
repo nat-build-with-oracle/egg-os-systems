@@ -1,0 +1,25 @@
+What is in this folder, and where its source is. The names that end with .gz are packed with gzip; the page unpacks them
+
+qemu-system-aarch64.wasm.gz, qemu-system-aarch64.js
+  QEMU 11.2.0, GNU GPL version 2 (some files: version 2 or later, LGPL, BSD, MIT). Source: https://download.qemu.org/qemu-11.2.0.tar.xz
+  (sha256 baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5), changed by these files of this project:
+    tools/qemu.patch                       three corrections to the emulated Raspberry Pi 4 (network, PCI Express, USB)
+    web/machine/patches/page.patch         1 GB of memory, one processor core, wires to page.c
+    web/machine/patches/bell.patch         its threads wake each other through shared memory, not through pipes
+    web/machine/page.c                     picture, keys, mouse and network cable for the page. New, GPL version 2 or later
+    web/machine/patches/wasm-jit.patch     the code generator for WebAssembly by Kohei Tokunaga, sent to QEMU's list on 2026-01-26, MIT and
+                                           GPL version 2 or later; moved to QEMU 11.2.0 by us
+  web/machine/build-qemu.sh makes both files from that. In them, too: glib 2.84.0 (LGPL 2.1 or later), pcre2 10.44 (BSD), pixman 0.44.2 (MIT),
+  libffi 3.5.2 (MIT), zlib 1.4 (zlib), dtc's libfdt (GPL 2 or later, or BSD), Emscripten 5.0.2 with musl (MIT).
+  The whole texts of these licences: LICENCES-emulator.txt
+
+kernel8-rpi4.img.gz, vnc.txt
+  Cat Lab OS (rpi-vnc-baremetal): the program byte for byte as on the SD card, its settings with "desktop = yes". GNU GPL version 3 or
+  later, and others: LICENCES.txt. The files it names "on the card" are in this folder too, except those of the firmware and of the
+  Raspberry Pi 3 with its Wi-Fi: this page has neither.
+
+bcm2711-rpi-4-b.dtb.gz
+  The description of the Raspberry Pi 4's hardware, from Linux, GPL 2: COPYING.linux
+
+index.html, machine.js, machine.css, cable.js, come.js, headers.js, ticker.js, demo.js
+  This project, GNU GPL version 3 or later: COPYING.txt

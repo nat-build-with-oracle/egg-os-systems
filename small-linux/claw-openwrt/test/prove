@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""../claw-linux/prove, not changed, on the packages of this folder: test/prove PART...   (each part alone, at most JOBS=4 at once)
+Its work folder is ../claw-linux/.work, with what "../claw-linux/build root" and one run of prove leave there. Where it packs a system, it gets the one of ../build instead: the rest is claw-linux's own."""
+import concurrent.futures, importlib.machinery, importlib.util, os, pathlib, shutil, subprocess, sys
+HERE = pathlib.Path(__file__).resolve().parent.parent; LINUX = HERE.parent / "claw-linux"; real = subprocess.run
+OURS = ("pack", "card-upgrade")
+
+
+def run(command, *a, **k):
+    if isinstance(command, (list, tuple)) and len(command) > 1 and str(command[0]) == str(LINUX / "build") and command[1] in OURS:
+        name = command[command.index("--name") + 1]; done = real([str(HERE / "build"), *map(str, command[1:])], *a, **k)
+        if not done.returncode: shutil.copytree(HERE / ".work/serve" / name, LINUX / ".work/serve" / name, dirs_exist_ok=True)
+        return done
+    return real(command, *a, **k)
+
+
+class Loader(importlib.machinery.SourceFileLoader):               # prove counts the starts by "] claw-linux ". Here the system says its own name, and that is the only word read in another way
+    def exec_module(self, m):
+        super().exec_module(m)
+        if self.path == str(LINUX / "run"): serial = m.serial; m.serial = lambda: serial().replace("] claw-openwrt ", "] claw-linux ")
+
+
+def one(part):
+    os.environ.pop("CLAW_LINUX_WORK", None); sys.dont_write_bytecode = True; subprocess.run = run; importlib.machinery.SourceFileLoader = Loader
+    l = importlib.machinery.SourceFileLoader("prove", str(LINUX / "prove")); m = importlib.util.module_from_spec(importlib.util.spec_from_loader("prove", l)); l.exec_module(m); return m.one(part)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--one"]: sys.exit(min(one(sys.argv[2]), 100))
+    if len(sys.argv) < 2: sys.exit(__doc__)
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as all: bad = sum(all.map(lambda p: real([sys.executable, "-B", __file__, "--one", p]).returncode, sys.argv[1:]))
+    print(f"{bad} BAD" if bad else "all good, in the emulator"); sys.exit(bool(bad))

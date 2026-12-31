@@ -1,0 +1,10 @@
+#!/bin/sh
+# The drivers for the sound of the HAT (hat/hat.dts), beside those of the network adapters: none waits for the other. The order matters. Without a HAT they do no harm
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+for m in i2c-bcm2835 i2c-dev snd-soc-bcm2835-i2s snd-soc-spdif-rx snd-soc-spdif-tx snd-soc-simple-card; do
+  why=$(modprobe "$m" 2>&1) || echo "<5>claw: driver $m: $why" > /dev/kmsg
+done
+# For term: is there an orb beside it? For talk: may anybody speak?
+if hat --there; then there=1; else there=0; fi
+echo $there > /run/state/hat.new; ln /run/state/hat.new /run/state/hat 2> /dev/null      # not over one that is there: term may have waited long enough
+echo "<5>claw: the drivers of the HAT are through, and the HAT is $([ $there = 1 ] && echo there || echo not there)" > /dev/kmsg

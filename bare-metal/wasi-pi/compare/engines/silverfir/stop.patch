@@ -1,0 +1,93 @@
+--- a/sf-nano-core/src/vm/interpreter/engine.rs
++++ b/sf-nano-core/src/vm/interpreter/engine.rs
+@@ -401,6 +401,11 @@
+         &self.heads[start..start + self.instruction_len(func)]
+     }
+ 
++    /// wasi-pi: from here on `sf_stop` reaches these cells
++    pub(super) fn watch(&mut self, stub: u64) {
++        stop::watch(&mut self.cells, stub);
++    }
++
+     #[inline]
+     pub(super) fn cell_mut(&mut self, index: usize) -> &mut DCell {
+         &mut self.cells[index]
+@@ -451,6 +456,54 @@
+     }
+ }
+ 
++impl Drop for LinkPlan {
++    fn drop(&mut self) {
++        stop::unwatch(&mut self.cells);
++    }
++}
++
++/// wasi-pi: a stop from outside, for the program that was linked last. `sf_stop` may be called in an interrupt or on another core, in the middle of
++/// anything: it makes every dispatch cell lead to the slow stub, and whoever comes back from there asks `stopped`. The program pays nothing for it.
++/// From another core: the program may be dropped only when `sf_stop` has returned.
++pub(super) mod stop {
++    use super::DCell;
++    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
++    static STOPPED: AtomicBool = AtomicBool::new(false);
++    static CELLS: AtomicUsize = AtomicUsize::new(0);
++    static COUNT: AtomicUsize = AtomicUsize::new(0);
++    static STUB: AtomicU64 = AtomicU64::new(0);
++
++    pub(crate) fn watch(cells: &mut [DCell], stub: u64) {
++        COUNT.store(0, SeqCst);
++        CELLS.store(cells.as_mut_ptr() as usize, SeqCst);
++        STUB.store(stub, SeqCst);
++        COUNT.store(cells.len(), SeqCst);
++    }
++    pub(crate) fn unwatch(cells: &mut [DCell]) {
++        if CELLS.load(SeqCst) == cells.as_mut_ptr() as usize {
++            COUNT.store(0, SeqCst);
++        }
++    }
++    #[inline]
++    pub(crate) fn stopped() -> bool {
++        STOPPED.load(SeqCst)
++    }
++    #[unsafe(no_mangle)]
++    extern "C" fn sf_stop() {
++        STOPPED.store(true, SeqCst);
++        let (cells, stub) = (CELLS.load(SeqCst) as *mut DCell, STUB.load(SeqCst));
++        for i in 0..COUNT.load(SeqCst) {
++            unsafe { (&raw mut (*cells.add(i)).h).write_volatile(stub) }
++        }
++    }
++    /// Before a program is opened
++    #[unsafe(no_mangle)]
++    extern "C" fn sf_stop_forget() {
++        COUNT.store(0, SeqCst);
++        STOPPED.store(false, SeqCst);
++    }
++}
++
+ /// Per-function working buffers the linker reuses across a module.
+ ///
+ /// Every one of these is sized by the function being linked and dead the
+--- a/sf-nano-core/src/vm/interpreter/exec.rs
++++ b/sf-nano-core/src/vm/interpreter/exec.rs
+@@ -1931,6 +1931,7 @@
+ 
+         self.funcs = Some(unlinked.publish(test_code));
+ 
++        plan.watch(engine.slow_stub_addr());
+         self.native = Some(NativeState {
+             engine,
+             plan,
+@@ -3272,7 +3273,13 @@
+             state.l0_value = ctx.stack[cur_base + cur_l0_slot];
+             state.l1_value = ctx.stack[cur_base + cur_l1_slot];
+             state.acc_value = ctx.acc;
++            if super::engine::stop::stopped() {
++                return Err(WasmError::trap("stopped from outside"));
++            }
+             enter(&mut state);
++            if super::engine::stop::stopped() {
++                return Err(WasmError::trap("stopped from outside"));
++            }
+             ctx.acc = state.acc_value;
+             ctx.ret_cursor = (state.ret_cursor - ret_ptr) as usize;
+             if let Some(native) = self.native.as_mut() {

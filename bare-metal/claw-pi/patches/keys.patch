@@ -1,0 +1,31 @@
+diff -ruN a/src/pi/usb.cpp b/src/pi/usb.cpp
+--- a/src/pi/usb.cpp
++++ b/src/pi/usb.cpp
+@@ -113,7 +113,9 @@
+ 
+ static void key(const char *s)                                 // what a terminal would send; a held key comes again and again
+ {
+-    if (!strcmp(s, "\x1b[[A") || !strcmp(s, "`")) look.console = !look.console;        // F1
++    if (claw && !strcmp(s, "\x1b[20~")) look.console = !look.console;                  // F9: with claw all others are for typing
++    else if (claw && !look.console) claw_key(s);
++    else if (!strcmp(s, "\x1b[[A") || !strcmp(s, "`")) look.console = !look.console;        // F1
+     else if (look.console) shell_key(s);
+     else if (*s == ' ') flip_bars();
+     else if ((*s | 32) == 'v') flip_look();
+@@ -124,9 +126,14 @@
+ }
+ 
+ static bool held;                                              // the Control key
+-static void keys(unsigned char modifiers, const unsigned char *)
++static void keys(unsigned char modifiers, const unsigned char *down)
+ {
+-    bool now_held = modifiers & (LCTRL | RCTRL) && !look.console;
++    const bool control = modifiers & (LCTRL | RCTRL), now_held = control && !look.console && !claw;
++    static bool both;                                          // Control and the space bar (0x2c): Circle has no key for that
++    bool now_both = false;
++    for (int i = 0; i < 6; i++) now_both |= control && down[i] == 0x2c;
++    if (now_both && !both && claw && !look.console) claw_key("\x0f");
++    both = now_both;
+     if (now_held != held) look.power = held = now_held;        // only a change: "power on" may have been typed on this keyboard
+ }
+ 

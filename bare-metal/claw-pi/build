@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Flow OS with the terminal beside the orb: ../flow-os-pi, patches/ and src/, joined in .work/tree, with the core of ../rtc-pi for whoever
+# looks from a browser. Nothing is changed over there.
+#
+#   ./build [STEP ...]     as ../flow-os-pi/build: all, tools, circle, kernel, card. The image: .work/flow/out/rpi-flow-baremetal.img
+#   ./build tree           only the joined sources
+#   HAT_LIMIT=-6.5         for a loudspeaker at the HAT that gets 1.9 V: ../flow-os-pi/README.md. The same for ./prove hat
+#   FLOW=FOLDER            another Flow OS, for example a checkout of its network branch
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+flow=$(cd "${FLOW:-$here/../flow-os-pi}" && pwd) work=$here/.work
+mkdir -p "$work/tree"
+exec 9> "$work/lock"; flock 9
+new=$(mktemp -d -p "$work" new.XXXXXX); trap 'rm -r "$new"' EXIT
+rsync -a --exclude .work --exclude __pycache__ "$flow/" "$new/"
+for p in terminal live; do patch -s -d "$new" -p1 < "$here/patches/$p.patch"; done
+cp "$here"/src/{claw.h,claw.cpp,voice.cpp,bars.h,calm.h,rest.h,fire.h,half.h,quiet.h,ownwords.h,live.h,live.cpp,smaller.h} "$new/src/pi/"
+rtc=$here/../rtc-pi; "$rtc/build" fetch
+mkdir -p "$new/src/live/mbedtls"; cp "$rtc"/src/* "$rtc/test/minih264.c" "$rtc/.work/from/minih264e.h" "$new/src/live/"
+rsync -a --exclude '*.txt' "$rtc"/.work/mbedtls-*/include "$rtc"/.work/mbedtls-*/library "$new/src/live/mbedtls/"
+{ printf '// design/banner.txt, from thClaws: README.md\nstatic const char thclaws_banner[] = R"BANNER('; cat "$here/design/banner.txt"; printf ')BANNER";\n'; } > "$new/src/pi/banner.h"
+patch -s -d "$new" -p1 < "$here/patches/door.patch"          # restart and factory reset over the network, for the boot loader
+patch -s -d "$new" -p1 < "$here/patches/still.patch"         # what the monitor says when core 0 stands still
+patch -s -d "$new" -p1 < "$here/patches/fire.patch"          # the small orb makes room for the flames
+patch -s -d "$new" -p1 < "$here/patches/bars.patch"          # each bar has one height, and sharp sides
+patch -s -d "$new" -p1 < "$here/patches/calm.patch"          # the orb moves softly
+patch -s -d "$new" -p1 < "$here/patches/own.patch"           # its own ears instead of those of the bridge
+patch -s -d "$new" -p1 < "$here/patches/keys.patch"          # a keyboard is for typing orders
+patch -s -d "$new" -p1 < "$here/patches/mouse.patch"         # with claw a mouse has an arrow, clicks and scrolls
+patch -s -d "$new" -p1 < "$here/patches/half.patch"          # the large orb in less time, for a Pi that is hot
+patch -s -d "$new" -p1 < "$here/patches/rest.patch"          # 30 pictures a second when nobody is there, or when it is too hot
+patch -s -d "$new" -p1 < "$here/patches/chip.patch"          # the graphics chip draws the large orb, once somebody says "chip on"
+cp "$here"/src/{chip.h,chip.cpp,orb3d.h,orb3d.c,orb3d-code.h,v3d-run.h,v3d-run.c} "$new/src/pi/"
+cp "$new/test/flow-exact.h" "$new/src/pi/orb-exact.h"        # the picture as it is defined, for the test of the chip on the board
+patch -s -d "$new" -p1 < "$here/patches/exact.patch"         # with the bars of this one
+cp "$here"/src/still.{h,cpp} "$new/src/pi/"
+cp "$here"/src/door-flow.cpp "$here"/../net-boot-pi/src/{door.h,door.c,door-task.h} "$new/src/pi/"
+# Which build this is: an address of the last-step note only means something with the program of the same one. ".x": there was more than this commit. 31 letters at most, else the update over the network cuts it
+if commit=$(git -C "$here" rev-parse --short=7 HEAD 2>/dev/null); then
+  [ -z "$(git -C "$here" status --porcelain -- "$here/.." 2>/dev/null)" ] || commit+=.x
+  printf '%s+%s\n' "$(cat "$flow/VERSION")" "$commit" > "$new/VERSION"
+  [ "$(wc -c < "$new/VERSION")" -le 32 ] || { echo "the version is too long: $(cat "$new/VERSION")" >&2; exit 1; }
+fi
+rsync -rlp --checksum --delete --exclude .work --exclude __pycache__ "$new/" "$work/tree/"        # only what is new gets a new date, so make has little to do
+sources() { (cd "$work/tree" && { find src patches card -type f -print0 | sort -z | xargs -0 sha256sum; [ "${HAT_LIMIT:--12.5}" = -12.5 ] || echo "$HAT_LIMIT"; } | sha256sum | cut -c1-64); }
+case "${1:-}" in tree) sources; exit ;; esac
+RPI_FLOW_WORK=$work/flow "$work/tree/build" "$@" 9>&-
+sources > "$work/built-$(IFS=-; echo "${*:-all}")"             # from which sources: ./prove takes no other image

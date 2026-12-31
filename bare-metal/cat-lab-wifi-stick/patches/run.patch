@@ -1,0 +1,180 @@
+Runs the emulated Raspberry Pi 3 Model A+ with a Wi-Fi stick; its own names and ports.
+
+diff --git a/run b/run
+index 3d64538..619edb9 100755
+--- a/run
++++ b/run
+@@ -1,18 +1,26 @@
+ #!/usr/bin/env python3
+-"""The image from ./build, in an emulated Raspberry Pi 4 Model B (QEMU), with a test computer whose screen it finds and shows.
++"""The image from ./build, in an emulated Raspberry Pi 3 Model A+ (QEMU) with an emulated Wi-Fi stick, and a test computer with a VNC server.
+ 
+-  run up [WxH]             new SD card, power on; ends when the picture is on the Pi's screen. WxH: the size of its monitor (1280x720)
+-  run up pi3a [WxH]        a Raspberry Pi 3 Model A+: Wi-Fi instead of the cable. vnc.txt on the card has the settings of the test network.
+-                           "run new pi3a" does it, too
++  This is "run" of Cat Lab OS with patches/run.patch. What is new: before WxH may stand what is at the USB port:
++    hub       a hub with keyboard, tablet and the stick (this one, if nothing is said)
++    alone     only the stick       none      a hub with keyboard and tablet, and no stick       stranger  the same with a USB device that we do not know
++    wrong     only that one
++  run stick out | in       pull the stick, or plug it in (into the hub, or alone)
++  run stick NAME[=VALUE]   its access point: up=off, ssid=, passphrase=; or to read: online, refused, program, tx-frames
++  run wifi ...             the same for the access point that the chip on the board sees
++  run ping [N]             from the test computer to the Pi
++
++
++  run up [WxH]             new SD card, power on; ends when the address is on the Pi's monitor. WxH: the size of its monitor (1280x720).
++                           vnc.txt on this card has the settings of the test network
+   run new [WxH]            new SD card, but no power yet: time for "set"
+-  run new --only LOGIN     the same, but nobody except this Tailscale login can open its screen (run view, or run view --window)
+   run ps                   what runs
+   run shot [FILE.png]      the Pi's screen, taken from QEMU's own display
+   run check                the same, compared with the test computer's own screen, pixel by pixel
+   run log [WORD]           the Pi's serial port
+   run view                 a link to the Pi's screen, with keyboard and mouse: in your tailnet if this computer is in one
+   run view --local         the same for this computer only
+-  run view --window        the same in a window on this computer's desktop (needs remote-viewer; with --only also socat and sudo)
++  run view --window        the same in a window on this computer's desktop (needs remote-viewer)
+   run server stop | start [WxH] | freeze | thaw
+   run server picture N | clock | desktop      what the test computer shows; desktop: windows to try keyboard and mouse in
+   run server password WORD | account NAME WORD      it wants a password now, or an account like a Mac
+@@ -21,7 +29,6 @@
+   run server size                             a screen that becomes smaller while it is shown
+   run server 4k | broken                      a large screen, sent as a Mac does; broken: hangs up in the middle of every first picture
+   run server real HOST [PORT]                 a real computer in its place (its password: run set)
+-  run cable out | in       pull the network cable, or put it back
+   run wifi up=off | ssid=NAME | passphrase=WORD | hidden=on     the Wi-Fi network of the Pi 3 A+; run wifi state: what the network says
+   run unplug | plug keyboard | tablet | mouse       on the USB ports; at the start there are a keyboard and a tablet
+   run power off | on       pull the plug; the card keeps what it has
+@@ -35,24 +42,24 @@
+ 
+ It needs docker and Python on Linux, and runs in one container. Ports are open on this computer only; "run view" adds the page to your
+ tailnet (tailscale serve, https), and "run rm" takes it away again.
+-RPI_VNC_NAME=other RPI_VNC_VIEW=6190 ./run ... is another Pi beside the first one.
++RPI_VNC_NAME=other RPI_VNC_VIEW=6660 ./run ... is another Pi beside the first one.
+ """
+ import fcntl, json, os, pathlib, random, re, shutil, socket, subprocess, sys, time
+ 
+ LAB = pathlib.Path(__file__).resolve().parent
+ WORK = pathlib.Path(os.environ.get("RPI_VNC_WORK") or LAB / ".work").resolve()
+-NAME = os.environ.get("RPI_VNC_NAME", "rpi-vnc-baremetal")
++NAME = os.environ.get("RPI_VNC_NAME", "cat-lab-wifi-stick")
+ if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,59}", NAME):       # folders have this name, and "run rm" deletes them
+     sys.exit(f"RPI_VNC_NAME is {NAME!r}: it has to be 2 to 60 letters, digits or . _ - and begin with a letter or digit")
+-RUN, IMAGE = WORK / "runs" / NAME, WORK / "out/rpi-vnc-baremetal.img"
+-VIEW = int((RUN / "view").read_text() if (RUN / "view").exists() else os.environ.get("RPI_VNC_VIEW", 6180))       # web page on 127.0.0.1:VIEW, on the tailnet on VIEW + 1; plain VNC on VIEW + 2
+-WEB = pathlib.Path(f"/run/user/{os.getuid()}/rpi-vnc-baremetal") / NAME    # with --only: the socket of the web page, in a folder nobody else can open
++RUN, IMAGE = WORK / "runs" / NAME, WORK / "out/cat-lab-wifi-stick.img"
++VIEW = int((RUN / "view").read_text() if (RUN / "view").exists() else os.environ.get("RPI_VNC_VIEW", 6480))       # web page on 127.0.0.1:VIEW, on the tailnet on VIEW + 1; plain VNC on VIEW + 2
++WEB = pathlib.Path(f"/run/user/{os.getuid()}/cat-lab-wifi-stick") / NAME    # with --only: the socket of the web page, in a folder nobody else can open
+ LINK = RUN.with_name(f"link-{VIEW + 1}")                         # we made a link in the tailnet; stays when tailscale cannot be asked
+ ME = f"{os.getuid()}:{os.getgid()}"
+ PICTURE = re.compile(r"\[ *([\d.]+)\] PICTURE on the screen")
+-BOARD = (RUN / "board").read_text() if (RUN / "board").exists() else "pi4"
+-WLAN = "/machine/soc/wlan"
+-USB = {"keyboard": ("usb-kbd", "1.1"), "tablet": ("usb-tablet", "1.2"), "mouse": ("usb-mouse", "1.3")}
++BOARD = (RUN / "board").read_text() if (RUN / "board").exists() else "pi3a"
++WLAN, STICK = "/machine/soc/peripherals/wlan", "/machine/peripheral/stick"
++USB = {"keyboard": ("usb-kbd", "1.1"), "tablet": ("usb-tablet", "1.2"), "mouse": ("usb-mouse", "1.4")}
+ 
+ 
+ def sh(*cmd, check=True, **kw):
+@@ -146,10 +153,12 @@ def power_off():
+ def new(*how):
+     only = ""
+     if "--only" in how:
++        sys.exit("--only is not in this version: tools/room.sh of Cat Lab OS has it")
+         at = how.index("--only")
+         only = how[at + 1] if how[at + 1:] else sys.exit(__doc__)
+         how = how[:at] + how[at + 2:]
+-    board, how = ("pi3a", how[1:]) if how[:1] == ("pi3a",) else ("pi4", how)
++    port, how = (how[0], how[1:]) if how[:1] and how[0] in ("hub", "alone", "none", "stranger", "wrong") else ("hub", how)
++    board = "pi3a"
+     monitor = how[0] if how else "1280x720"
+     if len(how) > 1 or not re.fullmatch(r"\d{3,4}x\d{3,4}", monitor):
+         sys.exit(__doc__)
+@@ -162,6 +171,7 @@ def new(*how):
+     RUN.mkdir(mode=0o700)                               # vnc.txt may have a password in it
+     (RUN / "monitor").write_text(monitor)
+     (RUN / "board").write_text(board)
++    (RUN / "stick").write_text(port)
+     (RUN / "view").write_text(str(VIEW))
+     ports = ["-p", f"127.0.0.1:{VIEW}:6080", "-p", f"127.0.0.1:{VIEW + 2}:5901"]
+     if only:
+@@ -176,7 +186,7 @@ def new(*how):
+            "-v", f"{LAB}:/lab:ro", "-v", f"{RUN}:/pi", tools, "/lab/tools/room.sh", os.getuid(), check=False)
+     if r.returncode:                                    # the port may be taken: leave nothing behind that says it is ours
+         shutil.rmtree(RUN)
+-        sys.exit(f"the test container did not start; another port: RPI_VNC_VIEW=6190 ./run ...\n{r.stderr.strip()}")
++        sys.exit(f"the test container did not start; another port: RPI_VNC_VIEW=6660 ./run ...\n{r.stderr.strip()}")
+     for _ in range(50):
+         if inside("test", "-e", "/tmp/room", check=False).returncode == 0:
+             break
+@@ -187,6 +197,8 @@ def new(*how):
+     if board == "pi3a":
+         os.truncate(RUN / "card.img", 128 << 20)        # QEMU's SD cards are 2^n bytes large
+         settings("wifi = cat lab", "wifi_password = warm paws", "wifi_country = TH")
++        if port in ("none", "stranger", "wrong"):                # the test computer announces itself only in the network behind the stick, see tools/room.sh
++            settings("server = 10.0.2.2")
+     server("start")
+ 
+ 
+@@ -194,9 +206,8 @@ def up(*how):
+     new(*how)
+     start = power_on()
+     print("power on; for a link to watch it: run view", flush=True)
+-    guest = wait_for(pictures, 60, "picture")[0]
+-    print(f"the remote picture is on the Pi's screen {time.time() - start:.1f} s after power-on ({guest} s on the Pi's clock)")
+-    return check()
++    guest, said = wait_for(lambda: re.findall(r"\[ *([\d.]+)\] on the monitor: (.*\| 10\.0\.[23]\.15.*)", serial()), 90, "address")[0]
++    print(f"on the Pi's monitor {time.time() - start:.1f} s after power-on ({guest} s on the Pi's clock): {said}")
+ 
+ 
+ def python(script, *arguments, detach=True):
+@@ -328,7 +339,7 @@ def view(where=None):
+         return print(f"a window on {env.get('WAYLAND_DISPLAY') or env['DISPLAY']}")
+     why = ""
+     if where is None and not only and real():
+-        why = "it shows a real computer, and whoever opens a tailnet link controls it. Start with --only LOGIN, or say run view --tailnet"
++        why = "it shows a real computer, and whoever opens a tailnet link controls it. If that is what you want: run view --tailnet"
+     elif where != "--local":
+         me = json.loads(tailscale("status", "--json").stdout or "{}")
+         if me.get("BackendState") != "Running":
+@@ -336,7 +347,7 @@ def view(where=None):
+         elif not me.get("CertDomains"):                 # "tailscale serve" would wait until somebody switches it on
+             why = "HTTPS is off in this tailnet; switch it on at https://login.tailscale.com/admin/dns"
+         elif served().get(f"{VIEW + 1}/", target()) != target():
+-            why = f"port {VIEW + 1} serves something else already; start the Pi with another one: RPI_VNC_VIEW=6190 ./run ..."
++            why = f"port {VIEW + 1} serves something else already; start the Pi with another one: RPI_VNC_VIEW=6660 ./run ..."
+         else:
+             LINK.touch()
+             r = tailscale("serve", "--bg", f"--https={VIEW + 1}", target())
+@@ -385,7 +396,8 @@ def unserve():
+ def ps():
+     if not running():
+         return print("nothing runs")
+-    print(f"container {NAME}; Pi {'on' if powered() else 'off'}; pictures since power-on: {len(pictures())}")
++    said = re.findall(r"on the monitor: (.*)", serial())
++    print(f"container {NAME}; Pi {'on' if powered() else 'off'}; pictures since power-on: {len(pictures())}; on its monitor: {said[-1] if said else 'nothing yet'}")
+     print("test server " + ("on" if inside("pgrep", "-x", "Xtigervnc", check=False).returncode == 0 else "off"))
+ 
+ 
+@@ -420,6 +432,19 @@ def main(args):
+     elif what == "wifi" and rest:
+         for name, value in (r.split("=", 1) for r in rest):
+             qmp("qom-set", path=WLAN, property=name, value={"on": True, "off": False}.get(value, value))
++    elif what == "stick" and rest == ["out"]: qmp("device_del", id="stick")
++    elif what == "stick" and rest == ["in"]:
++        port = {"alone": "1", "stranger": "1.4"}.get((RUN / "stick").read_text(), "1.3")
++        try: qmp("netdev_add", type="tap", id="there", ifname="tap0", script="no", downscript="no")
++        except SystemExit: pass                          # it is there already
++        qmp("device_add", driver="usb-rt3070", id="stick", netdev="there", mac="00:00:5e:00:53:03", bus="usb-bus.0", port=port,
++            ssid="cat lab", passphrase="warm paws")         # as in tools/power-on.sh
++    elif what == "stick" and rest:
++        for r in rest:
++            name, given, value = r.partition("=")
++            if given: qmp("qom-set", path=STICK, property=name, value={"on": True, "off": False}.get(value, value))
++            else: print(name, qmp("qom-get", path=STICK, property=name))
++    elif what == "ping": print(inside("sh", "-c", f"ping -q -i 0.1 -W 2 -c {int(rest[0]) if rest else 10} $(awk '{{print $3}}' /tmp/leases | tail -1)", check=False).stdout.strip())
+     elif what == "power" and rest == ["off"]: power_off()
+     elif what == "power" and rest[:1] == ["on"]: power_on(*rest[1:])
+     elif what == "set" and rest: settings(*rest)

@@ -1,0 +1,55 @@
+# Settings of this Raspberry Pi, which shows the screen of another computer (VNC).
+# Change them on any computer: put the SD card in, edit this file, save, and start the Pi again.
+# One setting on each line. A line that starts with # does nothing.
+
+# Which computer to show. It must run a VNC server: on a Mac, switch on Screen Sharing.
+# find          looks for one on the network, as a Mac announces itself. If several answer: the first by name.
+# find NAME     only the one that shows itself by this name, like: find Anna's Mac
+# or its address, like 192.0.2.20. Many servers do not announce themselves (TigerVNC): then this is the way.
+server = find
+port = 5900
+
+# The VNC password of that computer, if it has one. For the account of a Mac, fill in both.
+# Whoever has this SD card can read them. With "find", whoever announces a server can ask for them and gets them:
+# write the address of the computer above instead.
+# The picture and the keys are not encrypted on their way: use this only in a network that you trust.
+user =
+password =
+
+# yes: only show the screen. no: a keyboard and mouse on this Pi control that computer.
+view_only = no
+
+# Wi-Fi instead of a network cable: with these three lines filled in, the Pi uses its radio and not its Ethernet port.
+# (A Raspberry Pi 3 Model A+ has no such port.) The name of the network, exactly as it is written; its password; and your country in two
+# letters, like TH, DE or US, because each country has its own radio rules. The network needs WPA2 with a password. 2.4 or 5 GHz, a
+# Raspberry Pi 3 Model B only 2.4. Whoever has this SD card can read the password.
+wifi =
+wifi_password =
+wifi_country =
+
+# The address of this Pi.
+# dhcp, or a fixed address for this Pi, like 192.0.2.10/24 (then gateway and dns too, if you need them)
+# With one cable straight to the other computer: 169.254.10.10/16
+address = dhcp
+gateway =
+dns =
+
+# Empty: the monitor's own choice, at most 1920x1080. Or like 1280x720.
+resolution =
+
+# For a monitor that stands on its side or upside down: turn the picture to the right by 90, 180 or 270 degrees.
+# Empty: only a monitor that is higher than wide is turned, by 90.
+rotate =
+
+# Keyboard layout: us, gb, de ... or two of them, like us,th (Alt+Shift changes)
+keyboard = us
+
+# yes: show from the start how busy this Pi is. Ctrl+Alt+S on its keyboard turns it on and off at any time.
+# (S is the key where a US keyboard has it, whatever your layout says.)
+stats = no
+
+# no: the screen of the other computer comes by itself as soon as it can.
+# yes: the desktop of this Pi stays until you ask for that screen, with a click on a server or on "Show it".
+# With both, Ctrl+Alt+D brings the desktop back at any time, and the connection stays (D is the key where a US keyboard has it).
+# A server that you click on there may ask for the user and password from above, and gets them.
+desktop = no

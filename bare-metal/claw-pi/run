@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# The image of ./build in an emulated Raspberry Pi: ../flow-os-pi/run, which says what it can do. RPI_FLOW_NAME, RPI_FLOW_VIEW: another one beside it
+here=$(cd "$(dirname "$0")" && pwd)
+export RPI_FLOW_WORK=$here/.work/flow RPI_FLOW_NAME=${RPI_FLOW_NAME:-rpi-flow-claw} RPI_FLOW_VIEW=${RPI_FLOW_VIEW:-6440} RPI_FLOW_BOARD=${RPI_FLOW_BOARD:-3a+}
+exec "$here/.work/tree/run" "$@"

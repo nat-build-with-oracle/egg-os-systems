@@ -1,0 +1,56 @@
+diff -ruN a/card/flow.txt b/card/flow.txt
+--- a/card/flow.txt
++++ b/card/flow.txt
+@@ -52,6 +52,10 @@
+ # and the monitor says so as long as somebody does. Muted with the button of the HAT, nobody hears anything.
+ webrtc = off
+ 
++# With thClaws only: who writes down what is said. bridge: the computer of the bridge gets the sound. own: the model on this card (ears.bin) does it, and only
++# the words leave the Pi. If there is no such model, or it is of no use, the bridge does it all the same, and the log says so.
++ears = bridge
++
+ # With thClaws only: the noise of the room, as of a fan, is turned down before a sentence goes out: on or off. In the shell: quiet off
+ quiet = on
+ 
+diff -ruN a/src/core/core.h b/src/core/core.h
+--- a/src/core/core.h
++++ b/src/core/core.h
+@@ -30,6 +30,7 @@
+     int page;                                                  // claw: the page after the start: 0 terminal, 1 flow, 2 debug, 3 herdr
+     bool webrtc;                                               // claw: the bridge may say that somebody wants to look from a browser
+     bool less_noise;                                           // claw: turned down in a sentence before it goes out
++    bool own_ears;                                             // claw: the model on the card writes down what is said, and not the bridge
+     bool voice, outward, words;                                // the look, the bars, the lines of text
+     char keyboard[3];                                          // its layout, one of those that Circle has
+     enum { MICROPHONE_AUTO, MICROPHONE_USB, MICROPHONE_HAT } microphone;       // auto: one in a USB socket, else the one on the pins
+diff -ruN a/src/core/settings.c b/src/core/settings.c
+--- a/src/core/settings.c
++++ b/src/core/settings.c
+@@ -261,6 +261,7 @@
+     if (is(key, "microphone")) return microphone(value, s) ? NULL : "is \"auto\", \"usb\" or \"hat\"";
+     if (is(key, "voice")) return says(value, s) ? NULL : "is \"off\", \"jack\", \"home\" or \"hat\"";
+     if (is(key, "speech")) return choice(value, "off", "on", &s->speech) ? NULL : "is \"on\" or \"off\"";
++    if (is(key, "ears")) return choice(value, "bridge", "own", &s->own_ears) ? NULL : "is \"own\" or \"bridge\"";
+     if (is(key, "quiet")) return choice(value, "off", "on", &s->less_noise) ? NULL : "is \"on\" or \"off\"";
+     if (is(key, "send_to")) return send_to(value, s);
+     if (is(key, "ssh_key")) return ssh_key(value, s, false);
+diff -ruN a/src/pi/listen.cpp b/src/pi/listen.cpp
+--- a/src/pi/listen.cpp
++++ b/src/pi/listen.cpp
+@@ -565,7 +565,7 @@
+     void Run(void) override
+     {
+         claw_start();
+-        if (!claw && card_file("ears.bin")) {
++        if ((!claw || settings.own_ears) && card_file("ears.bin")) {
+             struct writer *w = new_writer("Pi");
+             if (w) new Ears(pi = w);
+         }
+@@ -575,6 +575,7 @@
+             new Sender(w, &r);
+             say("speech: each phrase goes to %s, %s:%d, too", r.name, r.host, r.port);     // not its path: everybody can read the log, and some have a key there
+         }
++        if (claw && settings.own_ears) say("claw: %s", pi ? "its own ears: only words go to the bridge" : "no ears.bin on the card: the bridge writes down what is said");
+         if (!writers && !claw) return say("speech: nobody could write it down: no ears.bin on the card, no send_to in flow.txt");
+         room = (int16_t *)memory(LONGEST * sizeof *room);
+         if (!room) return say("speech: there is not enough memory for it");

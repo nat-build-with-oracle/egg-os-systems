@@ -1,0 +1,18 @@
+[package]
+name = "board"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+wasmtime = { path = "/work/sources/wasmtime/crates/wasmtime", default-features = false, features = ["runtime", "gc-copying"] }
+
+[features]
+pulley = ["wasmtime/pulley"]
+epoch = []
+fixed = []

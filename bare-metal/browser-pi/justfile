@@ -1,0 +1,15 @@
+# browser-pi: a browser for our agents on a Raspberry Pi 3 A+. Every recipe is a line around ./build
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# the browser for Armv8.0, from its sources. Needs 20 GB of memory: just browser-pi browser
+browser:
+    ./build browser
+
+# a step of ./build
+build *step:
+    ./build "$@"

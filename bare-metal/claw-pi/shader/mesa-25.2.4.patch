@@ -1,0 +1,47 @@
+Prints each program that is compiled, and each number that goes with it, if ORB_DUMP is set. ORB_BGRA: the colours in the order 0xAARRGGBB, as the display wants them.
+Both files are under the MIT licence (Copyright 2014 Scott Mansell, 2014 Broadcom)
+--- a/src/gallium/drivers/vc4/vc4_program.c
++++ b/src/gallium/drivers/vc4/vc4_program.c
+@@ -2702,6 +2702,14 @@
+ 
+         shader->fs_threaded = c->fs_threaded;
+ 
++        if (getenv("ORB_DUMP")) {
++                fprintf(stderr, "ORB program %d stage %d threaded %d inputs %d uniforms %d textures %d insts %d colour %d\n", (int)shader->program_id, stage, c->fs_threaded,
++                        shader->num_inputs, c->num_uniforms, c->num_texture_samples, c->qpu_inst_count, stage == QSTAGE_FRAG ? (int)((struct vc4_fs_key *)key)->color_format : -1);
++                if (stage == QSTAGE_FRAG) for (int i = 0; i < shader->num_inputs; i++) fprintf(stderr, "ORB input %d slot %d swizzle %d\n", i, shader->fs_inputs->input_slots[i].slot, shader->fs_inputs->input_slots[i].swizzle);
++                for (int i = 0; i < c->num_uniforms; i++) { char *u = qir_describe_uniform(c->uniform_contents[i], c->uniform_data[i], NULL); fprintf(stderr, "ORB uniform %d kind %d data 0x%08x %s\n", i, c->uniform_contents[i], c->uniform_data[i], u); ralloc_free(u); }
++                for (unsigned i = 0; i < c->qpu_inst_count; i++) { fprintf(stderr, "ORB code %d 0x%016llx ", i, (unsigned long long)c->qpu_insts[i]); vc4_qpu_disasm(&c->qpu_insts[i], 1); fprintf(stderr, "\n"); }
++        }
++
+         qir_compile_destroy(c);
+ 
+         struct vc4_key *dup_key;
+@@ -2786,6 +2794,7 @@
+ 
+         if (vc4->framebuffer.cbufs[0].texture)
+                 key->color_format = vc4->framebuffer.cbufs[0].format;
++        if (getenv("ORB_BGRA")) key->color_format = PIPE_FORMAT_B8G8R8A8_UNORM; /* 0xAARRGGBB, as the display wants it */
+ 
+         key->stencil_enabled = vc4->zsa->stencil_uniforms[0] != 0;
+         key->stencil_twoside = vc4->zsa->stencil_uniforms[1] != 0;
+--- a/src/gallium/drivers/vc4/vc4_uniforms.c
++++ b/src/gallium/drivers/vc4/vc4_uniforms.c
+@@ -345,14 +345,14 @@
+                         break;
+                 }
+ 
+-                if (false) {
++                if (getenv("ORB_DUMP")) {
+                         uint32_t written_val = *((uint32_t *)uniforms - 1);
+                         char *desc = qir_describe_uniform(uinfo->contents[i],
+                                                           uinfo->data[i],
+                                                           gallium_uniforms);
+ 
+-                        fprintf(stderr, "%p/%d: 0x%08x %s\n",
+-                                shader, i, written_val, desc);
++                        fprintf(stderr, "ORB written %d %d 0x%08x %g %s\n",
++                                (int)shader->program_id, i, written_val, uif(written_val), desc);
+ 
+                         ralloc_free(desc);
+                 }

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# In the tool box: blood-browser from its sources, for Armv8.0, into /work/out/browser. /src is this folder, /work is .work
+set -euo pipefail
+commit=$1 blood=0.0.21
+sum=d04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c         # blood-0.0.21-linux-x86_64.tar.gz, from the release page
+at=/work/browser; mkdir -p "$at" /work/out/browser
+export HOME=$at/home; mkdir -p "$HOME"
+if [ ! -x "$HOME/.blood/bin/blood" ]; then
+  f=blood-$blood-linux-x86_64.tar.gz
+  curl -fsSL --retry 3 -o "$at/$f" "https://github.com/anomalyco/blood/releases/download/v$blood/$f"
+  echo "$sum  $at/$f" | sha256sum -c
+  curl -fsSL --retry 3 -o "$at/install" "https://raw.githubusercontent.com/anomalyco/blood/v$blood/tools/install/install.sh"
+  echo "56f2d69efbca86a911f67daf073b426152a68a7cae29757f5aa83f20b8008a10  $at/install" | sha256sum -c
+  (cd "$at" && echo "$sum  $f" > SUMS && sh ./install --version $blood --archive "$f" --checksums SUMS)
+fi
+export PATH=$HOME/.blood/bin:$PATH
+if [ ! -d "$at/src/.git" ]; then
+  git init -q "$at/src"
+  git -C "$at/src" fetch -q --depth 1 https://github.com/context-dot-dev/blood-browser "$commit"
+fi
+git -C "$at/src" -c advice.detachedHead=false checkout -q "$commit"
+cd "$at/src"
+git checkout -q -- .                                           # without the patches of the last time
+for p in /src/patches/*.patch; do git apply "$p"; done
+BLOOD_SYSROOT=$(sh packaging/glibc/sysroot.sh arm64 "$at/sysroot"); export BLOOD_SYSROOT
+# The chain of wrappers: order (functions that are used together lie together) > glibc 2.28 > ours > clang
+export GLIBC_CLANG=/src/clang ORDER_CLANG=$PWD/packaging/glibc/clang BLOOD_CC=$PWD/tools/order/clang BLOOD_DIRECT_LD=0
+export BLOOD_CPU=generic BLOOD_KEEP_SYMS=1 BLOOD_THREADS=${THREADS:-12} BLOOD_JOBS=${THREADS:-12} BLOOD_QUERY_V2_COLD=1
+blood --version; clang --version | head -1
+blood pkg fetch
+begin=$SECONDS
+blood build app.main --target linux-arm64 --release -o "$at/with-names"
+echo "built in $((SECONDS - begin)) s; most memory of this container: $(numfmt --to=iec < /sys/fs/cgroup/memory.peak)"
+cd /work/out/browser
+cp "$at/with-names" blood-browser.names
+llvm-strip-18 --strip-all -o blood-browser "$at/with-names"
+sha256sum blood-browser blood-browser.names | tee SHA256SUMS
+ls -l blood-browser blood-browser.names

@@ -1,0 +1,32 @@
+# wasmi, and engine.h for it, as one library for C. Without an operating system, so without Rust's std
+[package]
+name = "engine"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "adapter.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+wasmi = { path = "/work/sources/wasmi/crates/wasmi", default-features = false, features = ["validate", "auto-dispatch"] }
+# wasmi has it already: without std it rounds and takes roots with it. "arch": with the instructions of the processor for that
+libm = { version = "0.2.16", default-features = false, features = ["arch"] }
+
+[features]
+simd = ["wasmi/simd"]
+memory64 = ["wasmi/memory64"]
+unstable = ["wasmi/unstable"]
+portable-dispatch = ["wasmi/portable-dispatch"]
+indirect-dispatch = ["wasmi/indirect-dispatch"]
+extra-checks = ["wasmi/extra-checks"]
+stop = []                                                      # with stop.patch
+
+# What docs/usage.md of wasmi asks for. A panic cannot be caught here, it ends in the handler of adapter.rs
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

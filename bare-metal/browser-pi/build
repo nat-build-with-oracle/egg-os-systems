@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# browser-pi: a Raspberry Pi 3 A+ that gives our agents a browser over MCP. What both stages need, and the stage without Linux.
+#
+#   ./build browser    blood-browser for Armv8.0 from its sources: .work/out/browser. About 20 GB of memory, so only: just browser-pi browser
+#   ./build check      is there an instruction in it that the Cortex-A53 of the Pi 3 has not?
+#   ./build shell [COMMAND ...]     in the tool box, with the internet
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${BROWSER_PI_WORK:-$lab/.work}
+browser_commit=49cfe09da249df45170932c0ae554da83465af24                                         # after v0.1.12
+tag=browser-pi-tools:$(sha256sum < "$lab/browser/Dockerfile" | cut -c1-12)
+
+tools() { docker image inspect "$tag" > /dev/null 2>&1 || docker build -t "$tag" --memory 3g --memory-swap 3g - < "$lab/browser/Dockerfile"; }
+in_tools() {                                                   # MEMORY COMMAND ...    no swap: too much stops the container, not the computer
+  tools
+  local memory=$1; shift
+  docker run --rm -i --user "$(id -u):$(id -g)" --memory "$memory" --memory-swap "$memory" --cpus 16 -e HOME=/tmp -e THREADS \
+    -v "$lab/browser:/src:ro" -v "$work:/work" "$tag" "$@"
+}
+
+mkdir -p "$work"
+case "${1:-}" in
+  browser)
+    free() { awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo; }
+    for ((i = ${WAIT:-0}; i > 0 && $(free) < 23; i -= 10)); do sleep 10; done                          # WAIT: so many seconds for others to end
+    [ "$(free)" -ge 21 ] || { echo "STOP: only $(free) GB of memory are free, the compiler may need 20"; exit 1; }
+    in_tools 20g /src/make "$browser_commit"; in_tools 3g /src/check /work/out/browser/blood-browser.names ;;
+  check) in_tools 3g /src/check /work/out/browser/blood-browser.names ;;
+  shell) shift; in_tools 3g "${@:-bash}" ;;
+  *) sed -n '2,7p' "$0"; exit 2 ;;
+esac

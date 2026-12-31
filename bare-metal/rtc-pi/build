@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# rtc-pi on this computer, a Mac or Linux: the core with Mbed TLS, and a program around it that plays the Pi.
+#
+#   ./build          .work/play, for ./try and test/peer.py
+#   ./build fuzz     .work/fuzz, the core against bytes that nobody would send, and runs it
+#   ./build fetch    only the sources of others, each with its checksum
+#   ./build clean    forget what was compiled
+#
+# Needs a C compiler, make and curl. Everything lands in .work/
+set -euo pipefail
+lab=$(cd "$(dirname "$0")" && pwd)
+work=${RTC_WORK:-$lab/.work}
+mbedtls=3.6.8                                                  # LTS, until March 2027
+mbedtls_sum=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+minih264=5d2b0058143ae225a7eb9664bba1f7324ab4a098              # an H.264 encoder in one file, CC0
+minih264_sum=2e1741fd7eebd067d44410d089f7616f7283766fe79304d202a6ee94a4f7d365
+
+sum() { if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+fetch() {                                                      # URL FILE SUM
+  [ -f "$2" ] && [ "$(sum "$2")" = "$3" ] && return
+  curl -sSfL -m 300 -o "$2.part" "$1"
+  [ "$(sum "$2.part")" = "$3" ] || { echo "$1: the checksum is another one"; exit 1; }
+  mv "$2.part" "$2"
+}
+
+sources() {
+  mkdir -p "$work/from"
+  fetch "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$mbedtls/mbedtls-$mbedtls.tar.bz2" "$work/from/mbedtls-$mbedtls.tar.bz2" "$mbedtls_sum"
+  fetch "https://raw.githubusercontent.com/lieff/minih264/$minih264/minih264e.h" "$work/from/minih264e.h" "$minih264_sum"
+  [ -f "$work/mbedtls-$mbedtls/library/ssl_tls.c" ] || tar xjf "$work/from/mbedtls-$mbedtls.tar.bz2" -C "$work"
+}
+
+case ${1:-all} in
+  fetch) sources ;;
+  all) sources; make -s -j"$(getconf _NPROCESSORS_ONLN)" -f "$lab/test/Makefile" LAB="$lab" WORK="$work" MBEDTLS="$work/mbedtls-$mbedtls" ;;
+  fuzz) sources; make -s -j"$(getconf _NPROCESSORS_ONLN)" -f "$lab/test/Makefile" LAB="$lab" WORK="$work" MBEDTLS="$work/mbedtls-$mbedtls" "$work/fuzz"; "$work/fuzz" "${@:2}" ;;
+  clean) make -s -f "$lab/test/Makefile" LAB="$lab" WORK="$work" MBEDTLS="$work/mbedtls-$mbedtls" clean ;;
+  *) sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

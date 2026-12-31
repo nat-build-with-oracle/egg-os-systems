@@ -1,0 +1,24 @@
+# net-boot-pi: where this Raspberry Pi gets its system. A line with # says nothing.
+# "just net-boot-pi serve SYSTEM" on the computer prints the right lines for here.
+
+# The computer with the system: its address, or a name that your network knows. With another port than 6480: 192.0.2.10:7000
+server =
+
+# Which system
+system = egg
+
+# Who may sign a system: 64 letters and digits, from "just net-boot-pi key". With a key, nothing else gets started.
+# Without one, anybody in this network can send the Pi a system
+key =
+
+# yes: the system stays on this card, and a restart takes it from there, also without a network. A new one comes with a factory reset. no: from the server, each time
+keep = yes
+
+# If the adapter is not found, or the download breaks off again and again: slow (12 Mbit/s). Else fast (480 Mbit/s)
+usb = fast
+
+# Only for a USB Wi-Fi stick (Ralink RT3070, 148f:3070) instead of a network cable: 2.4 GHz, WPA2. The name exactly as it is; no # behind it.
+# Whoever has this card can read the password
+wifi_name =
+wifi_password =
+wifi_country = TH

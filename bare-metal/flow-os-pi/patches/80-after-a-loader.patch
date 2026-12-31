@@ -1,0 +1,41 @@
+USB on a Raspberry Pi 3, if a boot loader has used the controller before us and it did not really reset itself, as the one of QEMU does not: what still goes
+on from that time gets ended, and an interrupt that nobody waits for gets cleared. As in Linux (drivers/usb/dwc2). Found by our project
+example/hatcher-oracle, systems/bare-metal/cat-lab-wifi-stick, behind its boot loader net-boot-pi.
+
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -699,6 +699,20 @@
+ 	FlushTxFIFO (0x10);	 	// Flush all TX FIFOs
+ 	FlushRxFIFO ();
+ 
++	// What still goes on from the time of a boot loader would write into memory that is ours now. As in Linux. After a reset there is nothing
++	for (unsigned nChannel = 0; nChannel < m_nChannels; nChannel++)
++	{
++		CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
++		Character.Read ();
++		if (Character.IsSet (DWHCI_HOST_CHAN_CHARACTER_ENABLE))
++		{
++			Character.And (~DWHCI_HOST_CHAN_CHARACTER_EP_DIRECTION_IN);
++			Character.Or (DWHCI_HOST_CHAN_CHARACTER_ENABLE | DWHCI_HOST_CHAN_CHARACTER_DISABLE);
++			Character.Write ();
++			WaitForBit (&Character, DWHCI_HOST_CHAN_CHARACTER_ENABLE, FALSE, 2);
++		}
++	}
++
+ 	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
+ 	HostPort.Read ();
+ 	HostPort.And (~DWHCI_HOST_PORT_DEFAULT_MASK);
+@@ -1274,8 +1288,12 @@
+ 	}
+ 
+ 	CDWHCITransferStageData *pStageData = m_pStageData[nChannel];
+-	if (pStageData == 0)		// its request was ended meanwhile
++	if (pStageData == 0)		// its request was ended meanwhile, or it is from the time of a boot loader
+ 	{
++		CDWHCIRegister ChanInterrupt (DWHCI_HOST_CHAN_INT (nChannel));
++		ChanInterrupt.Read ();		// clears it, or it would come again and again
++		ChanInterrupt.Write ();
++
+ 		return;
+ 	}
+ 	CUSBRequest *pURB = pStageData->GetURB ();

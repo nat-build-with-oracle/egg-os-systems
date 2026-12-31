@@ -1,0 +1,50 @@
+/* The look of everything in the kit. A band of the page picks one of the three themes, and what is in it takes its colours from there. */
+@import "tailwindcss" source(none);
+@source "./";
+@source "../page";
+
+@plugin "daisyui" { themes: false; logs: false; }
+@plugin "daisyui/theme" {
+  name: "card"; default: true; color-scheme: light;
+  --color-base-100: #ffd142; --color-base-200: #f5c42f; --color-base-300: #10151f; --color-base-content: #10151f;
+  --color-primary: #10151f; --color-primary-content: #ffd142; --color-accent: #10151f; --color-accent-content: #ffd142;
+  --radius-selector: 2rem; --radius-field: 2rem; --radius-box: .75rem; --border: 2px; --depth: 0; --noise: 0;
+}
+@plugin "daisyui/theme" {
+  name: "paper"; color-scheme: light;
+  --color-base-100: #ffffff; --color-base-200: #eef1f6; --color-base-300: #c9d0db; --color-base-content: #10151f;
+  --color-primary: #10151f; --color-primary-content: #ffd142; --color-accent: #ffd142; --color-accent-content: #10151f;
+  --radius-selector: 2rem; --radius-field: 2rem; --radius-box: .75rem; --border: 2px; --depth: 0; --noise: 0;
+}
+@plugin "daisyui/theme" {
+  name: "night"; color-scheme: dark;
+  --color-base-100: #10151f; --color-base-200: #1a2130; --color-base-300: #3a4760; --color-base-content: #f6f0dc;
+  --color-primary: #ffd142; --color-primary-content: #10151f; --color-accent: #ffd142; --color-accent-content: #10151f;
+  --radius-selector: 2rem; --radius-field: 2rem; --radius-box: .75rem; --border: 2px; --depth: 0; --noise: 0;
+}
+
+@theme {
+  --font-sans: Page, system-ui, sans-serif;
+  --font-mono: Mono, Page, ui-monospace, monospace;
+  --breakpoint-xs: 26rem;
+  --animate-glow: glow 9s ease-in-out infinite;
+  @keyframes glow { 0%, 30%, 100% { opacity: 0; } 45%, 85% { opacity: 1; } }
+}
+
+@font-face { font-family: Page; font-weight: 400; font-display: swap; src: url(fonts/page-400.woff2) format("woff2"); }
+@font-face { font-family: Page; font-weight: 600; font-display: swap; src: url(fonts/page-600.woff2) format("woff2"); }
+@font-face { font-family: Page; font-weight: 700; font-display: swap; src: url(fonts/page-700.woff2) format("woff2"); }
+@font-face { font-family: Page; font-weight: 400; font-display: swap; src: url(fonts/page-thai-400.woff2) format("woff2"); unicode-range: U+0E00-0E7F, U+200B-200D, U+25CC; }
+@font-face { font-family: Page; font-weight: 600; font-display: swap; src: url(fonts/page-thai-600.woff2) format("woff2"); unicode-range: U+0E00-0E7F, U+200B-200D, U+25CC; }
+@font-face { font-family: Page; font-weight: 700; font-display: swap; src: url(fonts/page-thai-700.woff2) format("woff2"); unicode-range: U+0E00-0E7F, U+200B-200D, U+25CC; }
+@font-face { font-family: Mono; font-weight: 400; font-display: swap; src: url(fonts/jetbrains-mono.woff2) format("woff2"); }
+
+@layer base {
+  html { scroll-behavior: smooth; }
+  body { font-size: 1.0625rem; line-height: 1.75; overflow-wrap: break-word; }
+  h1, h2, h3 { text-wrap: balance; font-weight: 700; }
+  p, li, figcaption { text-wrap: pretty; }
+  :focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+  html[data-tongue="th"] [data-only="en"], html[data-tongue="en"] [data-only="th"] { display: none; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+}

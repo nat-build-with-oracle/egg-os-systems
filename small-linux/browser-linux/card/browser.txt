@@ -1,0 +1,9 @@
+# browser-pi: who may use this browser. A line with # says nothing.
+# An agent has to show this token: 16 to 71 letters and digits. "just browser-linux mine" on the computer makes one and writes it here.
+token =
+
+# Without a cable: Wi-Fi, over a USB stick (Ralink RT3070 and its family) or the Pi's own. A cable that is plugged in goes first.
+# The name exactly as it is, to the end of the line. The password: WPA2, 8 to 63 letters; empty for an open network. The country: two letters.
+wifi =
+wifi_password =
+wifi_country = TH

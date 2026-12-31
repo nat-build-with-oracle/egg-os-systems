@@ -1,0 +1,38 @@
+--- a/src/core/compiler/frontend/Frontend.cpp
++++ b/src/core/compiler/frontend/Frontend.cpp
+@@ -14,6 +14,7 @@
+ /// See the License for the specific language governing permissions and
+ /// limitations under the License.
+ ///
++#include <algorithm>
+ #include <array>
+ #include <cassert>
+ #include <cstddef>
+@@ -2640,6 +2641,7 @@
+       throw ValidationException(ErrorCode::Data_count_and_data_section_have_inconsistent_lengths);
+     }
+   }
++  uint32_t const firstSegment{compiler_.output_.size()};
+   for (uint32_t i{0U}; i < numDataSegments; i++) {
+     enum class DataMode : uint32_t { Active, Passive, ActiveInNonDefaultMemory };
+     // coverity[autosar_cpp14_a7_2_1_violation]
+@@ -2693,6 +2695,19 @@
+     compiler_.output_.write<uint32_t>(segmentSize); // OPBVLM2
+     compiler_.output_.write<uint32_t>(offset);      // OPBVLM3
+   }
++  // The runtime reads the segments from the last to the first. Where two of them overlap, the last one has to win, so their order is
++  // turned round here: first all bytes, then the bytes of each segment. In between, a segment begins with its offset and its size, mirrored
++  uint8_t *const end{compiler_.output_.ptr()};
++  uint8_t *segment{compiler_.output_.posToPtr(firstSegment)};
++  std::reverse(segment, end);
++  while (segment != end) {
++    uint8_t *const data{pAddI(segment, 2U * sizeof(uint32_t))};
++    std::array<uint8_t, sizeof(uint32_t)> mirrored{};
++    static_cast<void>(std::reverse_copy(pSubI(data, sizeof(uint32_t)), data, mirrored.begin()));
++    uint8_t *const next{pAddI(data, roundUpToPow2(readFromPtr<uint32_t>(mirrored.data()), 2U))};
++    std::reverse(segment, next);
++    segment = next;
++  }
+   // Number of data segments (OPBVLM4) will be written to the binary outside of
+   // this section, because this needs to happen irrespectively of whether this
+   // section is present or not

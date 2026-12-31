@@ -1,0 +1,26 @@
+For a board with 512 MB: of each agent's browser, answers for the network inspector 16 MB instead of 256, cache 16 MB instead of 64.
+There is no option for either. Measured before: after 100 pages in one browser 57 MB of the board were free, before them 304.
+diff -ru a/pkg/app/cdp_net.blood b/pkg/app/cdp_net.blood
+--- a/pkg/app/cdp_net.blood	2026-12-28 14:22:09.612075489 +0700
++++ b/pkg/app/cdp_net.blood	2026-12-28 14:22:09.617441409 +0700
+@@ -49,7 +49,7 @@
+     blocked: Vec<str> = []
+ }
+ 
+-priv const KEEP_BODIES: u64 = 268_435_456
++priv const KEEP_BODIES: u64 = 16_777_216
+ 
+ priv fn kind_of(d: net.Dest) -> str {
+     match d {
+diff -ru a/pkg/net/protocol.blood b/pkg/net/protocol.blood
+--- a/pkg/net/protocol.blood	2026-12-28 14:22:09.613206548 +0700
++++ b/pkg/net/protocol.blood	2026-12-28 14:22:09.621307814 +0700
+@@ -347,7 +347,7 @@
+     /// browser behavior. This never grants access to private addresses.
+     pub allow_origins: Vec<str> = []
+     /// Bytes of responses kept for reuse. 0 turns the cache off.
+-    pub cache_bytes: u64 = 67_108_864
++    pub cache_bytes: u64 = 16_777_216
+     /// Also keep cacheable responses in this directory. "" for memory only.
+     pub cache_dir: str = ""
+     /// Host paths captured before fork (the environment service is not shareable).

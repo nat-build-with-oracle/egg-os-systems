@@ -1,0 +1,23 @@
+# rtc-pi: a Pi without Linux talks to a browser directly, with WebRTC. Every recipe is a line around the programs here
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# the core, and a program that plays the Pi on this computer
+build *what:
+    ./build "$@"
+
+# the page for a browser, with that program behind it
+try *options:
+    ./try "$@"
+
+# against another WebRTC, against spoiled bytes, and whether that test would see a fault; the wide sound against ffmpeg. Needs uv and ffmpeg
+test:
+    ./build
+    uv run --quiet --no-project --python 3.12 --with numpy test/g722.py
+    uv run --quiet --no-project --python 3.12 --with aiortc==1.18.0 --with numpy test/peer.py
+    ./build fuzz 1000000
+    ./test/bite.py

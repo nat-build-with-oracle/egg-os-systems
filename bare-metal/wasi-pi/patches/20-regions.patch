@@ -1,0 +1,30 @@
+Exceptions: the wrong handler ran. wasm3 counts the try regions that are open. A region that the program has left keeps its frame on the stack of the processor until
+its function ends, and when an exception came by, that frame set the count to its own depth less one, even if fewer were open. Then the next region that was left
+believed to be the innermost one. Most programs in C++ that throw an object ended with a trap or in the wrong "catch".
+
+test/programs/regions.wat shows it, thrown.cpp in C++, and the last set of compare/dice.py looks for more of this kind.
+
+--- a/source/m3_exec.h
++++ b/source/m3_exec.h
+@@ -2031,7 +2031,9 @@
+ 
+     // control is leaving this frame for good, so this try is done either way
+     bool isInnermost = (runtime->tryDepth == depth);
+-    runtime->tryDepth = depth - 1;
++    if (runtime->tryDepth >= depth) {
++        runtime->tryDepth = depth - 1;
++    }
+ 
+ #  if d_m3HasStackSwitching
+     if (M3_UNLIKELY(r == m3Err_continuationSuspended)) {
+@@ -2547,7 +2549,9 @@
+         _mem = frame.memory->mallocated;
+ 
+         bool isInnermost = (runtime->tryDepth == depth);
+-        runtime->tryDepth = depth - 1;
++        if (runtime->tryDepth >= depth) {
++            runtime->tryDepth = depth - 1;
++        }
+ 
+         if (M3_UNLIKELY(r == m3Err_continuationSuspended)) {
+             frame.try_.handlersLive = isInnermost;

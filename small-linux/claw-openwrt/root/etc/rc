@@ -1,0 +1,32 @@
+#!/bin/sh
+# Once, at the start, from init.d/claw: the limits for thClaws. That of ../claw-linux, for OpenWrt: /tmp, /dev and the cgroups are there already, and procd needs its /tmp
+# Nothing in here may wait for a device: the keeper, which feeds the watchdog, comes after it
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+echo "<5>claw: rc begins" > /dev/kmsg
+rm -f /dev/shm; mkdir -p /dev/shm /run/state /card                 # OpenWrt has a link there, and the cage mounts something over it
+mount -o remount,mode=620,ptmxmode=666 /dev/pts
+mount -o remount,size=24m /tmp
+mount -t tmpfs -o mode=1777,size=16m shm /dev/shm
+mount -t tmpfs -o mode=700,size=48m,uid=1000,gid=1000,nosuid,nodev home /home/pi
+mount -t tmpfs -o mode=700,size=64m,uid=101,gid=101,nosuid,nodev claw /claw
+mkdir -m 700 /claw/work /claw/tmp; chown 101:101 /claw/work /claw/tmp
+echo claw-openwrt > /proc/sys/kernel/hostname
+ifconfig lo 127.0.0.1 up
+echo 0 > /proc/sys/kernel/printk
+# OpenWrt's own, fq_codel, throws packets away when they wait too long: good for a router, but the log goes out once and nobody asks for it again. Before the first adapter is there
+echo pfifo_fast > /proc/sys/net/core/default_qdisc
+echo 8192 > /proc/sys/vm/min_free_kbytes
+# Nobody types into the terminal of somebody else, and nobody becomes root in a world of his own
+echo 0 > /proc/sys/dev/tty/legacy_tiocsti
+echo 0 > /proc/sys/user/max_user_namespaces
+echo 1 > /proc/sys/kernel/dmesg_restrict
+echo 2 > /proc/sys/kernel/kptr_restrict
+# thClaws and all that it starts: the memory and the number of processes. When there is too much, the kernel ends all of it, not the desk
+[ -e /sys/fs/cgroup/cgroup.controllers ] || mount -t cgroup2 cgroup /sys/fs/cgroup
+echo '+memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir /sys/fs/cgroup/claw
+echo 96M > /sys/fs/cgroup/claw/memory.max    # thClaws takes about 30. With 200 the whole Pi was out of memory before this limit held
+echo 1 > /sys/fs/cgroup/claw/memory.oom.group
+echo 96 > /sys/fs/cgroup/claw/pids.max
+[ ! -e /usr/bin/cage ] || { chown 0:1000 /usr/bin/cage; chmod 4750 /usr/bin/cage; }
+echo "<5>claw: rc is done" > /dev/kmsg

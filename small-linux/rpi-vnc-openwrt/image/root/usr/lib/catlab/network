@@ -1,0 +1,8 @@
+#!/bin/sh
+# OpenWrt's network, and the port for it: eth0 or wlan0. netifd would take the port down first if it stood in its settings, and a real
+# cable then needs some seconds again.
+/sbin/netifd -c /tmp/catlab -r /tmp/resolv.conf -h /bin/true -S &
+until ifconfig "$1" up 2> /dev/null; do sleep 1; done          # its driver may need a moment
+ubus -t 20 wait_for network.interface.net
+until ubus call network.interface.net add_device "{ \"name\": \"$1\" }"; do sleep 1; done
+wait

@@ -1,0 +1,126 @@
+--- a/source/m3_exec.h
++++ b/source/m3_exec.h
+@@ -127,6 +127,19 @@
+ #  define d_m3CheckNativeStack()           do {} while (0)
+ #endif
+ 
++// An operation on a whole region takes as long as the region is large. It pays one unit
++// of gas for each byte, and looks whether the program has to stop: in a straight line of
++// them nothing else does.
++#define d_m3PayForBulk(BYTES)                                                  \
++       do {                                                                    \
++           IM3Runtime _m3Runtime = m3MemRuntime (_mem);                        \
++           if (_m3Runtime->gasLimit)                                           \
++               _m3Runtime->gasRemaining -= (i64) (BYTES);                      \
++           if (M3_UNLIKELY (_m3Runtime->suspendRequested or                    \
++                (_m3Runtime->gasLimit and _m3Runtime->gasRemaining < 0)))      \
++               newTrap (m3Err_trapOutOfGas);                                   \
++       } while (0)
++
+ 
+ #if d_m3HasStackSwitching
+ 
+@@ -1314,6 +1327,7 @@
+         if (M3_LIKELY(numPagesToGrow)) {
+             u64      requiredPages = memory->numPages + (u32)numPagesToGrow;
+ 
++            d_m3PayForBulk(memory->numPages * memory->pageSize);
+             M3Result r = ResizeMemory(runtime, memory, requiredPages);
+             if (r) {
+                 _r0 = -1;
+@@ -1346,6 +1360,7 @@
+     if (M3_LIKELY(numPagesToGrow)) {
+         // maxPages is never below the current size, so the difference cannot
+         // wrap; asking for more than it is a request nothing could satisfy
++        d_m3PayForBulk(memory->numPages * memory->pageSize);
+         if (numPagesToGrow <= memory->maxPages - numPages and
+             not ResizeMemory(runtime, memory, numPages + numPagesToGrow)) {
+             _r0 = (m3reg_t)numPages;
+@@ -1374,6 +1389,7 @@
+         if (M3_LIKELY(d_m3MemRangeOk(source, size, _mem))) {
+             u8* dst = m3MemData(_mem) + destination;
+             u8* src = m3MemData(_mem) + source;
++            d_m3PayForBulk(size);
+             memmove(dst, src, (size_t)size);
+ 
+             nextOp();
+@@ -1399,6 +1415,7 @@
+         if (M3_LIKELY(d_m3MemRangeOk(source, size, _mem))) {
+             u8* dst = m3MemData(_mem) + destination;
+             u8* src = m3MemData(_mem) + source;
++            d_m3PayForBulk(size);
+             memmove(dst, src, (size_t)size);
+ 
+             nextOp();
+@@ -1452,6 +1469,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, destMem))) {
+         if (M3_LIKELY(d_m3MemRangeOk(source, size, sourceMem))) {
++            d_m3PayForBulk(size);
+             memmove(m3MemData(destMem) + destination, m3MemData(sourceMem) + source, (size_t)size);
+ 
+             nextOp();
+@@ -1474,6 +1492,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         u8* mem8 = m3MemData(_mem) + destination;
++        d_m3PayForBulk(size);
+         memset(mem8, (u8)byte, size);
+         nextOp();
+     } else {
+@@ -1494,6 +1513,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         u8* mem8 = m3MemData(_mem) + destination;
++        d_m3PayForBulk(size);
+         memset(mem8, (u8)byte, (size_t)size);
+         nextOp();
+     } else {
+@@ -1516,6 +1536,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         if (M3_LIKELY(source <= available and size <= available - source)) {
++            d_m3PayForBulk(size);
+             memcpy(m3MemData(_mem) + destination, segment->data + source, (size_t)size);
+             nextOp();
+         } else {
+@@ -1543,6 +1564,7 @@
+ 
+     if (M3_LIKELY(d_m3MemRangeOk(destination, size, _mem))) {
+         if (M3_LIKELY(source <= available and size <= available - source)) {
++            d_m3PayForBulk(size);
+             memcpy(m3MemData(_mem) + destination, segment->data + source, (size_t)size);
+             nextOp();
+         } else {
+@@ -1629,6 +1651,7 @@
+     IM3Runtime runtime = m3MemRuntime(_mem);
+     if (newSize <= maxSize and (not runtime->tableElementsLimit or
+                                 delta <= runtime->tableElementsLimit - runtime->tableElementsUsed)) {
++        d_m3PayForBulk(newSize * sizeof(void*));
+         void** elements = m3_ReallocArray(void*, table->elements, (size_t)newSize, oldSize);
+ 
+         if (elements) {
+@@ -1667,6 +1690,7 @@
+ 
+     if (M3_LIKELY(destination <= table->size and count <= table->size - destination and
+                   (u64) source + count <= available)) {
++        d_m3PayForBulk((u64)count * sizeof(void*));
+         for (u32 i = 0; i < count; ++i) {
+             table->elements[destination + i] = segment->resolved[source + i];
+         }
+@@ -1699,6 +1723,7 @@
+ 
+     if (M3_LIKELY(destination <= dst->size and count <= dst->size - destination and
+                   source <= src->size and count <= src->size - source)) {
++        d_m3PayForBulk(count * sizeof(void*));
+         memmove(dst->elements + destination, src->elements + source, (size_t)count * sizeof(void*));
+ 
+         nextOp();
+@@ -1716,6 +1741,7 @@
+     u64      index = d_m3WideOperand(table->isTable64);
+ 
+     if (M3_LIKELY(index <= table->size and count <= table->size - index)) {
++        d_m3PayForBulk(count * sizeof(void*));
+         for (u64 i = 0; i < count; ++i) {
+             table->elements[index + i] = value;
+         }

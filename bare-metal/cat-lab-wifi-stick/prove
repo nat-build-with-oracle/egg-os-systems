@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Tries what the README says, each case on a new SD card in the emulated Raspberry Pi 3 Model A+, one after the other: only one emulator at a time.
+
+  ./prove                     everything
+  ./prove stick alone board   only these
+
+  the straight way    stick (in a hub, full speed), alone (at the port of the board, high speed), board (no stick: the Wi-Fi of the Pi),
+                      full (as alone, with "usbspeed=full" on the card: the way out if a stick does not get on with high speed),
+                      picture (the screen of another computer over the stick, pixel by pixel), own (the same over the Wi-Fi of the Pi)
+  the cable           cable (a USB network adapter alone, and no Wi-Fi in vnc.txt), both (a stick as well: the cable goes first), wire (the screen of another
+                      computer, pixel by pixel), unwired (cable out and in, adapter out and in), nocable (an adapter without a cable: the Wi-Fi),
+                      plugged (no Wi-Fi in vnc.txt, and the adapter comes later)
+  what goes wrong     password, nowhere, nodhcp, out (pulled out of the hub, and in again), pulled (the same at the port of the board),
+                      dead (the stick does not start), slow (it answers only after a while), late (plugged in too late), stranger (another USB
+                      device in the hub), wrong (at the port of the board), empty and mistake (vnc.txt), weak (in and out of the network, and
+                      never an address), about (does the memory last?)
+
+It follows the Pi's own log and takes a picture of the monitor at each change there. All of it lands in .work/proof/: CASE-NN-what.png, CASE.log
+(the serial port) and results.txt. It ends with 0 only if every line says ok. "ok" means: in the emulator. Nothing here is the real board.
+"""
+import os, pathlib, re, shutil, subprocess, sys, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+PROOF = HERE / ".work/proof"
+NAME = os.environ.get("RPI_VNC_NAME", "cat-lab-wifi-stick") + "-prove"
+ENV = {**os.environ, "RPI_VNC_NAME": NAME, "RPI_VNC_VIEW": os.environ.get("RPI_VNC_VIEW", "6650")}
+STICK, BOARD, CABLE = "10.0.2.15", "10.0.3.15", "10.0.4.15"                        # behind the access point of the stick, and behind that of the chip on the board
+USED = {STICK: "USB Wi-Fi stick", BOARD: "Wi-Fi of this Pi", CABLE: "USB adapter"}
+SAYS = re.compile(r"\[ *([\d.]+)\] on the monitor: (.*)")
+results = []
+
+
+class Pi:
+    def __init__(self, case):
+        self.case, self.seen, self.shots = case, 0, 0
+
+    def run(self, *args, ok=(0,)):
+        r = subprocess.run([HERE / "run", *map(str, args)], env=ENV, text=True, capture_output=True)
+        if ok is not None and r.returncode not in ok:
+            raise RuntimeError(f"run {' '.join(map(str, args))}: {(r.stdout + r.stderr).strip()}")
+        self.code = r.returncode
+        return r.stdout.strip()
+
+    def exec(self, *command, user="0:0"):
+        r = subprocess.run(["docker", "exec", "-u", user, NAME, *command], text=True, capture_output=True)
+        if r.returncode:
+            raise RuntimeError(f"{' '.join(command)}: {(r.stdout + r.stderr).strip()}")
+        return r.stdout.strip()
+
+    def log(self):
+        f = HERE / ".work/runs" / NAME / "serial.log"
+        return f.read_bytes().replace(b"\r", b"").decode(errors="replace") if f.exists() else ""
+
+    def new(self, port="hub", *settings, monitor="1920x1080"):
+        self.run("new", port, monitor)
+        if settings:
+            self.run("set", *settings)
+
+    def on(self):
+        self.seen = 0
+        self.run("power", "on")
+
+    def say(self, good, text):
+        results.append(f"{'ok    ' if good else 'FAILED'} {self.case:9} {text}")
+        print(results[-1], flush=True)
+
+    def shot(self, what, least=12000):
+        self.shots += 1
+        file = PROOF / f"{self.case}-{self.shots:02}-{re.sub(r'[^a-z0-9.]+', '-', what.lower()).strip('-')[:40]}.png"
+        for tries in range(10):                                # the first page takes a moment on a busy computer. 5 s are more than that
+            self.run("shot", file)
+            if file.stat().st_size >= least: return            # a monitor of one color makes a file of 6 KB; the emptiest picture has 21
+            time.sleep(0.5)
+        self.say(False, f"the monitor is dark or empty for 5 s: {file.name}")
+
+    def look(self):                                            # a picture for each change on the monitor
+        if len(SAYS.findall(self.log())) > self.seen:
+            time.sleep(0.4)                                    # the log says it before it is painted
+            said = SAYS.findall(self.log())
+            self.seen = len(said)
+            words = said[-1][1].split(" | ")
+            self.shot(words[1] if words[1:] else words[0])
+            print(f"          {self.case:9} [{said[-1][0]}] {said[-1][1]}", flush=True)
+
+    def wait(self, pattern, seconds, after=0):                 # until the log has it more often than "after"; returns the time on the Pi's clock
+        end = time.monotonic() + seconds
+        while True:
+            self.look()
+            found = re.findall(r"\[ *([\d.]+)\] .*?(?:" + pattern + ")", self.log())
+            if len(found) > after:
+                return float(found[after])
+            if time.monotonic() > end:
+                raise RuntimeError(f"not in the log after {seconds} s: {pattern}")
+            time.sleep(0.1)
+
+    def rest(self, seconds):                                   # time goes by, and what changes gets its picture
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            self.look()
+            time.sleep(0.1)
+
+    def desktop(self):                                         # it has to come by itself, whatever goes on
+        at = self.wait("the desktop comes", 75)
+        self.rest(2)
+        self.shot("desktop")
+        return at
+
+    def memory(self):                                          # KB in use, every 30 s
+        return [int(n) for n in re.findall(r"memory: (\d+) KB", self.log())]
+
+    def monitor(self):
+        return (SAYS.findall(self.log()) or [("0", "")])[-1][1]
+
+    def address(self, address, seconds=90):                    # it stands on the monitor, with the Wi-Fi that it came from: now, and not some time ago
+        end = time.monotonic() + seconds
+        while True:
+            self.look()
+            t, said = (SAYS.findall(self.log()) or [("0", "")])[-1]
+            if said.startswith(USED[address]) and f"| {address}" in said:
+                return float(t)
+            if time.monotonic() > end:
+                raise RuntimeError(f"no address {address} on the monitor after {seconds} s, but: {said}")
+            time.sleep(0.1)
+
+    def says(self, words, seconds=90, after=0):                # the large line, and how it goes on saying it on the desktop
+        at = self.wait(rf"on the monitor: .*{re.escape(words)}", seconds, after)
+        self.say(True, f"the monitor says after {at:.1f} s: {[m for t, m in SAYS.findall(self.log()) if words in m][-1]}")
+        return at
+
+    def ping(self):
+        answer = " ".join(self.run("ping", 20).splitlines()[-2:])
+        self.say(" 0% packet loss" in answer, f"ping from the test computer: {answer}")
+
+    def whole(self):                                           # did it get through this without falling over?
+        bad = re.findall(r".*(?:panic|assertion|exception|crash).*", self.log(), re.I)
+        starts = len(re.findall(r"rpi-vnc-baremetal on a Raspberry Pi", self.log()))
+        self.say(not bad and starts == 1, f"one start, and no panic or assertion in the log{': ' + bad[0] if bad else '' if starts == 1 else f': {starts} starts'}")
+
+
+def joins(pi, port, address, options=None):                    # the straight way: power on, network, address, desktop
+    pi.new(port)
+    if options:
+        pi.exec("sh", "-c", f"printf '%s ' '{options}' | mcopy -o -i /pi/card.img@@4M - ::cmdline.txt", user=f"{os.getuid()}:{os.getgid()}")
+    pi.on()
+    at = pi.address(address)
+    pi.say(True, f"{USED[address]}: the address {address} is on the monitor {at:.1f} s after the start, on the Pi's clock")
+    at = pi.desktop()
+    pi.say(address in pi.monitor(), f"the desktop after {at:.1f} s, and there it still says: {pi.monitor()}")
+    pi.ping()
+
+
+def stick(pi): joins(pi, "hub", STICK)                         # in a hub, with keyboard and tablet: full speed
+def alone(pi): joins(pi, "alone", STICK)                       # at the only USB port of the board: high speed
+def board(pi): joins(pi, "none", BOARD)
+def full(pi): joins(pi, "alone", STICK, "socmaxtemp=78 usbspeed=full")
+
+
+def shown(pi, port, address):
+    pi.new(port, "desktop = no", *(["server = 10.0.2.2"] if address == CABLE else []), monitor="1280x720")   # it announces itself only behind the stick
+    pi.on()
+    pi.address(address)
+    at = pi.wait("PICTURE on the screen", 60)
+    pi.rest(2)
+    pi.shot("picture")
+    same = pi.run("check", ok=(0, 1))
+    pi.say(pi.code == 0, f"{USED[address]}: the test computer's screen after {at:.1f} s, pixel by pixel: {' '.join(same.split())}")
+
+
+def picture(pi): shown(pi, "hub", STICK)
+def own(pi): shown(pi, "none", BOARD)
+
+
+def password(pi):
+    pi.new("hub", "wifi_password = cold paws")
+    pi.on()
+    pi.says("Wrong password?")
+    at = pi.desktop()
+    pi.say("Wrong password?" in pi.monitor(), f"the desktop after {at:.1f} s: {pi.monitor()}")
+
+
+def nowhere(pi):                                               # no such network, and then somebody switches it on
+    pi.new("hub")
+    pi.on()
+    pi.run("stick", "up=off")
+    pi.says("Network not found")
+    pi.desktop()
+    pi.run("stick", "up=on")
+    pi.say(True, f"the network is switched on: joined by itself, address after {pi.address(STICK):.1f} s")
+
+
+def nodhcp(pi):
+    pi.new("hub")
+    pi.exec("pkill", "-STOP", "dnsmasq")
+    pi.on()
+    pi.says("No address from the network")
+    pi.desktop()
+    pi.exec("pkill", "-CONT", "dnsmasq")
+    pi.say(True, f"the router answers again: address after {pi.address(STICK):.1f} s")
+
+
+def since(log, words):                                      # what came after the last time that somebody said this
+    return log[log.rindex(words):]
+
+
+def pulled_out(pi, port):
+    pi.new(port)
+    pi.on()
+    pi.address(STICK)
+    pi.desktop()
+    for time_ in (0, 1):                                       # twice: what the first time left behind would show now
+        pi.run("stick", "out")
+        pi.says("The Wi-Fi stick is out", 30, time_)
+        pi.rest(4)
+        pi.shot("out")
+        pi.run("stick", "in")
+        at = pi.address(STICK)
+        pi.rest(6)                                             # it has to stay there
+        pi.say(STICK in pi.monitor(), f"plugged in again: address after {at:.1f} s, on the Pi's clock; 6 s later: {pi.monitor()}")
+        said = [m for _, m in SAYS.findall(since(pi.log(), "The Wi-Fi stick is out"))]
+        pi.say(sum(STICK in m for m in said) == 1, f"since then the monitor said the address {sum(STICK in m for m in said)} time(s): once is right, an old one before it is not")
+        pi.ping()
+
+
+def out(pi): pulled_out(pi, "hub")
+def pulled(pi): pulled_out(pi, "alone")
+
+
+def dead(pi):                                                  # without its program the stick does not start: the chip on the board takes over
+    pi.new("hub")
+    pi.exec("mdel", "-i", "/pi/card.img@@4M", "::firmware/rt2870.bin", user=f"{os.getuid()}:{os.getgid()}")
+    pi.on()
+    at = pi.address(BOARD)
+    pi.say("does not start: firmware/rt2870.bin" in pi.monitor(), f"after {at:.1f} s: {pi.monitor()}")
+    pi.desktop()
+    pi.rest(5)
+    pi.say("does not start: firmware/rt2870.bin" in pi.monitor(), "and the reason still stands there on the desktop")
+    pi.shot("reason")
+    pi.ping()
+
+
+def slow(pi):                                                  # it is not there when somebody looks for the first time. Some answer only at the second try
+    pi.new("none")
+    pi.on()
+    pi.wait("no stick yet", 30)
+    pi.run("stick", "in")
+    pi.say(True, f"it came after the first look, and is used all the same: address after {pi.address(STICK):.1f} s")
+    pi.desktop()
+    pi.ping()
+
+
+def late(pi):
+    pi.new("none")
+    pi.on()
+    pi.address(BOARD)
+    pi.desktop()
+    pi.run("stick", "in")
+    pi.says("start this Pi again", 30)
+    pi.rest(3)
+    pi.shot("late")
+    pi.ping()
+
+
+def stranger(pi):                                              # a USB device that nobody here knows: it may be a Wi-Fi stick of another kind
+    pi.new("stranger")
+    pi.on()
+    pi.address(BOARD)
+    pi.say("is not known here" in pi.monitor(), pi.monitor())
+    pi.desktop()
+
+
+def wrong(pi):                                                 # the same at the only USB port of the board
+    pi.new("wrong")
+    pi.on()
+    pi.address(BOARD)
+    pi.say("is not known here" in pi.monitor(), pi.monitor())
+    pi.desktop()
+
+
+def empty(pi):                                                 # vnc.txt as it is on the card that we give away
+    pi.new("hub", "wifi =", "wifi_password =", "wifi_country =")
+    pi.on()
+    pi.says("No Wi-Fi in vnc.txt", 30)
+    pi.desktop()
+
+
+def mistake(pi):                                               # a password of 4 letters: WPA2 has at least 8
+    pi.new("hub", "wifi_password = paws")
+    pi.on()
+    pi.says("Mistake in vnc.txt", 30)
+    pi.desktop()
+
+
+def weak(pi):                                                  # the network comes and goes, and never gives an address: neither good nor bad for long
+    pi.new("hub")
+    pi.exec("pkill", "-STOP", "dnsmasq")
+    pi.on()
+    up, end = True, time.monotonic() + 110
+    while "the desktop comes" not in pi.log() and time.monotonic() < end:
+        in_it = "Asking for an address" in pi.monitor() or "No address" in pi.monitor()
+        if up == in_it:                                        # as soon as we are in, it goes silent; as soon as we look for it, it is back
+            up = not up
+            pi.run("stick", f"up={'on' if up else 'off'}")
+        pi.rest(0.5)
+    at = pi.desktop()
+    pi.say(at < 63, f"the desktop comes after {at:.1f} s all the same, and says: {pi.monitor()}")
+
+
+def about(pi):                                                 # the window with the kitten is painted anew each second, and has to give back what it takes
+    pi.new("hub", monitor="1280x720")
+    pi.on()
+    pi.address(STICK)
+    pi.desktop()
+    for x, y in (20, 15), (60, 55):                            # the kitten at the top on the left, and the first line of its menu
+        pi.run("point", x, y)
+        pi.rest(1)
+        pi.run("click", "left")
+        pi.rest(2)
+    pi.shot("about")
+    first, end = len(pi.memory()), time.monotonic() + 100
+    while len(pi.memory()) < first + 2 and time.monotonic() < end:
+        pi.rest(1)
+    more = pi.memory()[-1] - pi.memory()[-2]
+    pi.say(len(pi.memory()) >= first + 2 and more < 1000, f"{pi.memory()[-1]} KB are used with the window \"About\" open, {more} KB more than 30 s before")
+
+
+NO_WIFI = "wifi =", "wifi_password =", "wifi_country ="
+
+
+def cable(pi):
+    pi.new("cable", *NO_WIFI)
+    pi.on()
+    at = pi.address(CABLE)
+    pi.say("No Wi-Fi" not in pi.log(), f"no Wi-Fi in vnc.txt, and none is asked for: the address {CABLE} after {at:.1f} s")
+    at = pi.desktop()
+    pi.say(CABLE in pi.monitor(), f"the desktop after {at:.1f} s, and there it still says: {pi.monitor()}")
+    pi.ping()
+
+
+def both(pi): joins(pi, "both", CABLE)
+def wire(pi): shown(pi, "cable", CABLE)
+
+
+def unwired(pi):
+    pi.new("both")
+    pi.on()
+    pi.address(CABLE)
+    pi.desktop()
+    for time_ in (0, 1):
+        for what, says in (("cable", "No network cable"), ("adapter", "The network adapter is out")):
+            pi.run(what, "out")
+            pi.says(says, 30, time_)
+            pi.rest(5)
+            pi.shot(f"{what} out")
+            pi.run(what, "in")
+            at = pi.address(CABLE)
+            pi.rest(6)
+            pi.say(CABLE in pi.monitor(), f"{what} in again: address after {at:.1f} s, on the Pi's clock; 6 s later: {pi.monitor()}")
+            pi.ping()
+
+
+def nocable(pi):
+    pi.new("both")
+    pi.on()
+    pi.run("cable", "out")
+    pi.say(True, f"an adapter without a cable: the Wi-Fi has the address after {pi.address(STICK):.1f} s")
+    pi.desktop()
+    pi.run("cable", "in")
+    pi.says("To use the network cable, start this Pi again", 30)
+    pi.ping()
+
+
+def plugged(pi):
+    pi.new("none", *NO_WIFI)
+    pi.on()
+    pi.says("No Wi-Fi in vnc.txt", 30)
+    pi.desktop()
+    pi.run("adapter", "in")
+    pi.say(True, f"the adapter came later: address after {pi.address(CABLE):.1f} s")
+    pi.ping()
+
+
+def filled(pi):                                                # frames that fill their last USB packet, of 64 or 512 bytes: an empty one has to follow
+    joins(pi, "cable", CABLE)
+    for size in (64, 128, 448, 512, 1024, 1472):               # of the whole frame: 14 Ethernet, 20 IP, 8 ICMP, and the rest
+        answer = pi.exec("ping", "-q", "-i", "0.1", "-W", "2", "-c", "10", "-s", str(size - 42), CABLE).strip().splitlines()[-2:]
+        pi.say(" 0% packet loss" in " ".join(answer), f"frames of {size} bytes: {' '.join(answer)}")
+
+
+def mac(pi):                                                   # the login of a Mac with a key of 4096 bits, as macOS has it in December 2026
+    pi.new("cable", "server = 10.0.2.2", "user = anna", "password = warm paws 2", "desktop = no", monitor="1280x720")
+    pi.run("server", "account", "anna", "warm paws 2", "4096")
+    pi.on()
+    pi.address(CABLE)
+    pi.say(True, f"a Mac's account, key of 4096 bits: the picture after {pi.wait('PICTURE on the screen', 60):.1f} s")
+    pi.rest(2)
+    pi.shot("picture")
+    said = (HERE / ".work/runs" / NAME / "account.log").read_text().strip().splitlines()[-1]
+    pi.say("let in: user 'anna'" in said, f"says the server: {said}")
+
+
+def wide(pi):                                                  # a Mac with several monitors: 12176x3840, seen on 28 December 2026
+    pi.new("cable", "server = 10.0.2.2", "desktop = no")
+    pi.run("server", "start", "12176x3840")
+    pi.on()
+    pi.address(CABLE)
+    pi.say(True, f"a screen of 12176x3840: the picture after {pi.wait('PICTURE on the screen', 180):.1f} s")
+    pi.rest(5)
+    pi.shot("picture")
+    pi.say(True, re.findall(r"memory: \d+ KB are used", pi.log())[-1])
+
+
+def display(pi):                                               # one monitor of several, and Ctrl+Alt+N to the next. Pixel by pixel
+    parts = ("1280x720+1280+720", "1280x720+0+0")
+    pi.new("both", "server = 10.0.2.2", "desktop = no", f"display = {', '.join(parts)}", monitor="1280x720")
+    pi.run("server", "start", "2560x1440")
+    pi.on()
+    pi.address(CABLE)
+    pi.wait("PICTURE on the screen", 60)
+    compare = """import sys
+from PIL import Image, ImageChops, ImageGrab
+w, h, x, y = map(int, sys.argv[1].replace("x", "+").split("+"))
+there = ImageGrab.grab(xdisplay=":0").convert("RGB").crop((x, y, x + w, y + h))
+if (w, h) != (1280, 720): there = there.resize((1280, 720), Image.BILINEAR)
+most = max(m for _, m in ImageChops.difference(there, Image.open("/pi/shown.png").convert("RGB")).getextrema())
+print("the same" if most <= (0 if w == 1280 else 2) else f"differs by up to {most} of 255")"""
+    for n, part in enumerate((*parts, "2560x1440+0+0", parts[0])):
+        if n:
+            pi.run("press", "ctrl-alt-n")
+        pi.rest(3)
+        pi.shot(part, 8000)                                    # a corner of the test picture is plainer than all of it
+        said = pi.exec("/usr/bin/python3", "-I", "-c", compare, part)
+        pi.say(said == "the same", f"{'Ctrl+Alt+N: ' if n else ''}{part} of 2560x1440: {said}")
+
+
+CASES = {f.__name__: f for f in (stick, alone, board, full, cable, both, wire, unwired, nocable, plugged, filled, mac, wide, display, picture, own, password, nowhere, nodhcp, out, pulled, dead, slow, late, stranger, wrong, empty, mistake, weak, about)}
+
+
+def main(names):
+    if any(n not in CASES for n in names):
+        sys.exit(f"{__doc__}\nThe cases: {' '.join(CASES)}")
+    PROOF.mkdir(parents=True, exist_ok=True)
+    for name in names or CASES:
+        for old in PROOF.glob(f"{name}[-.]*"):
+            old.unlink()
+        pi = Pi(name)
+        try:
+            CASES[name](pi)
+            pi.whole()
+        except RuntimeError as e:
+            pi.say(False, str(e))
+            try: pi.shot("failed")
+            except RuntimeError: pass
+        finally:
+            (PROOF / f"{name}.log").write_text(pi.log())
+            qemu = HERE / ".work/runs" / NAME / "qemu.log"
+            if qemu.exists(): shutil.copy(qemu, PROOF / f"{name}.qemu.log")
+            pi.run("rm", ok=None)
+    (PROOF / "results.txt").write_text("\n".join(results) + "\n")
+    print(f"{sum(r.startswith('ok') for r in results)} ok, {sum(r.startswith('FAILED') for r in results)} failed")
+    sys.exit(any(r.startswith("FAILED") for r in results))
+
+
+main(sys.argv[1:])

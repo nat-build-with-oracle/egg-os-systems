@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>จอของ Pi</title>
+<style>
+:root { color-scheme: dark; --ground: #0c0c0d; --panel: #161618; --line: #2a2a2e; --text: #ededef; --soft: #a9a9ae; --warm: #ffc400; --good: #4cc26b; --bad: #ff8a7a }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; background: var(--ground); color: var(--text); font: 17px/1.6 Anuphan, "IBM Plex Sans Thai", "Sukhumvit Set", system-ui, sans-serif }
+header { display: flex; align-items: center; gap: 12px; padding: 12px max(16px, env(safe-area-inset-left)); background: var(--panel); border-bottom: 1px solid var(--line) }
+h1 { margin: 0; font-size: 18px; font-weight: 600 }
+#state { display: flex; align-items: center; gap: 8px; color: var(--soft) }
+#state::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--soft) }
+#state[data-is="open"]::before { background: var(--good) } #state[data-is="gone"]::before { background: var(--bad) }
+#numbers { margin-left: auto; color: var(--soft); font: 14px/1.6 ui-monospace, Menlo, monospace; text-align: right }
+main { flex: 1; display: grid; grid-template-rows: auto auto 1fr; gap: 16px; width: 100%; max-width: 1280px; margin: 0 auto; padding: 16px max(16px, env(safe-area-inset-left)) 24px }
+video { width: 100%; aspect-ratio: 16 / 9; background: #000; border: 1px solid var(--line); border-radius: 8px; object-fit: contain }
+.row { display: flex; flex-wrap: wrap; gap: 12px }
+button { min-height: 44px; padding: 0 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font: inherit; cursor: pointer }
+button.main { background: var(--warm); border-color: var(--warm); color: #14130f; font-weight: 600 }
+button[aria-pressed="true"] { border-color: var(--warm); color: var(--warm) }
+button:disabled { opacity: .45; cursor: default } button:focus-visible, input:focus-visible { outline: 2px solid var(--warm); outline-offset: 2px }
+form { display: flex; gap: 12px } form[hidden] { display: none }
+#pi { color: var(--soft); font: 15px/1.7 ui-monospace, Menlo, monospace; margin: 0 } input { flex: 1; min-width: 0; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); color: var(--text); font: inherit }
+#words { margin: 0; padding: 12px 0; color: var(--soft); font: 15px/1.7 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere }
+</style>
+</head>
+<body>
+<header><h1>จอของ Pi</h1><div id="state" data-is="nothing">ยังไม่ได้ต่อ</div><div id="numbers"></div></header>
+<main>
+  <video id="screen" autoplay playsinline muted></video>
+  <div class="row">
+    <button id="look" class="main">ดูจอ</button>
+    <button id="hear" aria-pressed="false" disabled>ฟังเสียง</button>
+    <button id="speak" aria-pressed="false">พูดใส่ Pi</button>
+  </div>
+  <div>
+    <p id="pi"></p>
+    <form id="say" hidden><input id="what" placeholder="ส่งข้อความตรงถึง Pi" autocomplete="off" aria-label="ข้อความถึง Pi"><button disabled>ส่ง</button></form>
+    <p id="words" aria-live="polite"></p>
+  </div>
+</main>
+<script src="pi.js"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id), words = [];
+let pi = null, microphone = null;
+
+function tell(is, text) { $('state').dataset.is = is; $('state').textContent = text; }
+function write(text) { words.push(text.length > 300 ? text.slice(0, 300) + '…' : text); $('words').textContent = words.slice(-8).join('\n'); }
+
+async function ask(offer) {
+  const said = await fetch('rtc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(offer) });
+  if (!said.ok) throw new Error(`HTTP ${said.status}`);
+  return said.json();
+}
+
+// Once a second the Pi says over the data channel how it goes
+function how(s) {
+  const up = s.up < 3600 ? `${Math.floor(s.up / 60)} นาที` : `${Math.floor(s.up / 3600)} ชั่วโมง`;
+  $('pi').textContent = `Pi: จอ ${Math.round(s.fps)} fps · ${s.degrees}°C · บีบภาพ ${s.encode_ms} ms สูงสุด ${s.encode_most_ms} · เปิดมา ${up}${s.hears ? '' : ' · ปิดเสียงอยู่'}${s.speaks ? ' · ฟังจากเบราว์เซอร์นี้ ไมค์ของ Pi พักอยู่' : ''}`;
+}
+
+function leave(why) {
+  if (pi) pi.connection.close();
+  if (microphone) microphone.stop();
+  pi = microphone = null;
+  $('screen').srcObject = null; $('look').textContent = 'ดูจอ'; $('look').classList.add('main'); $('hear').disabled = $('say').lastElementChild.disabled = true; $('numbers').textContent = $('pi').textContent = '';
+  $('speak').setAttribute('aria-pressed', 'false');
+  tell(why ? 'gone' : 'nothing', why || 'ยังไม่ได้ต่อ');
+}
+
+async function join() {
+  tell('waits', 'กำลังหา Pi');
+  try {
+    pi = await meet(ask, { picture: true, sound: true, microphone });
+  } catch (e) { return leave(`ต่อไม่ได้: ${e.message}`); }
+  const me = pi;
+  $('screen').srcObject = pi.stream; $('look').textContent = 'หยุดดู'; $('look').classList.remove('main'); $('hear').disabled = false;
+  pi.channel.addEventListener('open', () => { tell('open', 'ต่อตรงกับ Pi'); if (microphone) pi.channel.send('speak'); $('say').lastElementChild.disabled = false; });
+  pi.channel.addEventListener('message', e => {
+    if (typeof e.data === 'string' && e.data.startsWith('{')) return how(JSON.parse(e.data));
+    write(typeof e.data === 'string' ? `Pi  ${e.data}` : `Pi  ${e.data.byteLength} bytes`);
+  });
+  pi.channel.addEventListener('close', () => pi === me && leave('Pi วางสายแล้ว'));
+  pi.connection.addEventListener('connectionstatechange', () => pi === me && ['failed', 'closed'].includes(me.connection.connectionState) && leave('ขาดการติดต่อกับ Pi'));
+}
+
+$('look').onclick = () => pi ? leave() : join();
+$('hear').onclick = () => { const on = $('screen').muted; $('screen').muted = !on; $('hear').setAttribute('aria-pressed', on); };
+$('speak').onclick = async () => {
+  if (microphone) {                                            // off: the Pi listens to its own microphones again
+    microphone.enabled = !microphone.enabled;
+    if (pi && pi.channel.readyState === 'open') pi.channel.send(microphone.enabled ? 'speak' : 'quiet');
+    return $('speak').setAttribute('aria-pressed', microphone.enabled);
+  }
+  try { microphone = (await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })).getAudioTracks()[0]; }
+  catch (e) { return write(`ใช้ไมค์ไม่ได้: ${e.message}`); }
+  $('speak').setAttribute('aria-pressed', 'true');
+  const track = microphone; microphone = null; if (pi) leave(); microphone = track; $('speak').setAttribute('aria-pressed', 'true'); join();
+};
+const asks = new URLSearchParams(location.search);
+if (asks.has('say')) $('say').hidden = false;                  // for ./try: the Pi itself does not do anything with that yet
+if (asks.has('look')) join();                                  // a link that shows the monitor at once, without a press
+if (!window.isSecureContext) $('speak').disabled = true, $('speak').title = 'เบราว์เซอร์ให้ใช้ไมค์เฉพาะหน้า https';
+$('say').onsubmit = e => { e.preventDefault(); const text = $('what').value.trim(); if (!text || !pi) return; pi.channel.send(text); write(`คุณ ${text}`); $('what').value = ''; };
+
+let before = null;
+setInterval(async () => {                                      // how good it is, from the browser's own numbers
+  if (!pi) return before = null;
+  let v, pair;
+  (await pi.connection.getStats()).forEach(s => { if (s.type === 'inbound-rtp' && s.kind === 'video') v = s; if (s.type === 'candidate-pair' && s.nominated) pair = s; });
+  if (!v) return;
+  const s = before && (v.timestamp - before.timestamp) / 1000;
+  $('numbers').textContent = [v.frameWidth ? `${v.frameWidth}×${v.frameHeight}` : '', s ? `${Math.round((v.framesDecoded - before.framesDecoded) / s)} fps` : '',
+    s ? `${Math.round((v.bytesReceived - before.bytesReceived) * 8 / s / 1000)} kbit/s` : '', pair && pair.currentRoundTripTime !== undefined ? `${Math.round(pair.currentRoundTripTime * 1000)} ms` : ''].filter(Boolean).join(' · ');
+  before = v;
+}, 1000);
+</script>
+</body>
+</html>

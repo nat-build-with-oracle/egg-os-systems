@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# "run" of Cat Lab OS for this card: ./run help. RPI_VNC_NAME=other RPI_VNC_VIEW=6660 ./run ... is another Pi beside the first one
+here=$(cd "$(dirname "$0")" && pwd)
+[ -e "$here/.work/tree/run" ] || { echo "first: ./build" >&2; exit 1; }
+RPI_VNC_WORK=$here/.work RPI_VNC_VIEW=${RPI_VNC_VIEW:-6640} exec "$here/.work/tree/run" "$@"

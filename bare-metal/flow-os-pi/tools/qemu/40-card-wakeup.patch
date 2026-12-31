@@ -1,0 +1,51 @@
+A card access of the guest must not let QEMU's main thread oversleep.
+
+The SD card reads and writes its file while the thread of a CPU waits (blk_pread, blk_pwrite). That thread then runs the event loop of the
+main thread itself, and takes the notification that a timer is due earlier than before. The main thread sleeps on, up to 3 seconds (until the
+display's next idle refresh), and no timer fires: a USB microphone stops while the guest records to its card.
+Seen: 6 of 12 recordings of 6 seconds stopped without this, 0 of 12 with it.
+
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -46,6 +46,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/qdev-properties-system.h"
+ #include "qemu/error-report.h"
++#include "qemu/main-loop.h"
+ #include "qemu/timer.h"
+ #include "qemu/log.h"
+ #include "qemu/guest-random.h"
+@@ -1129,6 +1130,17 @@
+     },
+ };
+ 
++/*
++ * A CPU's thread waits here for the disk, and while it waits it runs the event
++ * loop of the main thread. So it may take the notification that the next timer
++ * is due earlier than before, and the main thread sleeps on: up to 3 seconds,
++ * in which no timer fires. This makes it look again.
++ */
++static void sd_blk_done(void)
++{
++    qemu_notify_event();
++}
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
+@@ -1136,6 +1148,7 @@
+     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
++    sd_blk_done();
+ }
+ 
+ static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+@@ -1145,6 +1158,7 @@
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }
++    sd_blk_done();
+ }
+ 
+ static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,

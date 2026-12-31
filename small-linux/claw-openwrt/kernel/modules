@@ -1,0 +1,6 @@
+vc4 i2c-bcm2835 i2c-dev
+snd-soc-bcm2835-i2s snd-soc-spdif-rx snd-soc-spdif-tx snd-soc-simple-card snd-soc-hdmi-codec
+raspberrypi-hwmon usbhid hid-generic evdev
+ax88179_178a r8152 cdc_ether cdc_ncm rndis_host asix
+rt2800usb brcmfmac brcmfmac-wcc
+vfat nls_cp437 nls_iso8859-1 nls_utf8

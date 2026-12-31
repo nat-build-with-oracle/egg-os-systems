@@ -1,0 +1,3 @@
+::sysinit:/etc/rc
+::respawn:/usr/bin/browser-pi
+::askfirst:-/bin/sh

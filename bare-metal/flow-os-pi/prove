@@ -1,0 +1,1294 @@
+#!/usr/bin/env python3
+"""Tries everything on new SD cards, in emulated Pis of its own, and writes what happened to .work/proof/ (Raspberry Pi 4) and .work/proof-3a+/ (3 A+).
+
+  ./prove                            all parts on the one, then on the other: first "start" with one Pi alone, then the others, three Pis side by
+                                     side (PROVE_SIDE=2: two)
+  ./prove [--board 4|3a+] PART ...   only these: start sound record usb mics hat speech cable air strangers ssh password keys card
+                                     crash steady help turns bench lan stick update
+
+PROVE_NAME=rpi-flow-other: the containers get names that begin with this and not with rpi-flow-prove.
+
+lan, stick and update are test/lan-pi.py, stick-pi.py and update-pi.py, which can also be started alone; what else they say is in lan.txt and so on,
+beside results.txt.
+
+It ends with 0 only if every line of both results.txt says ok. The parts up to steady take about 20 minutes for each board, and a few hundred MB of memory.
+Those after it took 26 minutes on a 3 A+ with two Pis side by side, on a computer with three times as much to do as it has cores.
+"""
+import concurrent.futures, importlib.machinery, importlib.util, json, math, os, pathlib, random, re, shutil, socket, statistics, struct, subprocess, sys, threading, time
+import traceback, wave
+
+LAB = pathlib.Path(__file__).resolve().parent
+PARTS = "start sound record usb mics hat speech cable air strangers ssh password keys card crash steady help turns bench lan stick update".split()
+CABLE, AIR = "10.0.2.15", "10.0.3.15"                          # a 3 A+ has no socket for a cable
+failed = 0
+
+
+def load(file="run"):                                          # ./run, with the name and the port from the environment
+    loader = importlib.machinery.SourceFileLoader(pathlib.Path(file).stem, str(LAB / file))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+def check(good, text):
+    global failed
+    failed += not good
+    print(f"{'ok    ' if good else 'FAILED'} {part:8} {text}", flush=True)
+    if not good and (pi.RUN / "serial.log").exists():         # the next "power on" begins a new one
+        shutil.copy(pi.RUN / "serial.log", PROOF / f"{part}-failed-{failed}.log")
+    return good
+
+
+def within(seconds, found):                                    # what found() says as soon as it says something, and after how long
+    start = time.time()
+    while not (r := found()) and time.time() - start < seconds:
+        time.sleep(0.1)
+    return r, round(time.time() - start, 1)
+
+
+def soon(true):                                                # what takes a Pi some milliseconds can take a busy computer a second
+    return bool(within(10, true)[0])
+
+
+def web(address, path="/state", *options):
+    return pi.inside("curl", "-s", "-m", "5", *options, f"http://{address}{path}", check=False).stdout
+
+
+JOIN = 180                                                    # seconds until Wi-Fi has an address: 6 to 10, but 40 to 60 when the computer has little time for this Pi
+
+
+def networks(): return (("cable", "tap0", CABLE), ("air", "tap1", AIR))[pi.BOARD != "4":]
+
+
+def seen(address=None):                                        # the state, without the shell: that may be busy
+    try:
+        return json.loads(web(address or networks()[0][2]))
+    except ValueError:
+        return {}
+
+
+def frames(): return pi.state()["screen"]["frames"]
+
+
+def speed(seconds):                                            # pictures a second
+    n, t = frames(), time.time()
+    time.sleep(seconds)
+    return (frames() - n) / (time.time() - t)
+
+
+# Pictures come in steps: a monitor with 60 Hz shows each for one, two, three, four turns or more, that is 60, 30, 20, 15 or 12 a second. A limit has to lie
+# between two steps. On one of them a single picture more or less would decide. And a computer with more to do than it has cores gives the Pi less
+def fast_enough(fps, enough=14):
+    busy = os.getloadavg()[0] / os.cpu_count()
+    return fps >= enough / max(1, busy), f" (this computer has {busy:.1f} times as much to do as cores)" if busy > 1 else ""
+
+
+def shot(name):
+    pi.picture(f"{name}.png")
+    shutil.copy(pi.RUN / f"{name}.png", PROOF / f"{part}-{name}.png")
+
+
+def like_the_original(look, *how):                              # every pixel of the running system against the formula of the app's shader
+    pi.picture(f"{look}.ppm")
+    r = pi.inside("/pi/flow", "shot", f"/pi/{look}.ppm", *how, check=False)
+    check(not r.returncode, f"{look}: {r.stdout.strip().removeprefix('ok').strip()}")
+
+
+def compare(a, b): return json.loads(pi.inside("python3", "-I", "/lab/tools/compare.py", f"/pi/{a}.png", f"/pi/{b}.png").stdout)
+
+
+def wave_of(hz, seconds, loud=0.5):
+    return b"".join(struct.pack("<hh", v, v) for v in (round(32767 * loud * math.sin(2 * math.pi * hz * i / 48000)) for i in range(int(48000 * seconds))))
+
+
+class during:                                                  # with during(f): f() runs beside the rest
+    def __init__(self, f, *args):
+        self.result = None
+        def go():
+            try:
+                self.result = f(*args)
+            except BaseException as e:
+                self.result = e
+        self.thread = threading.Thread(target=go, daemon=True)
+    def __enter__(self): self.thread.start(); return self
+    def __exit__(self, *_): self.thread.join()
+
+
+def on(*options):
+    """A new Pi, until the orb moves and everything that is plugged in has been found."""
+    pi.new(*options)
+    pi.power_on()
+    ready()
+
+
+def ready():
+    start = time.time()
+    pi.wait_for(lambda: pi.PROMPT in pi.serial(), 60, "shell")
+    pi.wait_for(lambda: (s := pi.state())["screen"]["frames"] and s["mic"]["there"] and len(s["usb"]) >= 3, 60, "microphone")
+    return time.time() - start
+
+
+def model():                                                   # what the card has of it
+    return [name for name in ("ears.bin", "words.bin") if not pi.inside("mdir", "-b", "-i", "/pi/card.img@@4M", f"::{name}", check=False).returncode]
+
+
+def loaded(files): return all(f"speech: {name}, " in pi.serial() for name in files)
+
+
+def settled():                                                 # the model is in the memory. The emulator reads only 0.3 to 1.3 MB of a card in a second
+    files = model()
+    pi.wait_for(lambda: loaded(files), 600, "model")
+
+
+# ---- the parts
+
+def start():
+    pi.new()
+    began = time.time()
+    pi.power_on()
+    pi.wait_for(lambda: pi.PROMPT in pi.serial(), 60, "shell")
+    s = pi.wait_for(lambda: (s := pi.state())["screen"]["frames"] and s, 60, "picture")
+    check(True, f"the first picture {time.time() - began:.1f} s after power on, {s['up']} s after the start of our program")
+    s = pi.wait_for(lambda: (s := pi.state())["wifi"]["address"] and s["mic"]["there"] and (s["ethernet"]["address"] or pi.BOARD != "4") and s, JOIN,
+                    "networks and microphone")
+    cable = f"Ethernet {s['ethernet']['address']}, " if pi.BOARD == "4" else ""
+    check(s["ethernet"]["there"] == (pi.BOARD == "4"), f"{s['board']}, {s['memory_mb']['all']} MB of memory: {cable}Wi-Fi {s['wifi']['address']} and the "
+                                                       f"{s['mic']['name']} at work {s['up']} s after the start")
+    time.sleep(8)                                              # until it has found out how fine it can draw
+    fps, s = speed(10), pi.state()
+    good, why = fast_enough(fps)
+    check(good, f"{fps:.1f} pictures a second in QEMU, {s['screen']['width']}x{s['screen']['height']}, {s['screen']['ms']} ms each, "
+                f"soft parts for {s['screen']['cell']}x{s['screen']['cell']} pixels{why}")
+    pi.inside("gcc", "-std=gnu11", "-O2", "-o", "/pi/flow", "/lab/test/flow.c", "/lab/src/core/flow.c", "-lm")
+    shot("porthole")
+    like_the_original("porthole")
+    pi.ask("look voice")
+    time.sleep(3)                                              # after 2 s of silence the voice box rests
+    shot("voice")
+    like_the_original("voice", "box")
+    c = compare("porthole", "voice")
+    check(c["gold"][0] > 1000 and c["differ"] > 0.1, f"two looks: {c['gold'][0]} golden pixels in the porthole, {c['differ']:.0%} of the picture is another one in the voice box")
+    pi.ask("look porthole")
+    began = time.time()
+    with pi.connect("serial.sock") as port:
+        port.sendall(b"reboot\n")
+        r, _ = within(60, lambda: pi.serial().count("started on") == 2)
+    took = time.time() - began
+    check(bool(r) and ready() < 60 and pi.state()["up"] < 60, f"it starts again by itself, {took:.1f} s after \"reboot\"")
+    pi.power_off()
+    pi.power_on()
+    check(ready() < 60, "and after somebody pulled the plug")
+
+
+def heard(hz, meanwhile=lambda: None):                         # what the picture knows of the sound while a tone is played
+    with during(pi.play, wave_of(hz, 5)):
+        time.sleep(0.8)
+        n = frames()
+        within(3.4, lambda: frames() >= n + 40)                # the strongest tone moves slowly, 18% with each picture
+        meanwhile()
+        # a busy computer plays it with holes: the middle one of five looks counts
+        return sorted((pi.state()["sound"] for _ in range(5)), key=lambda s: s["peak_hz"])[2]
+
+
+def sound():
+    on()
+    time.sleep(3)
+    s = pi.state()["sound"]
+    check(s["level"] < 0.01 and not s["speaking"], f"silence: level {s['level']}")
+    shot("silence")
+    for hz in (110, 440, 1000, 3000, 8000):
+        s = heard(hz, lambda: hz == 440 and shot("tone"))
+        check(abs(s["peak_hz"] - hz) < 24, f"a tone of {hz} Hz: the strongest one is {s['peak_hz']} Hz (it looks in steps of 46.9), level {s['level']}")
+    c = compare("silence", "tone")
+    check(c["differ"] > 0.02 and c["bright"][1] > c["bright"][0], f"the picture answers: {c['differ']:.0%} of it changes, brightness {c['bright'][0]} -> {c['bright'][1]}")
+    levels = []
+    for loud in (0.01, 0.05, 0.25):
+        with during(pi.play, wave_of(440, 2.5, loud)):
+            time.sleep(1.8)
+            levels.append(pi.state()["sound"]["level"])
+    check(levels == sorted(levels) and levels[0] < levels[2], f"louder is more: levels {levels}")
+    pi.ask("gain 12")
+    with during(pi.play, wave_of(440, 2.5, 0.01)):
+        time.sleep(1.8)
+        more = pi.state()["sound"]["level"]
+    check(more > levels[0], f"gain 12 dB: {levels[0]} -> {more}")
+    r, took = within(5, lambda: pi.state()["sound"]["level"] < 0.02)
+    check(bool(r), f"silent again {took} s after the last tone")
+
+
+def noise(seconds, seed=1):                                    # left and right are different, and no part of it comes twice
+    return random.Random(seed).randbytes(48000 * 4 * seconds)
+
+
+def recording(name):
+    os.chdir(pi.RUN)
+    pi.get(name, str(PROOF / name))
+    with wave.open(str(PROOF / name)) as w:
+        kind = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+        try:
+            return kind, w.readframes(w.getnframes())
+        except EOFError:
+            return kind, b""
+
+
+def record():
+    on()
+    sent, mic = noise(4), {"path": "/machine/peripheral/mic"}
+    # As if the microphone's clock were 0.1 % faster than the Pi's: 48 times in a second it sends 49 samples at once, as many as it may
+    pi.qmp("qom-set", **mic, property="drift", value=1000)
+    too_long = pi.qmp("qom-get", **mic, property="cut")
+    with during(pi.ask, "record 6 noise.wav", 30) as r:
+        time.sleep(1)
+        pi.play(sent)
+    kind, got = recording("noise.wav")
+    at = got.find(sent[:4000])
+    check("6.0 seconds" in str(r.result), str(r.result).strip())
+    check(kind == (2, 2, 48000) and len(got) == 6 * 48000 * 4, f"the file: {kind[0]} channels, {kind[1] * 8} bits, {kind[2]} Hz, {len(got) // 4} samples")
+    check(at >= 0 and at % 4 == 0 and got[at:at + len(sent)] == sent, f"all {len(sent) // 4} samples that the microphone heard are in it, bit for bit, in one piece")
+    check(not any(got[:max(at, 0)]) and not any(got[at + len(sent):]), "and around them silence")
+    too_long = pi.qmp("qom-get", **mic, property="cut") - too_long
+    check(not too_long, f"the Pi had room for every packet: a real microphone would have lost {too_long}")
+    with during(pi.play, noise(8, 2)):
+        with pi.connect("serial.sock") as port:
+            port.sendall(b"record 60 cut.wav\n")
+            time.sleep(6)
+        pi.power_off()
+    kind, got = recording("cut.wav")
+    body = got.lstrip(b"\0")
+    check(len(body) > 3 * 48000 * 4 and body in noise(8, 2), f"somebody pulls the plug after 6 s: {len(got) / 192000:.1f} s of the recording are there, all of it right")
+    pi.power_on()
+    ready()
+    check("exists already" in pi.ask("record 2 noise.wav"), "it writes over no recording")
+
+
+def usb():
+    on()
+    for what, there in (("mic", lambda s: s["mic"]["there"]), ("keyboard", lambda s: any("keyboard" in u for u in s["usb"])),
+                        ("tablet", lambda s: any("points at a place" in u for u in s["usb"]))):
+        pi.qmp("device_del", id=what)
+        gone = within(10, lambda: not there(pi.state()))
+        plug(what)
+        back = within(20, lambda: there(pi.state()))
+        check(bool(gone[0] and back[0]), f"{what}: gone after {gone[1]} s, there again {back[1]} s after it was plugged in")
+    plug("mouse")
+    check(bool(within(10, lambda: any("(mouse)" in u for u in pi.state()["usb"]))[0]), "a mouse beside the tablet")
+    s = heard(1000)
+    check(abs(s["peak_hz"] - 1000) < 24, f"the microphone hears again: {s['peak_hz']} Hz")
+    with during(pi.ask, "record 20 short.wav", 40) as r:
+        time.sleep(3)
+        pi.qmp("device_del", id="mic")
+    check("then it stopped" in str(r.result), f"unplugged in the middle of a recording: {str(r.result).strip()}")
+    plug("mic")
+    within(20, lambda: pi.state()["mic"]["there"])
+    for what in ("mic", "keyboard", "tablet"):                 # a loose plug: the system sees that something changed, but never that it was gone
+        swap(what)
+        time.sleep(3)
+        check(works(what), f"{what}: pulled out and put back at once, and it still works")
+    usb_controller = {"path": {"4": "/machine/peripheral/xhci/xhci-core", "3a+": "/machine/soc/peripherals/dwc2"}[pi.BOARD], "property": "glitch"}
+    for what in ("keyboard", "tablet"):                        # as with a bad cable
+        pi.qmp("qom-set", value=3, **usb_controller)
+        for i in range(20):                                    # two quick moves may come as one answer
+            pi.press(["shift"]) if what == "keyboard" else pi.point(0.2 + i % 5 / 10, 0.3)
+            time.sleep(0.2)
+            if not (left := pi.qmp("qom-get", **usb_controller)):
+                break
+        check(not left and works(what), f"{what}: three of its answers get lost, and it still works")
+    pi.qmp("device_del", id="mouse")
+    bus = pi.BOARDS[pi.BOARD]["usb"]
+    for ms in range(0, 1500, 250):                             # pulled out while the system is still finding out what is on it
+        pi.qmp("device_add", driver="usb-hub", id="hub2", bus=bus, port="1.3")
+        pi.qmp("device_add", driver="usb-mouse", id="mouse2", bus=bus, port="1.3.1")
+        time.sleep(ms / 1000)
+        pi.qmp("device_del", id="mouse2")
+        pi.qmp("device_del", id="hub2")
+    r = within(20, lambda: seen().get("mic", {}).get("there"))
+    check(bool(r[0]) and works("mic"), "a second hub, pulled out six times at different moments, with a mouse on it: nothing else notices")
+    settled()
+    before = free()
+    for _ in range(90):                                        # each time 3 requests are under way, and the driver has 256 of them
+        pi.qmp("device_del", id="mic")                         # asked in the shell: each question to the page takes a little memory for a minute
+        within(10, lambda: not pi.state()["mic"]["there"])
+        plug("mic")
+        within(10, lambda: pi.state()["mic"]["there"])
+        time.sleep(random.random() / 5)
+    after = free()
+    check(works("mic") and before - after <= 1, f"90 times out and in: it still works, {before:.2f} -> {after:.2f} MB of memory free")
+    pi.qmp("device_del", id="hub")                             # with all that hangs on it. A 3 A+ has one socket: the microphone may sit in it alone
+    r = within(10, lambda: not pi.state()["usb"])
+    check(bool(r[0]), f"the hub goes with everything on it: noticed after {r[1]} s")
+    for _ in range(3):
+        plug("mic", port="1")
+        r = within(20, lambda: pi.state()["mic"]["there"])
+        good = r[0] and works("mic")
+        if not good:
+            break
+        pi.qmp("device_del", id="mic")
+        within(10, lambda: not pi.state()["mic"]["there"])
+    plug("mic", port="1")
+    within(20, lambda: pi.state()["mic"]["there"])
+    sent = noise(3)
+    with during(pi.ask, "record 5 alone.wav", 30):
+        time.sleep(1)
+        pi.play(sent)
+    check(bool(good) and sent in recording("alone.wav")[1], "the microphone straight in the socket of the Pi, without a hub: three times out and in, then 3 s bit for bit")
+
+
+def plug(what, **more): pi.plug(what, **more)
+
+
+def mics():                                                    # others than the Go Mic: one channel, or not all of its rates
+    on()
+
+    def another(channels, rates):
+        pi.qmp("device_del", id="mic")
+        within(10, lambda: not pi.state()["mic"]["there"])
+        plug("mic", channels=channels, rates=rates)
+
+    for channels, rates, rate in ((1, "", 48000), (1, "16000", 16000), (2, "22050:44100", 44100)):
+        another(channels, rates)
+        m = within(20, lambda: (m := pi.state()["mic"])["there"] and m)[0] or {}
+        sent, name = noise(3)[:3 * rate * 2 * channels], f"{channels}-{rate}.wav"
+        with during(pi.ask, f"record 5 {name}", 30):
+            time.sleep(1)
+            pi.play(sent)
+        kind, got = recording(name)
+        if channels == 1:                                      # the file has two all the same
+            sent = b"".join(sent[i:i + 2] * 2 for i in range(0, len(sent), 2))
+        check((m.get("channels"), m.get("rate")) == (channels, rate) and kind == (2, 2, rate) and sent in got,
+              f"a microphone with {channels} channel{'s' * (channels > 1)} and {rate} Hz: {3 * rate} samples, bit for bit")
+    another(2, "8000:11025")
+    r = within(20, lambda: "it does not start" in pi.serial())
+    check(bool(r[0]) and not pi.state()["mic"]["there"], "one that is too slow for us, 11025 Hz at most: the log says so")
+    another(2, "")
+    check(bool(within(20, lambda: pi.state()["mic"]["there"])[0]) and works("mic"), "and after all of them the Go Mic")
+
+
+def hat():                                                     # the ReSpeaker 2-Mics HAT on the pins, both versions
+    spec = importlib.util.spec_from_file_location("hat_test", LAB / "test/hat.py")
+    test = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(test)
+    test.both(sys.modules[__name__])
+
+
+MOON = "พื้นผิวของดวงจันทร์ประกอบด้วยหินและฝุ่น พื้นผิวชั้นนอกของดวงจันทร์เรียกว่าเปลือก"          # what test/moon.wav says: it is about the moon
+SAME = """import numpy, sys, wave
+a, b = (numpy.frombuffer(wave.open(f).readframes(1 << 30), "<i2").astype(float) for f in sys.argv[1:])
+n = 1 << (len(a) + len(b)).bit_length()
+print((numpy.fft.irfft(numpy.fft.rfft(a, n) * numpy.fft.rfft(b, n).conj()) / (a @ a * (b @ b)) ** 0.5).max())"""
+
+
+def wrong_letters(right, got):                                 # 0: all are right. Blanks do not count
+    right, got = right.replace(" ", ""), got.replace(" ", "")
+    row = list(range(len(got) + 1))
+    for i, a in enumerate(right, 1):
+        before, row[0] = row[0], i
+        for j, b in enumerate(got, 1):
+            before, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, before + (a != b))
+    return row[-1] / len(right)
+
+
+def speech():                                                  # test/speech-server.py is the computer that writes down what it gets
+    room = pi.BOARDS[pi.BOARD]["room"]
+    def server(path, *more): return pi.inside("curl", "-s", "-m", "5", *more, f"http://{room}:6417{path}").stdout
+    def plan(*ways): server("/plan", "-X", "PUT", "-d", " ".join(ways))
+    def writers(): return {w["name"]: w for w in pi.state()["speech"]["by"]}
+    def everybody(n): return within(90, lambda: all(w["written"] + w["failed"] + w["lost"] >= n and not w["busy"] for w in writers().values()))[1]
+    TEXT, GOLD = b"\xf4\xec\xd8", b"\xff\xd2\x57"             # golden: where one text differs from the others
+    def letters(*colours):                                     # so many pixels have the colour of a text
+        pi.picture("letters.ppm")
+        picture = (pi.RUN / "letters.ppm").read_bytes()
+        n = sum(picture.count(c) for c in colours or (TEXT, GOLD))
+        return n if n > 99 else 0                              # a few may be in the orb
+
+    def card(*settings, own=True):                             # a new Pi. Its card has the sentence, and perhaps a model
+        pi.rm()
+        pi.new()
+        shutil.copy(LAB / "test/moon.wav", pi.RUN)
+        pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/moon.wav", "::moon.wav")
+        if "ears.bin" in model() and not own:
+            pi.inside("mdel", "-i", "/pi/card.img@@4M", "::ears.bin")
+        pi.settings(*settings)
+        pi.inside("python3", "-B", "/lab/test/speech-server.py", f"{room}:6417", detach=True)
+        pi.power_on()
+        ready()
+        return model()
+
+    def since(n): return "".join(s for s in re.split(r"(?m)^(?=\d+: )", pi.ask("said")) if (k := re.match(r"\d+", s)) and int(k[0]) > n)
+
+    with wave.open(str(LAB / "test/moon.wav")) as w:
+        moon = struct.unpack(f"<{w.getnframes()}h", w.readframes(w.getnframes()))
+    aloud = b"".join(struct.pack("<hh", v, v) for a, b in zip(moon, moon[1:]) for v in (a, (2 * a + b) // 3, (a + 2 * b) // 3)) + bytes(48000 * 4)
+
+    key = "not-a-real-key-4711"                                # some servers want one in their address
+    files = card(f"send_to = test http://{room}:6417/v1/audio/transcriptions?key={key}")
+    r = within(30, lambda: pi.state()["speech"]["on"])
+    names = list(writers())
+    check(bool(r[0]) and names == ["Pi"] * bool(files) + ["test"], f"ready {pi.state()['up']} s after the start. Who writes down what is said: {', '.join(names)}")
+    if files:
+        pi.play(aloud)
+        r = within(60, lambda: writers()["test"]["written"])
+        early = not loaded(files)
+        settled()
+        check(bool(r[0]), f"the server writes {writers()['test']['ms'] / 1000} s after the last word{', and the Pi still reads its own model from the card' * early}. "
+                                          f"That is there {pi.state()['up']:.0f} s after the start")
+        within(200, lambda: not any(w["busy"] for w in writers().values()) and not letters())
+    before, n, t, old = letters(), frames(), time.time(), pi.state()["speech"]["phrases"]
+    pi.play(aloud)
+    within(10, lambda: pi.state()["speech"]["phrases"] > old)
+    everybody(pi.state()["speech"]["phrases"])
+    fps = (frames() - n) / (time.time() - t)
+    if files:
+        within(10, lambda: letters(GOLD))                      # the page with both texts: they have nothing in common
+    complete, seen_on_screen = time.time(), letters()
+    shot("said")
+    said, got = since(old), json.loads(server("/got"))
+    most = max(got, key=lambda g: g["sound"]["seconds"]) if got else None             # a short noise may be a phrase of its own
+    pi.inside("curl", "-s", "-o", "/pi/got.wav", f"http://{room}:6417/got/{most['n'] if most else 0}.wav")
+    like = float(pi.inside("python3", "-c", SAME, "/pi/moon.wav", "/pi/got.wav").stdout)
+    check(bool(most) and not any(g["wrong"] or g["model"] != "test" for g in got) and like > 0.95,
+          f"a sentence of {len(moon) / 16000:.1f} s: the computer in the network gets {most and most['sound']['seconds']} s of it, {like:.1%} the same sound")
+    check("สวัสดีค่ะ น้ำแข็งก้อนนี้เย็นมาก -24 °C จริงๆ นะ" in said, f"its text is in the shell {writers()['test']['ms'] / 1000} s after the last word")
+    if files:
+        own = re.findall(r"(?m)^  Pi +([\d.]+) s  (.*)$", said)
+        text, off = " ".join(t for _, t in own).strip(), wrong_letters(MOON, "".join(t for _, t in own))
+        check(off < 0.15, f"the Pi has written it down by itself in {' and '.join(s for s, _ in own)} s, {off:.1%} of the letters are wrong: {text}")
+        check(fast_enough(fps, 7)[0], f"{fps:.1f} pictures a second meanwhile")
+    else:
+        print(f"--     {part:8} not tried: what the Pi writes by itself. There is no model, .work/ears.bin; tools/ears/README.md says how to make one", flush=True)
+    check(not before and seen_on_screen > 500, f"on the screen {before} pixels had the colour of a text, now {seen_on_screen}")
+    log = "\n".join(l for l in pi.serial().splitlines() if re.match(r"(flow> )*\[ *\d+\.\d\]", l))
+    home = networks()[0][2]
+    places = {"the state": web(home), "the page": web(home, "/"), "the log": log, "the log in a browser": web(home, "/log")}
+    check(all(places.values()) and not any(w in p for p in places.values() for w in ("ดวงจันทร์", "น้ำแข็ง", key)),
+          f"nothing of it, and no key of the server, in {', '.join(places)}")
+    r, stood = within(60, lambda: not letters()), time.time() - complete
+    check(bool(r[0]) and stood > 15, f"the texts stand there for {stood:.0f} s, then they go away by themselves")
+    n = pi.state()["speech"]["phrases"]
+    pi.ask("speech off")
+    pi.play(aloud)
+    check(pi.state()["speech"]["phrases"] == n and not letters(), "speech off: it hears no word")
+    pi.ask("speech on")
+    with during(pi.play, aloud):
+        time.sleep(4)
+        pi.qmp("device_del", id="mic")
+    r = within(20, lambda: pi.state()["speech"]["phrases"] > n)
+    check(bool(r[0]), "somebody pulls the microphone out in the middle of a word: what was said until then counts")
+
+    card(f"send_to = test http://{room}:6417", own=False)
+    within(60, lambda: pi.state()["speech"]["on"])
+    plan("slow/25", "right")
+    for _ in range(3):
+        pi.play(aloud)
+    everybody(3)
+    w = writers()
+    check((w["test"]["written"], w["test"]["lost"]) == (2, 1), f"three sentences while the server needs 25 s for the first: {w['test']['written']} are written down, the one in the middle is not")
+    before, ways = free(), json.loads(server("/list"))
+    for way in ("lines", "pieces", "open", "stay", "more", "empty", "full", "status/500", "liar/500", "move", "huge", "hangup/half", "reset/sent", "reset/text",
+                "broken/json", "broken/noise", "broken/header", "broken/deep", "deaf", "never"):
+        plan(way)
+        text, what = ways[way]["text"], pi.ask("hear moon.wav", 90)
+        line = re.search(r"(?m)^  test +([\d.]+) s  ?(.*)$", what)
+        w = writers()["test"]
+        good = line and (line[2].strip() == text if text is not None else line[2].strip() and w["failed"])
+        check(bool(good), f"a server that answers \"{way}\": {line and line[2][:60]!r} after {line and line[1]} s")
+    plan("right")
+    check("น้ำแข็ง" in pi.ask("hear moon.wav", 90) and before - free() <= 1, "after all of them the next sentence is written down, and the memory is there")
+    if pi.BOARD == "4":
+        pi.wait_for(lambda: pi.state()["wifi"]["address"], JOIN, "Wi-Fi")
+        pi.qmp("set_link", name="cable", up=False)
+        within(10, lambda: not pi.state()["ethernet"]["up"])
+        check("น้ำแข็ง" in pi.ask("hear moon.wav", 90), f"without the cable it goes through the air, {writers()['test']['ms'] / 1000} s")
+    pi.power_off()
+    pi.settings(f"send_to = nobody http://{room.rpartition('.')[0]}.99")
+    pi.power_on()
+    ready()
+    within(60, lambda: pi.state()["speech"]["on"])
+    pi.wait_for(lambda: (s := pi.state())["ethernet"]["address"] or s["wifi"]["address"], JOIN, "network")          # before that it says "no network"
+    n, t, what = frames(), time.time(), pi.ask("hear moon.wav", 90)
+    check("it does not answer" in what, f"a computer that is not there: \"it does not answer\" after {writers()['nobody']['ms'] / 1000} s, and {(frames() - n) / (time.time() - t):.1f} pictures a second meanwhile")
+
+
+def swap(what):
+    pi.qmp("device_del", id=what)
+    for _ in range(100):
+        try:
+            return plug(what)
+        except SystemExit:                                     # QEMU has not quite forgotten the old one yet
+            time.sleep(0.002)
+    plug(what)
+
+
+def works(what):                                               # does something come from it?
+    s = pi.state()
+    if what == "keyboard":
+        pi.press(["v"])
+    elif what == "tablet":
+        pi.point(0.9 if s["pointer"]["x"] < 640 else 0.1, 0.5)
+
+    def new(e): return e["mic"]["frames"] - s["mic"]["frames"] > 5000 if what == "mic" else e["look"] != s["look"] if what == "keyboard" else e["pointer"] != s["pointer"]
+    return within(3, lambda: new(pi.state()))[0]
+
+
+def page(address, name, times=100):
+    good = 0
+    for _ in range(times):
+        good += seen(address).get("system") == "rpi-flow-baremetal"
+    html = web(address, "/")
+    # ping leaves soon after its last question, however late the answers are on a busy computer. So it asks 40 times, and 20 of them count
+    said = pi.inside("ping", "-c", "40", "-i", "0.05", address, user="root", check=False).stdout
+    answered = set(map(int, re.findall(r"icmp_seq=(\d+) ttl", said)))
+    lost = [n for n in range(1, 21) if n not in answered]
+    check(good == times and "rpi-flow-baremetal</title>" in html and not lost,
+          f"{name}: the page, {good} of {times} answers with the state, {len(lost)} of 20 pings lost{f': {lost}' if lost else ''}")
+
+
+def browser(address, network):                                  # what a browser gets, and what not
+    codes = [web(address, p, "-o", "/dev/null", "-w", "%{http_code}", *more) for p, *more in
+             (("/flow.txt",), ("/../flow.txt",), ("/%2e%2e/flow.txt",), ("/state", "-X", "POST", "-d", "x"), ("/state", "-X", "DELETE"))]
+    check(all(c.startswith("4") or c.startswith("5") for c in codes[:3]) and "starry-night" not in web(address), f"the page gives no files away (answers {codes}), and no password")
+    log = web(address, "/log")
+    check(f"] {network}: this Pi is http://{address}\n" in log and "] rpi-flow-baremetal on a " in log and "starry-night" not in log,
+          f"a browser can read the log at /log, {len(log.splitlines())} lines, without the password")
+    check(set(log.splitlines()) <= set(pi.ask("log").splitlines()), "the command log in the shell shows the same lines")
+
+
+def many(address):
+    r = pi.inside("bash", "-c", f"for i in $(seq 60); do curl -s -m 20 -o /dev/null -w '%{{http_code}} %{{errormsg}}\\n' http://{address}/state & done; wait", check=False)
+    good, others = r.stdout.count("200 "), {l[4:] or l for l in r.stdout.splitlines() if not l.startswith("200 ")}
+    check(good >= 9 and bool(within(10, seen)[0]), f"60 connections at the same moment: {good} are answered, the others sent away ({', '.join(sorted(others)) or r.stderr.strip()}), and it goes on")
+
+
+def cable():
+    on()
+    page(CABLE, "over Ethernet")
+    browser(CABLE, "ethernet")
+    pi.qmp("set_link", name="cable", up=False)
+    r = within(10, lambda: "not connected" in pi.ask("net").splitlines()[0])
+    check(bool(r[0]), f"cable out: noticed after {r[1]} s")
+    check(seen(AIR).get("ethernet", {}).get("up") is False, "Wi-Fi goes on without the cable")
+    time.sleep(5)
+    pi.qmp("set_link", name="cable", up=True)
+    r = within(30, lambda: seen().get("ethernet", {}).get("address"))
+    check(r[0] == CABLE, f"cable in: {r[0]} again after {r[1]} s")
+    many(CABLE)
+
+
+def air():
+    on()
+    s = pi.wait_for(lambda: (s := pi.state())["wifi"]["address"] and s, JOIN, "Wi-Fi")["wifi"]
+    check(s["state"] == "CONNECTED" and look_at("state") == "online", f"joined \"{s['name']}\" (WPA2), {s['mhz']} MHz, {s['dbm']} dBm, address {s['address']} by DHCP")
+    chip = load("test/wifi.py")
+    pi.inside("mcopy", "-n", "-o", "-i", "/pi/card.img@@4M", *(f"::firmware/{f}" for f in chip.FILES.values()), "/pi/")
+    want = [chip.as_sent(kind, (pi.RUN / f).read_bytes()) for kind, f in chip.FILES.items()]
+    check(look_at("arrived").split(",") == want, f"the chip got its {len(want)} files from the card, bit for bit")
+    page(AIR, "over Wi-Fi")
+    if pi.BOARD == "4":
+        page(CABLE, "and at the same time over Ethernet", 20)
+    else:                                                      # on a Pi 4 the part "cable" does these
+        browser(AIR, "wifi")
+        many(AIR)
+    pi.qmp("qom-set", path=pi.AIR, property="up", value=False)
+    r = within(60, lambda: not pi.state()["wifi"]["up"])
+    check(bool(r[0]), f"the access point goes off: noticed after {r[1]} s, now \"{pi.state()['wifi']['state']}\"")
+    pi.qmp("qom-set", path=pi.AIR, property="up", value=True)
+    r = within(JOIN, lambda: seen(AIR).get("wifi", {}).get("address"))
+    check(r[0] == AIR, f"it is on again: {r[0]} after {r[1]} s")
+    pi.qmp("qom-set", path=pi.AIR, property="passphrase", value="another-one")
+    pi.qmp("qom-set", path=pi.AIR, property="up", value=False)
+    pi.qmp("qom-set", path=pi.AIR, property="up", value=True)
+    r = within(90, lambda: pi.state()["wifi"]["refused"])
+    check(bool(r[0]) and not seen(AIR), f"the access point has another password now: it is refused after {r[1]} s, and nothing gets through")
+    pi.power_off()
+    pi.settings("wifi_name =")
+    pi.power_on()
+    ready()
+    check(not pi.state()["wifi"]["wanted"] and look_at("firmware") == "none" and pi.ask("wifi").startswith("off"), "without a name in flow.txt the chip stays off")
+    pi.power_off()
+    pi.settings("wifi_name = flow-lab", "wifi_country = UK")
+    pi.power_on()
+    ready()
+    r = within(20, lambda: pi.state()["wifi"]["state"] == "NEEDS wifi_country IN flow.txt")
+    check(bool(r[0]) and "Great Britain is GB" in pi.serial(), "a country that there is not (UK): it says what is wrong, on the screen and in the log")
+    pi.power_off()
+    pi.settings("wifi_country = TH")
+    pi.power_on()
+    pi.qmp("qom-set", path=pi.AIR, property="hidden", value=True)
+    ready()
+    r = within(JOIN, lambda: seen(AIR).get("wifi", {}).get("address"))
+    check(r[0] == AIR, f"a network that hides its name: joined after {r[1]} s")
+    pi.power_off()
+    mine = chip.FILES["firmware"]
+    broken = bytearray((pi.RUN / mine).read_bytes())
+    broken[300000] ^= 1
+    (pi.RUN / "broken").write_bytes(broken)
+    pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/broken", f"::firmware/{mine}")
+    pi.power_on()
+    ready()
+    r = within(JOIN, lambda: (s := pi.state())["wifi"]["state"] == "THE CHIP DOES NOT START" and s)
+    check(bool(r[0]) and "another one was expected" in look_at("fault"), f"one bit is wrong in the chip's program on the card: it does not start with that, noticed after {r[1]} s, "
+                                                                        "and the picture goes on")
+    pi.power_off()
+    pi.inside("mdel", "-i", "/pi/card.img@@4M", f"::firmware/{mine}")
+    pi.power_on()
+    ready()
+    r = within(30, lambda: "can't find brcmfmac43455-sdio.bin" in pi.serial() and (seen() if pi.BOARD == "4" else pi.state()))
+    check(bool(r[0]) and r[0]["wifi"]["state"] == "THE CHIP DOES NOT START", "the program of the chip is not on the card: the log names it, "
+                                                                             f"and {'the cable' if pi.BOARD == '4' else 'all the rest'} works all the same")
+
+
+def strangers():                                               # test/strangers.py says what they do
+    on()
+    pi.wait_for(lambda: pi.state()["wifi"]["address"], JOIN, "Wi-Fi")
+    settled()
+    time.sleep(8)
+    without, had, s, start = speed(5), free(), pi.state(), time.time()
+    for name, tap, address in networks():
+        def attack(*what): return pi.inside("python3", "-I", "/lab/test/strangers.py", tap, address, *what, user="root", check=False).stdout.splitlines()
+        lines = attack("known")
+        dead = [l for l in lines if not l.startswith("ok ") and not l.endswith("frames sent")]
+        check(len(lines) > 10 and not dead, f"over the {name}: {len(lines) - 1} kinds of packets that no honest computer sends, {lines[-1:]} {dead or ''}")
+        end = attack("20", "7")
+        r = within(60, lambda: seen(address))                  # connections that were begun and never finished keep their places for a while
+        check(bool(r[0]) and pi.powered(), f"over the {name}: 20 s of anything, {end[-1:]}; the page is there again after {r[1]} s")
+    fps = (frames() - s["screen"]["frames"]) / (time.time() - start)
+    check(fps > without / 2, f"{fps:.1f} pictures a second meanwhile, {without:.1f} without them")
+    for _, tap, _ in networks():
+        pi.inside("tc", "qdisc", "add", "dev", tap, "root", "netem", "loss", "10%", user="root")
+    for name, _, address in networks():
+        got = [web(address, "/", "-m", "60") for _ in range(25)]
+        check(all("</html>" in g for g in got) and len(set(got)) == 1, f"over the {name}: 25 pages, the same each time, while one packet of ten gets lost")
+    memory_back(had)
+
+
+# The heap gives nothing back to the free memory: it keeps the most that there was at one time. With strangers of all kinds in both networks that are
+# 1.1 MB after the first round, and not one more after five others. So MB that may stay away:
+KEPT = 1.5
+
+
+def free(): return float(re.search(r"([\d.]+) MB free", pi.ask("mem"))[1])
+
+
+def memory_back(before, kept=KEPT):                                 # each connection keeps its place for a minute after its end, as TCP wants it
+    r = within(200, lambda: before - free() <= kept)
+    check(bool(r[0]), f"the memory is back after {r[1]} s: {before:.2f} -> {free():.2f} MB free")
+
+
+def look_at(name): return pi.qmp("qom-get", path=pi.AIR, property=name)
+
+
+def client(address, *command, typed="", key=None, options=()):     # OpenSSH's, in the room
+    command = pi.ssh_command(address, *command, key=key or pi.KEY, options=(*options, "-o", "LogLevel=ERROR"))
+    return subprocess.run(["docker", "exec", "-i", "-u", pi.ME, pi.NAME, *command], input=typed, capture_output=True, text=True, timeout=100)
+
+
+class Session:                                                 # a shell at a terminal, over ssh
+    def __init__(self, address, *options):
+        command = ("sh", "-c", "echo $$ > /pi/session; exec \"$@\"", "sh", *pi.ssh_command(address, options=("-q", "-tt", *options)))
+        self.p = subprocess.Popen(["docker", "exec", "-i", "-u", pi.ME, pi.NAME, *command], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.text = ""
+        threading.Thread(target=self.listen, daemon=True).start()
+    def listen(self):
+        while piece := self.p.stdout.read1():
+            self.text += piece.decode(errors="replace")
+    def type(self, text):
+        self.p.stdin.write(text.encode())
+        self.p.stdin.flush()
+    def sees(self, what, seconds=10): return bool(within(seconds, lambda: what in self.text)[0])
+    def signal(self, which): pi.inside("kill", f"-{which}", (pi.RUN / "session").read_text().strip())         # to the client that was started last
+    def leave(self):
+        self.type("\x15\x04")
+        return self.p.wait(10)
+
+
+def ssh():
+    (_, line, near), room = networks()[0], pi.BOARDS[pi.BOARD]["room"]
+
+    def joined():                                              # it has started, and is in the network
+        ready()
+        pi.wait_for(lambda: seen(near), JOIN, "network")
+
+    def unread():                                              # its program answers the Pi, but nobody takes what it has to write. It has room for some
+                                                               # MB before it stands still, and on a busy computer those take minutes. The Pi's two begin then
+        start, one = time.time(), " ".join(pi.ssh_command(near, options=("-o", "LogLevel=ERROR")))
+        r = pi.inside("bash", "-c", f"({{ yes 'cat LICENCES.txt' | head -n 400; sleep 390; }} | {{ {one} 2> /pi/unread; echo $? > /pi/unread.end; }} | sleep 360) > /dev/null 2>&1 & "
+                      "for i in $(seq 700); do [ -s /pi/unread.end ] && break; sleep 0.5; done; cat /pi/unread", check=False)
+        return time.time() - start, r.stdout.strip()
+
+    def idle():                                                # "ssh -N": it logs in, and that is all
+        start = time.time()
+        r = pi.inside("timeout", "170", *pi.ssh_command(near, options=("-N", "-o", "LogLevel=ERROR")), check=False)
+        return time.time() - start, r.stderr.strip()
+
+    def strange(what): return pi.inside("python3", "-I", "/lab/test/ssh-strangers.py", line, near, what, user="root").stdout.strip()           # root: it gets an address
+
+    pi.new()
+    ours = (pi.RUN / f"{pi.KEY}.pub").read_text().strip()
+    pi.settings("ssh_key =")
+    pi.power_on()
+    joined()
+    r = client(near, "ps")
+    check(r.returncode == 255 and "Connection refused" in r.stderr and "ssh" not in pi.ask("ps") and pi.state()["ssh"] == {"on": False, "inside": 0},
+          f"without a key in flow.txt nothing listens at port 22: {r.stderr.strip()}")
+    pi.power_off()
+    pi.settings("ssh_key = ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 me\r\nssh_key = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA me")
+    pi.power_on()
+    joined()
+    said = [l for l in pi.serial().splitlines() if "flow.txt, line" in l]
+    check(said and "ssh-keygen -t ed25519" in said[-1] and pi.state()["ssh"]["on"] is False, f"a key of another kind: {said[-1:]}")
+    pi.power_off()
+    pi.settings(f"ssh_key = {ours}")                           # in the place of both
+    pi.power_on()
+    joined()
+    pi.wait_for(lambda: pi.state()["wifi"]["address"], JOIN, "Wi-Fi")
+    settled()
+    for name, _, address in networks():
+        start = time.time()
+        r = client(address, "net")
+        check((r.returncode, r.stdout) == (0, pi.ask("net")), f"over the {name}: \"ssh {address} net\" says what the shell says, in {time.time() - start:.1f} s with everything around it")
+    on = re.search(r"ssh: on. The key of this Pi is (SHA256:\S+)", pi.serial())
+    shown = pi.inside("ssh-keygen", "-l", "-f", "/pi/known_hosts").stdout
+    check(on and on[1] in shown and f"ssh: run came in from {room}" in pi.serial(), f"the log says who came in, and the fingerprint that the client shows: {on and on[1]}")
+    r = client(near, "log")
+    check("] rpi-flow-baremetal on a " in r.stdout and "ssh: run came in" in r.stdout and r.stdout.count("\n") > 10 and "\r" not in r.stdout, f"\"ssh {near} log\": {r.stdout.count(chr(10))} lines")
+    r = client(near, "nonsense")
+    check(r.returncode == 127, f"a command that there is not: exit status {r.returncode}")
+    r = client(near, typed="gain 3\ngain\nnonsense\ngain 0")
+    check((r.returncode, r.stdout) == (0, '3 dB\n3 dB\nnonsense? "help" lists what there is\n0 dB\n'), f"lines from a pipe: {r.stdout.splitlines()} and nothing else")
+    text = (LAB / "LICENCES.md").read_text()
+    r = client(near, typed="cat LICENCES.txt\n" * 20, options=("-o", "RekeyLimit=20K"))
+    check(r.stdout == text * 20, f"{len(r.stdout)} bytes of a file, with new keys again and again")
+
+    s = Session(near)
+    good = s.sees("flow> ")
+    s.type("gainn\x7f 5\r")                                    # with a key too many
+    check(good and s.sees("flow> gain 5\r\n5 dB\r\n") and s.sees("flow> "), "at a terminal: a prompt, and a line that gets corrected")
+    pi.qmp("device_del", id="mouse", check=False)
+    plug("mouse")
+    check(s.sees("QEMU USB Mouse"), "the log comes as it is written")
+    s.type("\x1b[A")
+    check(s.sees("flow> gain 5"), "the \"up\" key brings the last line back")
+    time.sleep(0.5)
+    shot("somebody-is-in")
+    check(pi.state()["ssh"]["inside"] == 1 and "run" not in str(pi.state()["ssh"]), "the state says that one is logged in, and not who")
+    check(s.leave() == 0 and soon(lambda: pi.state()["ssh"]["inside"] == 0), "Ctrl-D ends it")
+    s = Session(AIR)
+    s.sees("flow> ")
+    s.type("exit\r")
+    check(s.p.wait(10) == 0, "and so does \"exit\", over the air")
+    check("has no end" in pi.ask("exit"), "the shell at the serial port stays")
+    pi.ask("gain 0")
+
+    pi.inside("ssh-keygen", "-q", "-t", "rsa", "-b", "2048", "-N", "", "-f", "/pi/old")
+    r = client(near, "ps", key="old")
+    check(r.returncode == 255 and soon(lambda: f"ssh: {room} was sent away: it has no key of the kind ssh-ed25519" in pi.serial()), "a key of another kind: refused, and the log says why")
+    pi.inside("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "wrong", "-f", "/pi/wrong")
+    r = client(near, "ps", key="wrong")
+    check(r.returncode == 255 and "Permission denied (publickey)" in r.stderr and not r.stdout, f"another key: {r.stderr.strip()}")
+    r = client(near, "ps", key="none", options=("-o", "PreferredAuthentications=password,keyboard-interactive"))
+    check(r.returncode == 255 and "Permission denied (publickey)" in r.stderr, "a password: not even asked for")
+    r = client(near, "ps", options=("-R", "2222:localhost:22", "-A", "-o", "LogLevel=INFO"))
+    check(r.returncode == 0 and "forwarding failed" in r.stderr, "no ports are opened for others")
+    r = client(near, options=("-W", "10.0.3.2:80", "-o", "LogLevel=INFO"))
+    check(r.returncode == 255 and "open failed" in r.stderr, "and the Pi is no way into another network")
+
+    s = Session(near)
+    s.sees("flow> ")
+    s.type("record 60 half.wav\r")
+    time.sleep(3)
+    s.signal("KILL")
+
+    def ended():                                               # the head of the file says 60 seconds until the recording is over
+        recording("half.wav")
+        file = (PROOF / "half.wav").read_bytes()
+        return struct.unpack("<I", file[40:44])[0] == len(file) - 44 and len(file) / 192000
+    r = within(10, ended)
+    check(1.5 < r[0] < 10, f"the client dies in the middle of \"record 60\": the recording ends within {r[1]} s, and the file is a good one, {r[0]:.1f} s long")
+
+    cookies = strange("cookies").split()
+    check(len(cookies) == len(set(cookies)) == 12 and all(len(set(c)) > 4 for c in cookies), f"the Pi begins each connection with other random numbers: {cookies[:2]}")
+    before = free()
+    lines = pi.serial().count("ssh: ")
+    r = pi.inside("bash", "-c", f"for i in $(seq 200); do {' '.join(pi.ssh_command(near, 'mem', key='wrong' ))} 2>&1; done | grep -c denied", check=False)
+    said = pi.serial().count("ssh: ") - lines
+    check(r.stdout.strip() == "200" and said < 10, f"200 tries with a wrong key: all refused, and {said} lines in the log")
+    start, one = time.time(), " ".join(pi.ssh_command(near, "mem"))
+    r = pi.inside("bash", "-c", f"for i in $(seq 200); do {one}; done | grep -c 'MB free'", check=False)
+    check(r.stdout.strip() == "200", f"200 logins one after the other: {r.stdout.strip()} answers in {time.time() - start:.0f} s")
+    r = pi.inside("bash", "-c", f"for i in $(seq 40); do {one} & done 2> /dev/null | grep -c 'MB free'", check=False)
+    check(int(r.stdout) >= 8 and bool(within(10, seen)[0]), f"40 at the same moment, for 8 places: {r.stdout.strip()} get their answer, the others are sent away, and it goes on")
+    memory_back(before, 2)                                     # the heap keeps up to 2 MB of the most that there was at one time. After 1000 connections a leak is more
+
+    silent = Session(AIR)                                      # two clients that stand still, but their computer still answers for them
+    silent.sees("flow> ")
+    silent.signal("STOP")
+    stuck = Session(near)
+    stuck.sees("flow> ")
+    stuck.type("log\r" * 100)
+    stuck.sees("ssh: ")
+    stuck.signal("STOP")
+    stopped = time.time()
+    check(pi.state()["ssh"]["inside"] == 2, "two clients stop, one of them in the middle of a long answer")
+    s, sent = Session(AIR), noise(8, 3)
+    s.sees("flow> ")
+    fps, got = frames(), 0
+    with during(strange, "20") as strangers, during(pi.ask, "record 11 while-strangers.wav", 60):
+        start = time.time()
+        time.sleep(1)
+        with during(pi.play, sent):
+            tries = [client(near, "mem", options=("-o", "ConnectTimeout=10")).returncode for _ in range(10)]
+        pages = [bool(seen(a)) for _ in range(20 // len(networks())) for _, _, a in networks()]
+    good, why = fast_enough((frames() - fps) / (time.time() - start))
+    opened = str(strangers.result)
+    check(all(pages) and good and re.match(r"\d+ ", opened) and int(opened.split()[0]) > 40, f"strangers open one connection after the other, {opened} (opened, refused): {sum(pages)} of {len(pages)} pages come, the picture goes on{why}")
+    check(sum(not t for t in tries) >= 9, f"and who has a key still gets in: {sum(not t for t in tries)} of {len(tries)} times")
+    s.type("gain 7\r")
+    check(s.sees("7 dB"), "and who was logged in before still is")
+    s.type("gain 0\r")
+    s.leave()
+    kind, got = recording("while-strangers.wav")
+    at = got.find(sent[:4000])
+    check(at >= 0 and got[at:at + len(sent)] == sent, f"a recording of these {len(sent) // 192000} s of noise is right, bit for bit")
+    with during(strange, "wait") as waits, during(strange, "drip") as drips, during(unread) as takes, during(idle) as idles:
+        pass
+    check(isinstance(takes.result, tuple) and 119 < takes.result[0] < 340 and "it takes nothing any more" in takes.result[1],
+          f"somebody who is logged in and takes nothing of 4 MB has to go: {takes.result}")
+    check(isinstance(idles.result, tuple) and 118 < idles.result[0] < 130 and "nothing was wanted for two minutes" in idles.result[1],
+          f"somebody who logs in and wants nothing (ssh -N) has to go: {idles.result}")
+    for took, what in ((waits.result, "says nothing more"), (drips.result, "sends one byte after the other")):
+        check(re.fullmatch(r"[\d.]+", str(took)) and 118 < float(took) < 130, f"somebody who connects and {what} has to go after {took} s")
+    r = within(300 - (time.time() - stopped), lambda: pi.state()["ssh"]["inside"] == 0)
+    check(bool(r[0]), f"the two that stood still were sent away in the meantime, at most {time.time() - stopped:.0f} s after they stopped")
+    memory_back(before, 2)
+
+    strict = ("-o", "StrictHostKeyChecking=yes")
+    s = Session(near)
+    s.sees("flow> ")
+    s.type("log\r" * 200)
+    start, starts = time.time(), pi.serial().count("started on")
+    r = client(near, "reboot")
+    check(r.returncode == 0 and time.time() - start < 20, f"\"ssh {near} reboot\" comes back after {time.time() - start:.1f} s")
+    r = within(20, lambda: s.p.poll() is not None)
+    check(bool(r[0]), f"and somebody else, who was still reading, hears of it: over after {time.time() - start:.1f} s")
+    pi.wait_for(lambda: pi.serial().count("started on") > starts, 60, "restart")
+    joined()
+    r = client(near, "mem", options=strict)
+    check(r.returncode == 0, f"after it the client knows the Pi again {r.stderr.strip()}")
+    pi.power_off()
+    pi.inside("bash", "-c", "mcopy -n -i /pi/card.img@@4M ::ssh.key /pi/right.key; head -c 50 /pi/right.key > /pi/half.key; "
+              "{ head -c 20 /pi/right.key; tail -c +21 /pi/right.key | head -c 1 | tr '\\000-\\376\\377' '\\001-\\377\\000'; tail -c +22 /pi/right.key; } > /pi/other.key; "
+              "mdel -i /pi/card.img@@4M ::ssh.key; mcopy -i /pi/card.img@@4M /pi/right.key ::ssh.key.new")
+    pi.power_on()
+    joined()
+    check(client(near, "mem", options=strict).returncode == 0, "somebody has pulled the plug between the two steps of writing it: the Pi still finds its key")
+    pi.power_off()
+    pi.inside("bash", "-c", "mdel -i /pi/card.img@@4M ::ssh.key.new; mcopy -i /pi/card.img@@4M /pi/half.key ::ssh.key.new; mcopy -i /pi/card.img@@4M /pi/other.key ::ssh.key")
+    pi.power_on()
+    joined()
+    r = client(near, "mem", options=strict)
+    check("ssh.key on the card is broken" in pi.serial() and "HOST IDENTIFICATION HAS CHANGED" in r.stderr, "a key file with one other byte, and half of one: the log says it, there is a new key, and the client warns")
+    check("OPENSSH PRIVATE" not in pi.serial() and "this is no text" in pi.ask("cat ssh.key"), "the shell does not show the Pi's key")
+
+
+def password():
+    pi.new()
+    pi.settings("wifi_password = wrong-password")
+    pi.power_on()
+    r = pi.wait_for(lambda: (s := pi.state())["wifi"]["refused"] and s, JOIN, "refusal")["wifi"]
+    check(not r["address"] and look_at("state") != "online", f"a wrong password: refused {r['refused']} times, no address; the access point says: {look_at('refused')}")
+    check("wifi_password in flow.txt right?" in pi.ask("wifi"), pi.ask("wifi").strip())
+    time.sleep(1)
+    shot("refused")
+    pi.power_off()
+    pi.settings("wifi_password = starry-night", "wifi_name = nobody-has-this")
+    pi.power_on()
+    ready()
+    time.sleep(20)
+    s = pi.state()["wifi"]
+    check(s["state"] == "LOOKS FOR IT" and not s["refused"] and not s["up"], f"a network that is not there: \"{s['state']}\"")
+    pi.power_off()
+    pi.settings("wifi_name = flow-lab")
+    pi.power_on()
+    r = within(JOIN, lambda: pi.state()["wifi"]["address"])
+    check(r[0] == AIR, f"and with the right ones: {r[0]} after {r[1]} s")
+    pi.power_off()
+    pi.settings("wifi_password =")
+    pi.power_on()
+    pi.qmp("qom-set", path=pi.AIR, property="passphrase", value="")
+    r = within(JOIN, lambda: seen(AIR).get("wifi", {}).get("address"))
+    check(r[0] == AIR and "anybody nearby can read along" in pi.serial(), f"a network without a password: joined after {r[1]} s, and the log warns")
+    pi.qmp("qom-set", path=pi.AIR, property="up", value=False)
+    gone = within(60, lambda: not pi.state()["wifi"]["up"])
+    pi.qmp("qom-set", path=pi.AIR, property="up", value=True)
+    r = within(JOIN, lambda: seen(AIR).get("wifi", {}).get("address"))
+    check(bool(gone[0]) and r[0] == AIR, f"it was off, and is on again: {r[0]} after {r[1]} s")
+
+
+def keys():
+    on()
+    def look(what): return pi.state()["look"][what]
+    def gain(): return pi.state()["mic"]["gain"]
+    def pressed(key, what):
+        a = look(what)
+        pi.press([key])
+        return soon(lambda: look(what) != a)
+    check(all([pressed("v", "voice"), pressed("v", "voice"), pressed("spc", "outward"), pressed("spc", "outward"), pressed("h", "text"), pressed("h", "text")]),
+          "V changes the look, the space bar the bars, H the text")
+    pi.hold("ctrl", True)
+    held = soon(lambda: look("power"))
+    time.sleep(1)
+    held = held and look("power")
+    shot("power")
+    pi.hold("ctrl", False)
+    check(held and soon(lambda: not look("power")), "Ctrl gives it power as long as it is held")
+    pi.press(["shift", "equal"])
+    pi.press(["equal"])
+    louder = soon(lambda: gain() == 2)
+    pi.press(["minus"])
+    check(louder and soon(lambda: gain() == 1), "+ and - change the gain")
+    pi.press(["f1"])
+    soon(lambda: look("console"))
+    pi.type_text("gainx")
+    pi.press(["backspace"])
+    pi.type_text(" 7\n")
+    check(soon(lambda: gain() == 7) and look("console"), "F1 opens the shell on the screen: \"gain 7\", typed there with a correction, does what it says")
+    pi.type_text("help\n")
+    time.sleep(1)
+    shot("shell")
+    pi.press(["f1"])
+    check(soon(lambda: not look("console")), "and F1 closes it")
+    wrong = []
+    for x, y in ((0, 0), (0.25, 0.75), (0.5, 0.5), (0.999, 0.999)):
+        pi.point(x, y)
+        if not soon(lambda: abs((p := pi.state()["pointer"])["x"] - x * 1280) <= 2 and abs(p["y"] - y * 720) <= 2):
+            wrong.append((x, y, pi.state()["pointer"]))
+    check(not wrong, f"the tablet points where it should {wrong or ''}")
+    for button, what in (("middle", "voice"), ("right", "outward")):
+        a = look(what)
+        pi.click(button)
+        check(soon(lambda: look(what) != a), f"the {button} button")
+    a = gain()
+    pi.click("up")
+    check(soon(lambda: gain() == a + 1), "the wheel changes the gain")
+
+
+def out_of_its_slot():                                         # somebody pulls the card out while the Pi works with it
+    pi.ask("record 2 long.wav", 60)
+    stood, back = [], 0
+
+    def work(writes):
+        for _ in range(1 if writes else 20):
+            if "no such file" in pi.ask(f"record 20 {len(stood)}.wav" if writes else "cat long.wav", 60):
+                break
+        done.append(time.time())
+    for n, pause in enumerate((.2, .5, .9, .3, .7, 1.1, .4, .6)):
+        done = []
+        with during(work, n % 2):
+            time.sleep(pause)
+            pi.card_out()
+            start = time.time()
+        if not done:                                           # the driver of a Pi 3 waited for such a card for ever, and nothing else went on
+            break
+        stood.append(round(done[0] - start, 1))
+        pi.card_in()
+        back += bool(within(20, lambda: "long.wav" in pi.ask("ls", 60))[0])
+    check(len(stood) == back == 8, f"the card comes out eight times while the Pi reads or writes: the shell answers again after {', '.join(map(str, stood))} s"
+                                   f"{', then never again' * (len(stood) < 8)}, and with the card in again its files are there, {back} times")
+
+
+def card():
+    pi.new()
+    pi.settings("fps = 10", "screen = 800x600", "gain = loud", "look = voice", "name = lab-pi", "keyboard = DE",
+                "#wifi_password = starry-night", "wifi_pasword = starry-night")
+    pi.power_on()
+    ready()
+    time.sleep(3)
+    s = pi.state()
+    check((s["screen"]["width"], s["screen"]["height"]) == (800, 600) and s["look"]["voice"] and abs(s["screen"]["fps"] - 10) < 1.5,
+          f"flow.txt counts: {s['screen']['width']}x{s['screen']['height']}, {s['screen']['fps']} pictures a second, the other look")
+    shot("800x600")
+    wrong = [l for l in pi.serial().splitlines() if "flow.txt, line" in l]
+    check(len(wrong) == 1 and "gain" in wrong[0] and s["mic"]["gain"] == 0, f"a mistake in it is said, and does no harm: {wrong}")
+    pi.ask("text off")
+    time.sleep(1)
+    shot("without-text")
+    pi.ask("text on")
+    gold = compare("800x600", "without-text")["gold"]
+    check(gold[0] > gold[1] + 300, f"and it stands in gold on the monitor, for somebody without a serial cable ({gold[0]} golden pixels, {gold[1]} without the text)")
+    text = pi.ask("cat flow.txt")
+    check("starry-night" not in text and text.count(" = (not shown)") == 3 and "flow-lab" in text,
+          "\"cat flow.txt\" does not show the password, not even in a line that is switched off or has a typing error")
+    r = within(60, lambda: pi.inside("grep", "-c", "lab-pi", "/tmp/dnsmasq.log", user="root", check=False).stdout.strip() not in ("", "0"))
+    check(bool(r[0]), "the network knows it by its name, lab-pi")
+    pi.press(["f1"])
+    soon(lambda: pi.state()["look"]["console"])
+    pi.type_text("gain ")
+    pi.press(["slash"])
+    pi.type_text("5\n")
+    check(soon(lambda: pi.state()["mic"]["gain"] == -5), "a German keyboard: the key of the American \"/\" is a \"-\"")
+    out_of_its_slot()
+    pi.power_off()
+    pi.settings("fps = 60", "screen = 640x400")
+    (pi.RUN / "options").write_text(json.dumps(["-global", "bcm2835-property.refresh=30"]))
+    pi.power_on()
+    ready()
+    # On a busy computer the start makes some pictures late. Then each stays for longer, and the Pi tries a faster pace again half a minute later
+    within(50, lambda: fast_enough(pi.state()["screen"]["fps"], 24)[0])
+    fps, said = pi.state()["screen"]["fps"], re.search(r"monitor with (\d+) Hz", pi.serial())
+    good, why = fast_enough(fps, 24)
+    check(said and 28 <= int(said[1]) <= 32 and good and fps < 30.5, f"a \"{said and said[0]}\" gets {fps} pictures a second, not more{why}")
+    pi.power_off()
+    (pi.RUN / "options").write_text("[]")
+    pi.inside("bash", "-c", "mdel -i /pi/card.img@@4M ::flow.txt; free=$(mdir -i /pi/card.img@@4M :: | tr -d ' ' | sed -n 's/bytesfree//p'); "
+              "head -c $((free - 1500000)) /dev/zero > /pi/big && mcopy -i /pi/card.img@@4M /pi/big ::big; rm /pi/big")
+    pi.power_on()
+    ready()
+    time.sleep(2)
+    s = pi.state()
+    check((s["screen"]["width"], s["wifi"]["wanted"]) == (1280, False), f"without flow.txt it starts with what is usual; {s['card']['free']} MB free")
+    shot("no-settings")
+    said = pi.ask("record 30 full.wav", 60).strip()
+    check("the card is full" in said, f"a card without room: {said}")
+    kind, got = recording("full.wav")
+    check(len(got) > 1000000, f"what fitted is a good file: {len(got) / 192000:.1f} s")
+
+
+def crash():
+    on()
+    with pi.connect("serial.sock") as port:
+        port.sendall(b"crash\n")
+    r, took = within(20, lambda: re.search(r"Synchronous exception .*0xDEAD00000000.*\n", pi.serial()))
+    check(bool(r), f"a broken program: the serial port says where, after {took} s")
+    time.sleep(3)
+    pi.picture("a.png")
+    time.sleep(1)
+    shot("panic")
+    c = compare("a", "panic")
+    check(c["differ"] == 0 and 20 < c["bright"][0] < 60, "the monitor shows the last lines of the log, and stays like that")
+    pi.power_off()
+    pi.power_on()
+    check(ready() < 60, "the power switch helps")
+
+
+def steady():                                                  # it measures speed: no other part runs beside it
+    on()
+    pi.wait_for(lambda: pi.state()["wifi"]["address"], JOIN, "Wi-Fi")
+    settled()
+    def given(): return pi.qmp("qom-get", path="/machine/peripheral/mic", property="frames")
+
+    def missing(least=-math.inf, most=math.inf):               # so many samples the microphone has given and the Pi does not have
+        for _ in range(100):                                   # a busy computer answers late: so the Pi is asked between two questions to the microphone
+            a, there, b = given(), pi.state()["mic"]["frames"], given()
+            least, most = max(least, a - there), min(most, b - there)
+            if most - least < 1000:
+                break
+        return least, most
+
+    tones = b"".join(wave_of(hz, 5, 0.4) for hz in (300, 500, 800, 1300) * 3 + (300, 500))        # takes seconds: before the first look
+    first = missing()
+    s, before, had = pi.state(), given(), free()
+    seconds, good, asked = 60, 0, 0
+    with during(pi.play, tones):
+        start = time.time()
+        while time.time() - start < seconds:
+            for _, _, address in networks():
+                asked, good = asked + 1, good + bool(seen(address))
+            pi.press(["v" if asked % 8 == 0 else "spc"])
+            pi.point(random.random(), random.random())
+            time.sleep(0.2)
+        e, after, took = pi.state(), given(), time.time() - start
+    last, gave = missing(), after - before
+    least, most = last[0] - first[1], last[1] - first[0]
+    fps = (e["screen"]["frames"] - s["screen"]["frames"]) / took
+    check(good == asked, f"{seconds} s with sound, keys, pointer and network at the same time: {good} of {asked} pages answered")
+    # A computer that is too busy lets the emulated clock skip: then the microphone gives less, and that is no fault of the Pi
+    check(most < 2400 and least > -2400 and gave > 24000 * took, f"the microphone gave {gave} samples ({gave / took:.0f} a second), and not more than {max(0, most)} of them are missing")
+    good, why = fast_enough(fps)
+    check(good, f"{fps:.1f} pictures a second meanwhile{why}")
+    memory_back(had)
+    log = [l for l in pi.serial().splitlines() if not l.startswith('{"system"')]              # without the answers to "state"
+    bad = [l for l in log if re.search(r"error|fail|cannot|invalid|warn|timeout|timed out", l, re.I)]
+    check(not bad, f"no complaints in the log {bad[:3] or ''}")
+
+
+def spoken():                                                  # test/moon.wav, until the Pi has written it down by itself: so many pieces of that work did each core
+    before = pi.state()["times"]["phrase"]["n"]
+    pi.say(LAB / "test/moon.wav")
+    s = pi.wait_for(lambda: (s := pi.state())["times"]["phrase"]["n"] > before and not any(w["busy"] for w in s["speech"]["by"]) and s, 120, "text")
+    return s["times"]["phrase"]["pieces"], s
+
+
+def with_model():                                              # the parts that need it end here without one
+    if "ears.bin" in model():
+        return True
+    print(f"--     {part:8} not tried: there is no model, .work/ears.bin; tools/ears/README.md says how to make one", flush=True)
+
+
+def help():                                                    # core 3 writes a phrase down, and cores 1 and 2 help it between two pictures
+    pi.new()
+    if not with_model():
+        return
+    pi.settings("fps = 15", "screen = 640x400")                # there is time between two pictures even if the emulator draws slowly
+    pi.power_on()
+    ready()
+    settled()
+    # Once that time moved a little with each picture, to where nobody could use it. So this is not about the first sentence but about a later one
+    pi.wait_for(lambda: pi.state()["up"] > 75, 90, "end of the first minute")
+    for which in ("a sentence", "the next one"):
+        pieces, s = spoken()
+        check(min(pieces[1:3]) > 0 and sum(pieces[1:3]) > sum(pieces) / 20, f"{which}, {s['up']:.0f} s after the start: core 3 does {pieces[3]} pieces of the work, cores 1 and 2 help with {pieces[1]} and {pieces[2]}")
+
+
+def turns():                                                   # of the monitor. QEMU has no counter of its lines, so the Pi goes by the clock
+    # 17 a second are 3.5 turns for each picture: whoever only looks at the time gives them 3 and 4 in turns, and it trembles. All shall stay for 4
+    for fps, name in ((60, "as fast as it can"), (17, "at most 17 a second")):
+        if pi.running():
+            pi.rm()
+        pi.new()
+        pi.settings(f"fps = {fps}", "screen = 640x400")        # few pixels: a busy computer is fast enough for them, too
+        pi.power_on()
+        ready()
+        # A busy computer makes pictures late, and those stay longer. Never shorter: that counts all the time. And it leaves the Pi alone for some
+        # seconds now and then: so for "nearly all" the best of many short stretches counts
+        s, short, seen_all, best, end = pi.state(), 0, 0, (0, 0, 0), time.time() + 150
+        first = s["times"]["held"]
+        while time.time() < end and (best[0] < 0.95 or seen_all < 200):
+            before = s
+            s = pi.wait_for(lambda: (s := pi.state())["screen"]["frames"] >= before["screen"]["frames"] + 60 and s, 60, "60 pictures")
+            held, planned = [b - a for a, b in zip(before["times"]["held"], s["times"]["held"])], s["screen"]["turns"]
+            if planned != before["screen"]["turns"]:           # it has just found out that it can draw faster, or not so fast
+                continue
+            most = min(planned, len(held) - 1)                 # the last number is for 5 turns and more
+            short, seen_all = short + sum(held[:most]), seen_all + sum(held)
+            best = max(best, (held[most] / sum(held), planned, sum(held)))
+        none = s["times"]["held"][0] - first[0]
+        check(seen_all >= 200 and not none and not short, f"{name}: of {seen_all} pictures {none} stay for 0 turns of the monitor, and {short} shorter than planned")
+        check(best[0] >= 0.95 and (fps == 60 or best[1] >= 4), f"{name}: in a calm stretch {best[0]:.0%} of {best[2]} pictures stay for {f'{best[1]} turns, as planned' if best[1] < 5 else f'5 turns or more, {best[1]} are planned'}")
+
+
+def bench():
+    parts_of_it = ("what comes before", "step 1", "step 2", "step 3")
+
+    def flow(*how):                                            # [cores, soft part, all, before, step 1, 2, 3 in ms, checksum] for each way to draw
+        said = pi.ask(" ".join(("bench flow", *how)), 600)
+        lines = re.findall(r"(?m)^ *(\d) +(\d) x \d +(?:screen|normal) +([\d.]+) +[\d.]+ +[\d.]+ +[\d.]+ +([\d.]+) +([\d.]+) +([\d.]+) +([\d.]+) +([0-9a-f]{8})$", said)
+        return [[int(c), int(cell), *map(float, ms), sum_] for c, cell, *ms, sum_ in lines]
+
+    pi.new()
+    shutil.copy(LAB / "test/moon.wav", pi.RUN)
+    pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/moon.wav", "::moon.wav")
+    pi.power_on()
+    ready()
+    runs = [flow("6"), flow("6")]
+    sums = [{row[1]: {r[-1] for r in rows if r[1] == row[1]} for row in rows} for rows in runs]          # for each size of the soft parts
+    good = len(runs[0]) == 12 and sums[0] == sums[1] and [len(s) for s in sums[0].values()] == [1, 1] and sums[0][4] != sums[0][8]
+    check(good, f"\"bench flow\" twice, {len(runs[0])} ways to draw the same pictures: the checksums {' and '.join(sorted(set().union(*sums[0].values())))} both times"
+          if good else f"\"bench flow\" twice: the checksums {sums}")
+    delay = 300                                                # ms: more than any of these parts takes, also on a busy computer
+    rows = runs[0] + runs[1]
+    for step, name in enumerate(parts_of_it):
+        for again in ("", ", at the second try"):              # others may begin with something big between the two runs that get compared
+            plain, late = flow("2"), flow("2", f"{step}:{delay * 1000}")
+            rows += plain + late
+            inside = [[a - b for a, b in zip(row[3:7], before[3:7])] for row, before in zip(late, plain)]
+            more = [statistics.median(column) for column in zip(*inside)]
+            good = len(late) == 12 and all(row[3 + step] >= delay for row in late) and all(abs(m - delay * (k == step)) < delay / 3 for k, m in enumerate(more))
+            if good: break
+        check(good, f"{name} made {delay} ms longer: the four parts take {', '.join(f'{m:+.1f}' for m in more)} ms more than before{again}")
+    off = max(abs(row[2] - sum(row[3:7])) for row in rows)
+    check(off < 0.01, f"the parts add up to the whole in all {len(rows)} lines, {off:.3f} ms apart at most")
+    if not with_model():
+        return
+    settled()
+    said = [pi.ask("bench ears moon.wav", 900) for _ in range(2)]
+    sums = [re.findall(r"(?m)^(?:moves|stands still) +\d+ +\d+ .* ([0-9a-f]{8})  ([0-9a-f]{8})$", text) for text in said]
+    check([len(s) for s in sums] == [10, 10] and len(set(sums[0] + sums[1])) == 1,
+          f"\"bench ears\" twice, {len(sums[0])} and {len(sums[1])} times the same sentence: the checksums of text and thoughts are {' and '.join(' '.join(s) for s in sorted(set(sums[0] + sums[1])))}")
+
+
+def script(name, *how):                                        # a test that can also be started alone. Its lines begin with "ok" or "BAD", and the rest is for whoever reads its log
+    told, there = [], (PROOF / name.removesuffix("-pi.py")).with_suffix(".txt")
+    p = subprocess.Popen([sys.executable, "-I", LAB / "test" / name, *how], env={**os.environ, "RPI_FLOW_NAME": pi.NAME}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with there.open("w") as log:
+        for line in p.stdout:
+            log.write(line)
+            log.flush()
+            word, _, text = line.rstrip().partition(" ")
+            if word in ("ok", "BAD"):
+                told.append(check(word == "ok", text.strip()))
+    if p.wait() and all(told) or not told:
+        check(False, f"{name} stopped: see {there}")
+
+
+def lan(): script("lan-pi.py", "6")                            # a USB network adapter
+
+
+def stick(): script("stick-pi.py", "--board", pi.BOARD)        # a Wi-Fi stick
+
+
+def update(): script("update-pi.py", pi.BOARD)                 # a new system over ssh
+
+
+# ---- one part in this process; or all of them, each in one of its own
+
+def one(name):
+    global part
+    part = name
+    pi.rm()
+    try:
+        globals()[name]()
+    except (Exception, SystemExit) as e:
+        check(False, f"it stopped: {e}" if isinstance(e, SystemExit) else traceback.format_exc())
+    if pi.RUN.exists():
+        for f in ("serial.log", "qemu.log", "live.log"):
+            if (pi.RUN / f).exists():
+                shutil.copy(pi.RUN / f, PROOF / f"{part}-{f}")
+    pi.rm()
+    return failed
+
+
+def everything(board, parts):
+    global PROOF
+    parts = [p for p in parts if p != ("lan" if board == "4" else "cable")]      # the adapter is for the board that has no socket for a cable
+    PROOF = proof(board)
+    shutil.rmtree(PROOF, ignore_errors=True)
+    PROOF.mkdir(parents=True)
+    lines, start = {}, time.time()
+
+    def go(name):
+        with socket.socket() as s:                             # any port that nobody has
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        env = {"RPI_FLOW_SHARES": "1024", **os.environ, "RPI_FLOW_NAME": f"{os.environ.get('PROVE_NAME', 'rpi-flow-prove')}-{name}", "RPI_FLOW_VIEW": str(port),
+               "PROVE_PART": name, "RPI_FLOW_BOARD": board}
+        p = subprocess.Popen([sys.executable, __file__], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        lines[name] = []
+        for line in p.stdout:
+            lines[name].append(line)
+            print(line, end="", flush=True)
+        return p.wait()
+    codes = [go("start")] if "start" in parts else []
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("PROVE_SIDE", 3))) as pool:
+        codes += pool.map(go, [p for p in parts if p not in ("start", "steady")])
+    codes += [go("steady")] if "steady" in parts else []
+    text = "".join("".join(lines[p]) for p in parts)
+    bad = sum(l.startswith("FAILED") for l in text.splitlines())
+    end = f"{sum(l.startswith('ok') for l in text.splitlines())} ok, {bad} failed, {time.time() - start:.0f} s\n"
+    (PROOF / "results.txt").write_text(text + end)
+    print(end, PROOF / "results.txt", sep="")
+    return bool(bad or any(codes))
+
+
+def proof(board): return pi.WORK / ("proof" if board == "4" else f"proof-{board}")
+
+
+if __name__ == "__main__":
+    pi, wanted = load(), sys.argv[1:]
+    if "PROVE_PART" in os.environ:
+        PROOF = proof(pi.BOARD)
+        sys.exit(bool(one(os.environ["PROVE_PART"])))
+    boards = [wanted[1]] if len(wanted) > 1 and wanted[0] == "--board" else list(pi.BOARDS)
+    wanted = wanted[2:] if len(boards) == 1 else wanted
+    if set(wanted) - set(PARTS) or set(boards) - set(pi.BOARDS):
+        sys.exit(__doc__)
+    sys.exit(any([everything(b, [p for p in PARTS if p in wanted or not wanted]) for b in boards]))

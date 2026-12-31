@@ -1,0 +1,9 @@
+[package]
+name = "tool"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wasmtime = { path = "/work/sources/wasmtime/crates/wasmtime", default-features = false, features = ["cranelift", "pulley", "gc-copying"] }
+cranelift-codegen = { path = "/work/sources/wasmtime/cranelift/codegen", default-features = false, features = ["arm64"] }

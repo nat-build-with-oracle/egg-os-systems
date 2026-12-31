@@ -1,0 +1,19 @@
+#!/bin/sh
+# The first program. All of the system is in the memory already. OpenWrt has another one here, which copies the whole root once more: there is no room for that.
+# recorder writes down what is said from now on. trial ends a trial if nobody else does: it must not depend on procd
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# The graphics chip before the recorder: that opens /dev/fb0 at once and keeps it, and vc4 brings another one. Ten seconds at most, then it goes on without. Where the tree of the board
+# gives the monitor to the firmware (no --chip, and the emulator), vc4 finds nothing to do. /proc, /sys and /dev are the recorder's to make: here only for a moment
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+say() { echo "<5>claw: CHIP: $*" > /dev/kmsg; }
+for m in i2c-bcm2835 raspberrypi-hwmon vc4; do why=$(modprobe $m 2>&1) || say "driver $m: $why"; done
+n=0; until [ -e /sys/class/graphics/fb0 ] || [ $n -ge 100 ]; do n=$((n + 1)); usleep 100000; done
+name=$(cat /sys/class/graphics/fb0/name 2> /dev/null)
+case $name in *vc4*) : > /etc/chip.there; say "the monitor belongs to the graphics chip, after $n tenths of a second" ;; *) say "no graphics chip, the monitor is: ${name:-none}" ;; esac
+umount /dev; umount /sys; umount /proc
+recorder
+for m in vfat nls_cp437 nls_iso8859-1 usbhid hid-generic; do modprobe $m || echo "<5>claw: driver $m: not there" > /dev/kmsg; done         # the settings on the card, keyboard and mouse: in this kernel they are not built in
+mount -t squashfs -o ro,nodev,nosuid,loop /more.sq /more || echo "<5>claw: the packed programs do not open" > /dev/kmsg
+for f in $(cat /etc/more); do mount -o bind "/more/$f" "/$f" || echo "<5>claw: not in its place: $f" > /dev/kmsg; done
+trial < /dev/null > /dev/null 2>&1 &
+exec /sbin/init

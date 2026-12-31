@@ -1,0 +1,876 @@
+#!/usr/bin/env python3
+"""Speak, and question and answer stand on the monitor: in emulated Raspberry Pis 3 A+ with a ReSpeaker HAT,
+on their Wi-Fi. A real speech model for Thai, and tools/stand-in.py in the place of the agent.
+In the emulator only: nothing here says what a real board does.
+
+  EARS=ears.bin ./prove [PART ...]       the model, as ../flow-os-pi/tools/ears makes it. ./build comes first, for "cable" also ./build net small
+Parts, each with a Pi of its own, three at a time: long talk mute line full bridge network cable plain look pages small stop thinks debug live turns clock reset calls starts herdr sound ssh browser speaks early hush home still hat aloud button echo
+"cable" is the file for a boot loader, whose part is played: a network adapter, the Wi-Fi chip of the board and the HAT, all at once.
+test/loader.py has the real loader. "clock", "reset" and "calls" are the same file with a Wi-Fi chip that gets stuck there.
+NET=FILE: another file for a boot loader. JOBS=N: so many Pis at a time (3)
+Logs and pictures: .work/prove/"""
+import array, concurrent.futures, fcntl, hashlib, json, math, os, pathlib, re, shlex, shutil, signal, struct, subprocess, sys, time, wave
+sys.dont_write_bytecode = True
+LAB = pathlib.Path(__file__).resolve().parent
+TREE, WORK, OUT = LAB / ".work/tree", LAB / ".work/flow", LAB / ".work/prove"
+SOCKET, SENTENCE = TREE / ".work/speech.sock", LAB.parents[1] / "esp32/thai-stt-esp32/test/speech/3.wav"       # Common Voice, CC0: a hotel in Bali
+ROOM, PI, HAT = "10.0.3.2", "10.0.3.15", "/machine/peripheral/hat"
+PARTS = ["long", "talk", "mute", "line", "full", "bridge", "network", "cable", "plain", "look", "pages", "small", "stop", "thinks", "debug", "live", "turns", "clock", "reset", "calls", "starts", "herdr", "sound", "ssh", "browser", "speaks", "early", "hush", "home", "still", "hat", "aloud", "button", "own", "keys", "echo", "itself", "mouse", "rest"]
+VOICE = {"itself": "hat", "speaks": "jack", "early": "jack", "hush": "jack", "home": "home", "hat": "hat", "aloud": "hat", "button": "hat", "echo": "hat"}               # flow.txt; the others: nothing, that is jack
+STUCK = {"clock": "NO CLOCK AT THE START", "reset": "CORE STAYS IN RESET", "calls": "THE CHIP CALLS ALL THE TIME"}
+
+
+def until(f, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if r := f(): return r
+        time.sleep(.2)
+
+
+OURS = int(hashlib.sha256(str(LAB).encode()).hexdigest()[:8], 16)      # of this checkout: another one may run at the same time, and "rm" goes by the name
+
+
+class Pi:
+    def __init__(self, part, flow="claw", net=None, *more):
+        self.part, self.name, self.bad, self.shots = part, f"rpi-flow-claw-{part}-{OURS % 65536:04x}", 0, 0
+        self.env = {**os.environ, "RPI_FLOW_NAME": self.name, "RPI_FLOW_VIEW": str(20000 + 80 * (OURS % 150) + 2 * PARTS.index(part))}
+        self.dir = WORK / "runs" / self.name
+        self.run("rm", check=False); self.run("new", "--hat", "2", *(["-device", "loader,file=mark,addr=0x61000,force-raw=on"] if net else []), *more)
+        shutil.copytree(LAB / "tools", self.dir / "x/claw-pi/tools"); (self.dir / "x/flow-os-pi").symlink_to("/lab")
+        if net: return self.from_net(net)
+        self.run("set", f"send_to = {flow} http://{ROOM}:6416", "microphone = hat", *([f"voice = {VOICE[part]}"] if part in VOICE else []), *(["page = flow"] if part == "talk" else []))
+
+    def from_net(self, image):
+        """As a boot loader starts it (../flow-os-pi/test/net-pi.py): its mark is in the memory, and the card in the socket is the loader's"""
+        (self.dir / "mark").write_bytes(b"NETBOOT\0claw".ljust(64, b"\0")); shutil.copy(image, self.dir / "loader.img")
+        (self.dir / "config").write_text("arm_64bit=1\r\nkernel=loader.img\r\n")
+        (self.dir / "boot").write_text("server = 10.0.3.2\r\nsystem = claw\r\nwifi_name = flow-lab\r\nwifi_password = starry-night\r\nwifi_country = TH\r\n")
+        for f in "kernel8.img", "flow.txt", "ears.bin", "words.bin": self.inside("mdel", "-i", "/pi/card.img@@4M", f"::{f}")
+        for f, to in ("loader.img", "loader.img"), ("config", "config.txt"), ("boot", "boot.txt"):
+            if (r := self.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", f"/pi/{f}", f"::{to}")).returncode: raise RuntimeError(r.stderr)
+
+    def run(self, *what, check=True):
+        r = subprocess.run([LAB / "run", *what], env=self.env, text=True, capture_output=True)
+        if check and r.returncode: raise RuntimeError(f"{self.part}: run {' '.join(what)}: {r.stdout}{r.stderr}")
+        return r.stdout
+
+    def tell(self, good, what): self.bad += not good; print("ok  " if good else "BAD ", f"{self.part}: {what}{'' if good else self.waited()}", flush=True)
+    def waited(self):
+        """A computer that is short of memory lets the emulator stand still for up to a second, and a button is not seen. That stays BAD, but it says so (#79)"""
+        ms = {k: int(m[1]) // 1000 for k in ("memory", "cpu", "io") if (m := re.search(r"^some .*total=(\d+)", self.inside("cat", f"/sys/fs/cgroup/{k}.pressure").stdout, re.M))}
+        return f" [this emulator has waited for the computer so far, in ms: {ms}; up to 250 is usual]" if ms else ""
+    def inside(self, *what, detach=False): return subprocess.run(["docker", "exec", *(["-d"] if detach else []), "-u", f"{os.getuid()}:{os.getgid()}", self.name, *what], capture_output=True, text=True)
+    def log(self): return self.run("log", check=False)
+    def said(self, words, seconds=30, times=1): return until(lambda: self.log().count(words) >= times, seconds)
+    def shot(self, name): time.sleep(1.2); self.run("shot", str(OUT / f"{self.part}-{name}.png"))
+
+    def bridge(self, command, *more, ears="/lab/.work/speech.sock"):
+        self.no_bridge(); log = self.dir / "bridge.log"; n = log.read_text().count("Ready") if log.exists() else 0
+        self.inside("sh", "-c", f"exec python3 -Bu /pi/x/claw-pi/tools/bridge.py --ears ears=unix:{ears}#ears --only {PI} {"" if "--listen" in more else f"--listen {ROOM}:6416"} --command '{command}' {' '.join(more)} >> /pi/bridge.log 2>&1", detach=True)
+        if not until(lambda: log.exists() and log.read_text().count("Ready") > n, 15): raise RuntimeError(f"no bridge: {log.read_text() if log.exists() else ''}")
+    def no_bridge(self): self.inside("pkill", "-f", "bridge.py"); until(lambda: self.inside("pgrep", "-f", "bridge.py").returncode, 5)
+
+    def start(self):
+        self.run("power", "on")
+        self.run("unplug", "mic")                              # else the sentence goes into the USB microphone, and not into the HAT
+        ok = self.said("microphone: ReSpeaker", 60) and until(lambda: PI in self.run("sh", "net", check=False), 60)
+        self.tell(ok, "the Pi has started, with the microphones of the HAT and an address")
+
+
+    def order(self): self.run("say", str(SENTENCE))
+    def halt(self): self.run("say", str(self.dir / "halt.wav"))
+    def left(self): return self.inside("pgrep", "-fc", "^sleep 43").stdout.strip()
+    def press(self, seconds=.2): qmp(self, True); time.sleep(seconds); qmp(self, False); time.sleep(.2)
+    def frame(self): time.sleep(2.5); s = json.loads(self.run("sh", "state"))["screen"]; return s["ms"], s["fps"]
+
+    def colour(self, x, y, w, h):
+        """How much of it there is in this part of the monitor, in thousandths of both sides: 0 is grey"""
+        ask(self, {"execute": "screendump", "arguments": {"filename": "/pi/colour.ppm"}}); kind, size, _, px = (self.dir / "colour.ppm").read_bytes().split(b"\n", 3); W, H = map(int, size.split())
+        if kind != b"P6" or len(px) != 3 * W * H: raise RuntimeError("a picture of another kind")
+        return max(max(p) - min(p) for r in range(y * H // 1000, (y + h) * H // 1000, 3) for c in range(x * W // 1000, (x + w) * W // 1000, 3) for p in [px[3 * (r * W + c):3 * (r * W + c) + 3]])
+    def flames(self, large):
+        """How much of a circle just outside the orb (an eighth further out than its rim; the small one is a fifth smaller meanwhile) is of the colour of fire, in percent; and the same for the circle where a ring turned once, as light: 0 to 255"""
+        ask(self, {"execute": "screendump", "arguments": {"filename": "/pi/fire.ppm"}}); _, size, _, px = (self.dir / "fire.ppm").read_bytes().split(b"\n", 3); W, H = map(int, size.split())
+        x, y, side = (W / 2, H / 2, H) if large else (W * .097, H * .74, H / 3); fire, inside = [], []
+        for a in range(-125, 126, 5):                          # not at the bottom, there are words
+            for r, to in (.45 if large else .36, fire), (.345 if large else .276, inside): c, d = round(x + r * side * math.sin(math.radians(a))), round(y - r * side * math.cos(math.radians(a))); at = 3 * (d * W + c); to.append(px[at:at + 3])
+        return round(100 * sum(p[0] > 90 and p[0] - p[2] > 40 for p in fire) / len(fire)), max(p[1] for p in inside)
+    def orders(self): return len(re.findall(r"claw: order \d+: [\d.]+ s of sound", self.log()))
+
+    def moves(self):
+        frames = lambda: json.loads(self.run("sh", "state"))["screen"]["frames"]
+        a = frames(); time.sleep(1); return frames() - a
+
+    def end(self):
+        shutil.copy(self.dir / "bridge.log", OUT / f"{self.part}-bridge.log") if (self.dir / "bridge.log").exists() else None
+        (OUT / f"{self.part}-serial.log").write_text(self.log())
+        (OUT / f"{self.part}-emulator.log").write_text(subprocess.run(["docker", "logs", self.name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace").stdout + "".join(f"== {f.name}\n{f.read_text(errors='replace')[-3000:]}" for f in self.dir.glob("*.log") if f.name not in ("bridge.log", "serial.log")))
+        self.run("rm", check=False)
+
+
+def ask(pi, what):
+    code = ("import json,socket,sys;s=socket.socket(socket.AF_UNIX);s.connect('/pi/qmp.sock');f=s.makefile('rw');f.readline();"
+            "[(f.write(json.dumps(c)+'\\n'),f.flush(),f.readline()) for c in ({'execute':'qmp_capabilities'},json.loads(sys.argv[1]))]")
+    r = pi.inside("python3", "-c", code, json.dumps(what))
+    if r.returncode: raise RuntimeError(r.stderr)
+
+
+def qmp(pi, down): ask(pi, {"execute": "qom-set", "arguments": {"path": HAT, "property": "button", "value": down}})
+
+
+def talk(pi):
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 6"); pi.start(); pi.shot("0-ready"); b, c = pi.colour(0, 0, 200, 72), pi.colour(300, 150, 400, 350)
+    pi.tell("flow" in pi.run("sh", "page") and "claw: page" not in pi.log() and b < 60 and c > BLUE, f"page = flow in flow.txt: the large orb from the start on, and nobody has pressed anything (colour: tabs {b}, large orb {c})"); pi.order()
+    pi.tell(pi.said("order 1: ", 10), "nobody has pressed anything: it listens, and the sentence goes out")
+    time.sleep(2); pi.shot("2-thinking"); pi.tell(pi.moves() > 5, "the orb moves while the agent thinks")
+    pi.tell(pi.said("order 1: an answer", 30), "the answer is there"); pi.shot("3-answer")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 0 400"); pi.order()
+    pi.tell(pi.said("order 2: an answer", 30), "a second one, with a very long answer"); pi.shot("4-long")
+    words = re.compile("[฀-๿]"); pi.tell(not words.search((pi.dir / "bridge.log").read_text()) and not words.search(pi.log()), "no word of it is in the log of the bridge or of the Pi")
+
+
+def mute(pi):
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py"); pi.start()
+    half = subprocess.Popen([LAB / "run", "say", str(SENTENCE)], env=pi.env, stdout=subprocess.DEVNULL); time.sleep(2.5); pi.shot("0-speaks")
+    pi.press(); pi.tell(pi.said("claw: muted", 5), "one press in the middle of a sentence: muted"); half.wait(); time.sleep(2.5); pi.shot("1-muted")
+    pi.tell(pi.orders() == 0, "nothing of that sentence goes out"); pi.order(); time.sleep(2.5); pi.tell(pi.orders() == 0, "a whole sentence while it is muted: nothing goes out")
+    half = subprocess.Popen([LAB / "run", "say", str(SENTENCE)], env=pi.env, stdout=subprocess.DEVNULL); time.sleep(2.2); pi.press()
+    pi.tell(pi.said("claw: listening", 5), "the next press, while somebody speaks: it listens again"); half.wait()
+    pi.tell(pi.said("in the middle of a sentence", 8) and pi.orders() == 0, "a sentence without its beginning is no order"); pi.shot("1-middle"); time.sleep(2.5); pi.tell(pi.orders() == 0, "and nothing from before comes out"); pi.order()
+    pi.tell(pi.said("order 1: an answer", 30), "the next sentence gets its answer"); pi.shot("2-again"); n = pi.orders()
+    talk = goes_on(pi, 26); pi.tell(pi.said("piece 1 of a long talk", 40), "somebody who speaks for 26 s: the first piece is at the bridge"); time.sleep(1); pi.press(); talk.wait(); time.sleep(4); pi.shot("3-long"); pi.tell(pi.orders() == n and pi.log().count("a long talk:") == 1, "a press before the end: neither half is an order")
+
+
+def long_one(pi, seconds):
+    """So many seconds of voice without a pause"""
+    with wave.open(str(SENTENCE)) as w: form, sound = w.getparams(), w.readframes(w.getnframes())
+    step = form.framerate // 50 * form.nchannels * 2; parts = [sound[i:i + step] for i in range(0, len(sound) - step, step)]
+    loud = lambda p: max(abs(v) for v in struct.unpack(f"<{len(p) // 2}h", p)); most = max(map(loud, parts))
+    voice = b"".join(p for p in parts if loud(p) > most / 30); all_ = (voice * (seconds * 50 * step // len(voice) + 1))[:seconds * 50 * step]
+    file = pi.dir / f"long-{seconds}.wav"
+    with wave.open(str(file), "wb") as w: w.setparams(form); w.writeframes(all_)
+    return file
+
+
+def goes_on(pi, seconds): return subprocess.Popen([LAB / "run", "say", str(long_one(pi, seconds))], env=pi.env, stdout=subprocess.DEVNULL)
+
+
+def long(pi):
+    """Longer than the 20 s that the Pi can keep (#144)"""
+    pieces = lambda: pi.log().count("of a long talk: "); ran = lambda: (pi.dir / "bridge.log").read_text().count("an order, done"); seconds = lambda n: float(re.search(rf"claw: order {n}: ([\d.]+) s of sound", pi.log())[1])
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 25"); pi.start(); talk = goes_on(pi, 40); time.sleep(32); pi.shot("0-speaks"); talk.wait()
+    ok = pi.said("order 1: ", 10) and pieces() >= 1; pi.tell(ok and 37 < seconds(1) < 43, f"40 s without a pause: one order, {seconds(1) if ok else 0} s, after {pieces()} pieces"); before = pieces()
+    talk = goes_on(pi, 26); pi.tell(pi.said("of a long talk: ", 30, before + 1) and ran() == 0, "the next one, while the agent works: its piece goes to the bridge at once"); talk.wait(); time.sleep(2); pi.shot("1-waits")
+    pi.tell(pi.said("order 2: an answer", 70) and (pi.orders(), ran()) == (2, 2), "both get their answers, one after the other"); pi.shot("2-answers")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py"); talk = goes_on(pi, 80); talk.wait(); pi.said("order 3: ", 10); time.sleep(5); pi.shot("3-asks"); pi.tell(ran() == 2 and "order 3: an answer" not in pi.log(), "80 s: it waits for the button"); pi.press()
+    pi.tell(pi.said("order 3: an answer", 20) and "the button, sent" in pi.log() and "claw: muted" not in pi.log(), "the press sends it, and does not mute"); n = pi.orders()
+    talk = goes_on(pi, 200); until(lambda: "longer than 180 s" in pi.log() or talk.poll() is not None, 400); pi.tell("longer than 180 s" in pi.log() and talk.poll() is None, "somebody who does not stop for three minutes: it says so, while they still speak"); pi.shot("4-too-long"); talk.wait(); time.sleep(4); pi.tell((pi.orders(), ran(), pi.log().count("not sent")) == (n, 3, 1), "nothing of it is an order, and it says so once")
+    pi.order(); pi.tell(pi.said(f"order {n + 1}: an answer", 30), "the next sentence gets its answer"); words = re.compile("[฀-๿]"); pi.tell(not words.search((pi.dir / "bridge.log").read_text().replace("refused with 504: ถอดเสียงนานเกินไป", "")) and not words.search(pi.log()), "no word of it is in a log")       # but the sentence of the bridge itself, if the ears were too slow
+
+
+def line(pi):
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 20", "--limit", "60"); pi.start(); pi.order(); pi.said("order 1: ", 10); pi.order(); time.sleep(1.5); pi.order(); time.sleep(2)
+    pi.shot("1-waits"); pi.tell(pi.orders() == 1, "two more sentences while the agent thinks: they wait"); pi.tell(pi.said("order 3: an answer", 80), "and then get their answers, one after the other")
+    ran = (pi.dir / "bridge.log").read_text().count("an order, done"); pi.tell((pi.orders(), ran) == (3, 3), f"three sentences, {pi.orders()} orders, {ran} have run"); pi.shot("2-all")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py", "--least", "1000"); pi.order(); pi.tell(pi.said("order 4: too short", 20), "what is no order leaves a line that says why"); pi.shot("3-short"); pi.press(1.4); time.sleep(1); pi.shot("4-short-flow"); time.sleep(9); pi.shot("5-flow-later")
+
+
+def full(pi):
+    (pi.dir / "x/slow-first").write_text("#!/usr/bin/env python3\nimport pathlib, time\nf = pathlib.Path('ran'); n = len(f.read_text()) if f.exists() else 0; f.write_text('x' * (n + 1)); time.sleep(0 if n else 50); print('answer', n + 1)\n")
+    (pi.dir / "x/slow-first").chmod(0o755); pi.bridge("/pi/x/slow-first", "--limit", "80"); pi.start(); pi.order(); pi.said("order 1: ", 10)
+    for n in range(4): pi.order(); time.sleep(1.5)             # between them it is quiet for so long that each is one of its own
+    pi.tell(pi.said("three wait already", 5) and pi.orders() == 1, "one runs, three wait, and the next one is not taken"); pi.shot("1-full")
+    pi.tell(pi.said("order 4: an answer", 60), "the three that waited get their answers"); time.sleep(3); ran = (pi.dir / "bridge.log").read_text().count("an order, done")
+    pi.tell((pi.orders(), ran) == (4, 4), f"five sentences, {pi.orders()} orders, {ran} have run"); pi.shot("2-after")
+
+
+def cable(pi):
+    pi.run("power", "on"); pi.run("unplug", "mic"); pi.run("plug", "lan"); state = lambda: json.loads(pi.run("sh", "state"))
+    both = lambda: (s := state())["ethernet"]["address"] and s["wifi"]["address"] and s["mic"]["hat"] and s
+    s = until(both, 90); pi.tell(s, f"adapter, Wi-Fi chip and HAT at once: {s and (s['ethernet']['address'], s['wifi']['address'], s['mic']['name'])}")
+    pi.tell(pi.said("a boot loader has got this system", 1), "it has come over the network")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 1", "--only", s["ethernet"]["address"]); pi.order()
+    pi.tell(pi.said("order 1: an answer", 30) and "over the cable" in pi.log(), "the first order goes over the cable"); pi.shot("1-both")
+    half = subprocess.Popen([LAB / "run", "say", str(SENTENCE)], env=pi.env, stdout=subprocess.DEVNULL); time.sleep(2.5); pi.run("cable", "out"); half.wait()
+    pi.tell(pi.said("order 2: an answer", 40) and "over Wi-Fi" in pi.log(), "the cable is out in the middle of a sentence: that order goes over Wi-Fi"); pi.shot("2-out")
+    pi.run("cable", "in"); until(both, 30); pi.order(); pi.tell(pi.said("order 3: an answer", 40), "the cable is in again: the next order gets its answer")
+    pi.run("air", "up", "off"); pi.said("wifi: not connected", 30); pi.order()
+    pi.tell(pi.said("order 4: an answer", 40) and pi.log().count("over the cable") == 2, "the Wi-Fi is away: over the cable again")
+    pi.run("air", "up", "on"); until(both, 60); pi.bridge("/pi/x/claw-pi/tools/stand-in.py 8", "--only", s["ethernet"]["address"]); pi.order(); pi.said("order 5: ", 10); time.sleep(3); pi.run("cable", "out")
+    pi.tell(pi.said("order 5: an answer", 40), "the cable is out while the agent thinks: the answer comes over Wi-Fi"); pi.tell(pi.moves() > 5, "and the orb moves"); pi.shot("3-thinks")
+    ran = (pi.dir / "bridge.log").read_text().count("an order, done"); pi.tell((pi.orders(), ran) == (5, 5), f"five sentences, {pi.orders()} orders, {ran} have run")
+
+
+def bridge(pi):
+    pi.start(); pi.order(); time.sleep(4); pi.shot("1-none"); pi.tell("order 1: " in pi.log() and "no answer" not in pi.log(), "there is no bridge yet: the Pi keeps the order and tries again")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 60"); time.sleep(4); pi.no_bridge(); time.sleep(5); pi.shot("2-away"); pi.tell(pi.moves() > 5, "the bridge ends while the agent thinks: the orb moves on")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py", "--limit", "3"); pi.tell(pi.said("order 1: no answer", 30), "the bridge begins anew: the Pi learns that the order is lost"); time.sleep(3); pi.shot("3-lost")
+    ran = (pi.dir / "bridge.log").read_text().split("Ready")[-1].count("an order,"); pi.tell(ran == 0, "and it did not go out a second time")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 1000", "--limit", "3"); pi.order(); pi.tell(pi.said("order 2: no answer", 30), "an agent that never ends: the bridge ends it, and the Pi says so"); pi.shot("4-never")
+
+
+def network(pi):
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 8"); pi.start(); pi.order(); pi.said("order 1: ", 10); time.sleep(2)
+    pi.run("air", "up", "off"); time.sleep(6); pi.shot("away"); pi.tell(pi.moves() > 5, "the Wi-Fi goes away while the agent thinks: the orb moves on")
+    pi.run("air", "up", "on"); pi.tell(pi.said("order 1: an answer", 58), "it is back, and the answer comes, of the same order"); pi.shot("back")
+    pi.tell((pi.dir / "bridge.log").read_text().count("an order,") == 1, "which has run once")
+
+
+def stuck(pi):
+    """The Wi-Fi chip never does what its driver waits for. On 29 December 2026 a real Pi began anew every 30 s, because core 0 waited for ever"""
+    pi.run("power", "on"); began = time.time(); pi.run("unplug", "mic"); pi.run("plug", "lan"); starts = lambda: pi.log().count("rpi-flow-baremetal on a")
+    link = until(lambda: starts() < 2 and (m := re.search(r"ethernet: this Pi is http://([\d.]+)", pi.log())) and m[1], 40)
+    pi.tell(link and pi.said("microphone: ReSpeaker", 20), "the cable has an address and the HAT is there, with a Wi-Fi chip that is stuck")
+    if link:
+        pi.bridge("/pi/x/claw-pi/tools/stand-in.py 1", "--only", link); pi.order(); pi.tell(pi.said("order 1: an answer", 30), "an order gets its answer over the cable")
+    pi.tell(pi.said(STUCK[pi.part], 60), f"the log names the place: {STUCK[pi.part]}")
+    pi.tell(pi.said("wifi: the chip does not start", 150), "and then: the chip does not start"); time.sleep(max(0, began + 75 - time.time())); pi.shot("1-without")
+    if link: pi.order(); pi.tell(pi.said("order 2: an answer", 30), "one more order, after that")
+    pi.tell(starts() == 1 and pi.moves() > 5, f"{time.time() - began:.0f} s after the start: {starts()} start, and the orb moves")
+
+
+def plain(pi):
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py", "--name", "other"); pi.start(); pi.run("say", str(SENTENCE))
+    pi.tell(until(lambda: "คำตอบทดสอบ" in pi.run("sh", "said"), 30), "without a line for claw in flow.txt it is Flow OS as always"); pi.shot("flow")
+
+
+# How much colour an orb has. Measured on 29 December 2026: it listens: small 71 and 75, large 72. Muted: small 2, large 0
+# With the two states exchanged on purpose all four checks failed, the same day
+BLUE, GREY = 40, 6                                         # of an orb that listens at least, of a muted one at most
+
+
+def look(pi):
+    """The seven pictures of design/README.md, and the button"""
+    small, large, bar = (20, 620, 150, 240), (300, 150, 400, 350), (0, 0, 200, 72)      # where the orbs are, and the tabs
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py --stream 8", "--stream", "--model", "stand-in/none", "--tools", "'Ls Read Grep'")
+    pi.start(); time.sleep(3); pi.shot("5-terminal-start"); b, c = pi.colour(*bar), pi.colour(*small); pi.tell(b > 80 and c > BLUE and "terminal" in pi.run("sh", "page"), f"without a page in flow.txt, after the start: the terminal, with a living orb (colour: tabs {b}, small orb {c})"); terminal = pi.frame()
+    muted = lambda: pi.log().count("claw: muted"); page = lambda name: pi.log().count(f"claw: page {name}")
+    qmp(pi, True); pi.tell(pi.said("claw: page flow", 4) and not muted(), "the button is held: after a second the page Flow, before it comes up"); time.sleep(1.5); qmp(pi, False); time.sleep(.5)
+    pi.tell((muted(), page("flow"), page("terminal")) == (0, 1, 0), "and when it comes up, nothing more"); pi.shot("1-listening"); b, c = pi.colour(*bar), pi.colour(*large); pi.tell(b < 60 and c > BLUE, f"no tabs there, and a living orb (colour: tabs {b}, large orb {c})"); flow = pi.frame()
+    pi.tell(terminal[0] <= flow[0], f"a picture with the terminal takes {terminal[0]} ms, one with the large orb {flow[0]} ms ({terminal[1]} and {flow[1]} a second)")
+    pi.order(); pi.said("order 1: ", 10); time.sleep(3.5); pi.shot("2-thinking"); pi.tell(pi.said("order 1: an answer", 30), "an order on this page"); pi.shot("7-orb-with-lines")
+    pi.press(.7); pi.tell(pi.said("claw: muted", 3) and page("terminal") == 0, "held for 0.7 s: muted, the same page"); pi.shot("4-muted"); c = pi.colour(*large); pi.tell(c < GREY, f"the large orb is grey (colour {c})")
+    pi.press(1.4); pi.tell(page("debug") == 1 and page("terminal") == 0, "held again: the page Debug"); pi.shot("muted-debug")
+    pi.press(1.4); pi.press(1.4); pi.tell(page("terminal") == 1 and muted() == 1, "and once more: the terminal, and still muted"); pi.shot("muted-terminal"); b, c = pi.colour(*bar), pi.colour(*small); pi.tell(b > 80 and c < GREY, f"the small orb is grey, too (colour: tabs {b}, small orb {c})")
+    pi.press(); pi.tell(pi.said("claw: listening", 3), "a short press: it listens"); time.sleep(1); c = pi.colour(*small); pi.tell(c > BLUE, f"with colours again (small orb {c})")
+    tab = (10, 60, 24, 12)                                     # the line under the first tab. More to the right the large orb has words, after an order
+    turn = lambda name: (pi.run("sh", "page " + name), time.sleep(1))[0]; n = page("flow"); turn("flow"); b, c = pi.colour(*tab), pi.colour(*large); pi.tell(page("flow") == n + 1 and b < 60 and c > BLUE and "flow" in pi.run("sh", "page"), f"page flow in the shell: the large orb, without the button (colour: tabs {b}, large orb {c})")
+    # The emulator has no 3D part, and a read of its registers through the display would stop it: so the driver has to end at the power, and nothing may look different (#199)
+    c = pi.colour(*large); said = pi.run("sh", "chip"); pi.tell("chip: off: the cores draw" in said and "chip: off" in pi.log(), "the graphics chip is off after the start"); said = pi.run("sh", "chip on"); lines = [l for l in pi.log().splitlines() if "] chip: " in l]
+    pi.tell("chip: power: the firmware does not say that the 3D part is on: the cores draw" in said and len(lines) == 2 and "chip: power: " in lines[1], f"chip on: it ends before the first register: {lines[-1:]}"); d = pi.colour(*large); pi.tell(pi.moves() > 5 and d > BLUE, f"and the cores draw as before (large orb {c}, now {d})")
+    said = pi.run("sh", "chip try"); pi.tell("1 power: it was -1, now it is -1" in said and "No register of the 3D part was touched" in said and "reads the first" not in said and pi.moves() > 5, "chip try: the same, step by step"); pi.run("sh", "chip off"); pi.tell("chip: off: the cores draw" in pi.run("sh", "chip"), "chip off")
+    turn("nowhere"); pi.tell("flow" in pi.run("sh", "page") and pi.colour(*tab) < 60, "a page that does not exist: it stays"); turn("terminal"); b = pi.colour(*tab); pi.tell(b > 80 and muted() == 1, f"page terminal: the tabs are back, and nothing was muted by it (colour {b})")
+    feel = lambda *w: pi.run("sh", " ".join(("feel",) + w)); four = lambda *n: "\n".join(f"{k} = {v}" for k, v in zip(("rise", "fall", "high", "flames"), n)); same = lambda t, *n: four(*n) in t.replace("\r", "")
+    pi.tell(same(feel(), 220, 800, 80, 60) and same(feel("fall", "1500"), 220, 1500, 80, 60) and same(feel("flames", "30"), 220, 1500, 80, 30), "feel: how the orb moves, said and changed at once")
+    pi.tell(all("feel rise MS" in feel(*w) for w in (("fall", "9"), ("fall",), ("nothing", "5"), ("high", "101"))) and same(feel(), 220, 1500, 80, 30), "feel: a wrong word or number changes nothing"); feel("fall", "800"); feel("flames", "60")
+
+
+def pages(pi):
+    """Answers of all kinds, on the first two pages"""
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py --stream 6", "--stream"); pi.start(); pi.order(); pi.said("order 1: ", 10); time.sleep(3); pi.shot("thinking")
+    pi.tell(pi.said("order 1: an answer", 30), "an order with tools"); pi.shot("6-terminal-answer"); pi.order(); pi.tell(pi.said("order 2: an answer", 30), "a second one"); pi.shot("two")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 0"); pi.order(); pi.tell(pi.said("order 3: an answer", 30), "one without tools"); pi.press(1.4); pi.shot("3-answer")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 0 400"); pi.order(); pi.tell(pi.said("order 4: an answer", 30), "a very long one"); pi.shot("long")
+
+
+FALSE_EARS = """import asyncio, json
+async def one(r, w):
+    head = await r.readuntil(b"\\r\\n\\r\\n"); n = next(int(l.split(b":")[1]) for l in head.split(b"\\r\\n") if l.lower().startswith(b"content-length")); await r.readexactly(n)
+    body = json.dumps({"text": "หยุดครับ" if n < 5 * 32000 else "ช่วยดูไฟล์ในโฟลเดอร์นี้"}).encode(); open("/pi/heard-bytes", "a").write(f"{n}\\n")
+    w.write(b"HTTP/1.1 200 OK\\r\\nContent-Length: %d\\r\\n\\r\\n" % len(body) + body); await w.drain(); w.close()
+async def main(): await (await asyncio.start_unix_server(one, "/pi/false.sock")).serve_forever()
+asyncio.run(main())
+"""
+
+
+def stop(pi):
+    """There is no recording of "หยุด" here. So false ears hear it in each sound that is short, and the way of it is the real one"""
+    with wave.open(str(SENTENCE)) as w: form, sound = w.getparams(), w.readframes(w.getnframes())
+    second = form.framerate * form.nchannels * 2; first = next(i for i in range(0, len(sound), second // 50) if max(map(abs, struct.unpack(f"<{second // 100}h", sound[i:i + second // 100 * 2]))) > 3000)
+    with wave.open(str(pi.dir / "halt.wav"), "wb") as w: w.setparams(form); w.writeframes(sound[first:first + second])
+    (pi.dir / "false.py").write_text(FALSE_EARS); pi.inside("python3", "/pi/false.py", detach=True); ears = "/pi/false.sock"
+    (pi.dir / "x/family").write_text("#!/bin/sh\necho ran >> /pi/ran\nsleep 4341 &\nsetsid sleep 4342 &\n(setsid sleep 4343 &)\nsleep 4344\n"); (pi.dir / "x/family").chmod(0o755)
+    ran = lambda: (pi.dir / "ran").read_text().count("ran") if (pi.dir / "ran").exists() else 0
+    pi.bridge("/pi/x/family", "--limit", "200", ears=ears); pi.start(); pi.halt(); pi.tell(pi.said("order 1: stopped", 10) and ran() == 0, "nothing runs: the monitor says so, and the agent hears nothing of it"); pi.shot("0-nothing")
+    pi.order(); until(lambda: pi.left() == "4", 15); pi.tell(pi.left() == "4", "an order with three children, two of them on their own")
+    begin = time.time(); pi.halt(); pi.tell(pi.said("order 2: stopped", 10), f"one word, and it has stopped, {time.time() - begin:.1f} s after the first sound of it"); pi.tell(pi.left() == "0", "no child runs any more"); pi.shot("1-stopped")
+    pi.order(); pi.said("order 3: ", 10); n = pi.orders()
+    for _ in range(4): pi.order(); time.sleep(1.5)
+    pi.tell(pi.said("three wait already", 5) and pi.left() == "4", "one runs, three wait, one was not taken"); pi.halt(); pi.tell(pi.said("order 3: stopped", 10) and "and 3 that waited are gone" in pi.log(), "it stops past the full line, and the three are gone"); pi.shot("2-full")
+    time.sleep(3); pi.tell((pi.orders(), ran(), pi.left()) == (n, 2, "0"), f"none of them has run: {ran()} orders in all")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py", ears=ears); pi.order(); pi.tell(pi.said("order 4: an answer", 20), "the next order gets its answer"); pi.shot("3-next")
+
+
+def thinks(pi):
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py --thinks 6", "--stream", "--model", "stand-in/none"); pi.start(); pi.order(); pi.said("order 1: ", 10); time.sleep(4); pi.shot("0-thinks")
+    pi.tell(pi.said("order 1: an answer", 30), "an agent that writes what it thinks, as thClaws 0.9.4 does"); pi.shot("1-answer"); pi.press(1.4); pi.shot("2-flow")
+
+
+def live(pi):
+    """The words while somebody speaks, and what the agent thinks and calls while it works"""
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py --trace 14"); pi.start(); s = subprocess.Popen([LAB / "run", "say", str(SENTENCE)], env=pi.env, stdout=subprocess.DEVNULL)
+    time.sleep(3); pi.shot("0-begins"); time.sleep(1.8); pi.shot("1-speaks"); s.wait(); pi.tell(pi.said("order 1: ", 10), "a sentence"); m = re.search(r"the words so far: (\d+) times, the slowest after (\d+) ms, (\d+) times", pi.log())
+    pi.tell(m and int(m[1]) >= 4 and int(m[2]) < 1000, f"its words came while it was said: {m and m[0]}"); time.sleep(4); pi.shot("2-thinks"); time.sleep(5); pi.shot("3-tools"); pi.tell(pi.moves() > 5, "the orb moves meanwhile"); pi.shot("3b-writes")
+    s = subprocess.Popen([LAB / "run", "say", str(SENTENCE)], env=pi.env, stdout=subprocess.DEVNULL); time.sleep(3.5); pi.shot("4-both"); s.wait(); pi.tell(pi.said("order 1: an answer", 30), "the answer"); pi.said("order 2: ", 10); time.sleep(6)
+    pi.press(1.4); time.sleep(1); pi.shot("5-flow"); pi.press(1.4); time.sleep(3); pi.shot("6-debug"); pi.tell(pi.said("order 2: an answer", 30), "the second one"); time.sleep(2); pi.shot("7-debug-done"); log = (pi.dir / "bridge.log").read_text() + pi.log()
+    pi.tell("nowhere.example" not in log and not re.search("[฀-๿]", log), "no word, no thought and no request is in a log")
+
+
+def turns(pi):
+    """The flames around the orb: they burn while an order is on its way, in a silent room, until the last one is answered. No ring turns inside"""
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py --trace 16"); pi.start()
+    for large in False, True:
+        name = "large" if large else "small"; n = 2 * large; look = lambda k: [(pi.flames(large), time.sleep(.13))[0] for _ in range(k)]
+        if large: pi.press(1.4); time.sleep(1)
+        before = look(4); alone = pi.frame(); pi.shot(f"{name}-0-before"); pi.order(); pi.said(f"order {n + 1}: ", 10); time.sleep(2); seen = look(8); pi.shot(f"{name}-1-works"); burns = pi.frame()
+        pi.tell(max(f for f, _ in before) < 10 and min(f for f, _ in seen) > 50, f"the {name} orb is in flames while the agent works, and it is silent: {seen}; before: {before}")
+        pi.tell(burns[1] > 27, f"a picture takes {burns[0]} ms with them, {alone[0]} without; {burns[1]} and {alone[1]} a second")
+        pi.order()
+        if not large: pi.said("order 1: an answer", 40); time.sleep(1.5); seen = look(8); pi.tell(min(f for f, _ in seen) > 50, f"one is answered and one waits: they go on: {seen}")
+        pi.said(f"order {n + 2}: an answer", 60); time.sleep(2.3); seen = look(5); pi.shot(f"{name}-2-done"); pi.tell(max(f for f, _ in seen) < 10, f"all are answered: no flames any more: {seen}")
+
+
+def starts(pi):
+    """Why it started, in the log and in the state. RPI_FLOW_TOOLS=hatcher-os-tools:... in front: with an emulator whose chip tells it (../hatcher-os/tools/chip.patch)"""
+    tells = "RPI_FLOW_TOOLS" in os.environ; why = lambda: json.loads(pi.run("sh", "state"))["started"]
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py"); pi.start(); s = why(); pi.tell(s == ("power" if tells else "unknown: no note"), f"after the switch: {s}")
+    pi.run("sh", "reboot", check=False); pi.tell(until(lambda: len(re.findall("started by: ", pi.log())) == 2, 40), "it starts again, by order")
+    until(lambda: PI in pi.run("sh", "net", check=False), 60); s = why(); pi.tell(re.fullmatch(r"order: reboot, after \d+ s", s), f"and says so: {s}")
+    pi.run("power", "off"); pi.run("power", "on"); pi.said("microphone: ReSpeaker", 60); until(lambda: PI in pi.run("sh", "net", check=False), 60); s = why(); pi.tell(s == ("power" if tells else "unknown: no note"), f"off and on: the note counts for one start only: {s}")
+
+
+def beside(pi, name="ฉันจอง"):
+    """herdr_view.py in the room of this Pi, with the false herdr of test/herdr-view.py"""
+    test = (LAB.parent / "claw-pi/test/herdr-view.py").read_text(); d = pi.dir / "h"; d.mkdir()
+    (d / "herdr.py").write_text(re.search(r'FALSE_HERDR = r"""\n(.*?)"""', test, re.S)[1]); (d / "pane").write_text("● before\n● ทำเสร็จแล้ว\n  second line\n\n❯ \n")
+    one = lambda state: dict(agent="claude", agent_status=state, name="hatcher-oracle", pane_id="w1:p1", cwd="/x/hatcher-oracle")
+    (d / "here").write_text(json.dumps([one("idle"), dict(agent="codex", agent_status="blocked", name="other", pane_id="w2:p1", cwd="/x/another"), dict(agent="claude", agent_status="working", name="third", pane_id="w3:p1", cwd="/x/a-long-name-of-a-folder")]))
+    pi.inside("sh", "-c", "exec python3 -Bu /pi/x/claw-pi/tools/herdr_view.py serve --socket /pi/h/s --machine black= --machine m6=away --talk 'hatcher=w1:p1@black " + name + "' --herdr 'python3 /pi/h/herdr.py /pi/h' > /pi/herdr.log 2>&1", detach=True)
+    pi.tell(until(lambda: (pi.dir / "herdr.log").exists() and "Ready" in (pi.dir / "herdr.log").read_text(), 15), "herdr_view.py runs beside the bridge")
+    return d
+
+
+def herdr(pi):
+    """The page herdr with a false herdr (that of test/herdr-view.py), and a word to an agent: the press sends it, without one nothing goes out. The name it hears is "ฉันจอง": so the sentence begins"""
+    d = beside(pi); asked = lambda: (d / "asked").exists(); calls = lambda: len((d / "calls").read_text().splitlines()) if (d / "calls").exists() else 0
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 1", "--herdr", "/pi/h/s"); pi.start(); time.sleep(4); n = calls(); time.sleep(5); pi.tell(calls() == n, f"nobody looks at the page: nobody calls herdr ({calls() - n} times)")
+    for _ in range(3): pi.press(1.4)
+    pi.tell(pi.said("claw: page herdr", 5) and until(lambda: calls() > n, 8), "held three times: the page herdr, and it asks"); time.sleep(3); pi.shot("1-page")
+    for _ in range(1): pi.press(1.4)
+    pi.order(); time.sleep(5); pi.shot("2-asks"); pi.tell(not asked(), "a sentence with a name in front: it waits, and nothing is sent"); pi.press()
+    pi.tell(pi.said("the button, sent", 5) and until(asked, 5) and "claw: muted" not in pi.log(), "the press sends it, and does not mute"); pi.shot("3-sent")
+    r = pi.inside(*shlex.split(re.search(r'with: (.*?) "\.\.\."', (d / "asked").read_text())[1]), "ทดสอบ ได้รับแล้ว")        # as it is told to
+    pi.tell(r.returncode == 0 and pi.said("order 1: an answer", 15), f"the agent answers, and it comes back: {r.stderr.strip()[-200:]}"); pi.shot("4-answer")
+    (d / "asked").rename(d / "first"); pi.order(); pi.press(1.4); pi.tell(pi.said("order 2: ", 10), "one more"); time.sleep(3); pi.shot("5-asks-flow")
+    pi.tell(pi.said("order 2: nobody pressed the button", 30) and not asked(), "nobody presses: it lets go by itself, and nothing is sent"); pi.shot("6-let-go")
+    pi.press(); pi.tell(pi.said("claw: muted", 5), "and after that the button mutes again")
+    pi.tell(not re.search("[฀-๿]", pi.log() + (pi.dir / "bridge.log").read_text() + (pi.dir / "herdr.log").read_text()), "no word is in a log")
+
+
+def sound(pi):
+    """What the bridge gets, sample by sample, against the file that was played into the HAT (48000 Hz, two channels), while the bridge is asked for the words so far. KEEP writes down each request"""
+    (pi.dir / "x/keep").write_text(KEEP); (pi.dir / "got").mkdir(); pi.inside("python3", "/pi/x/keep", detach=True)
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 9", "--listen", f"{ROOM}:6417", "--only", ROOM); pi.start()
+    long = pi.dir / "two.wav"; w = wave.open(str(SENTENCE)); form, one = w.getparams(), w.readframes(w.getnframes())
+    with wave.open(str(long), "wb") as o: o.setparams(form); o.writeframes(one[:int(5.75 * 16000) * 2] + one[int(.85 * 16000) * 2:])                    # without the pause: one long sentence
+    quiet = lambda: json.loads(pi.run("sh", "state"))["mic"].get("noise", {})
+    pi.tell(pi.said("the quietest second: ", 40), f"nobody speaks: the log says how quiet it is: {quiet()}"); heard = []
+    pi.order(); pi.order(); pi.press(1.4); pi.run("say", str(long)); pi.tell(pi.said("order 3: ", 60), "three sentences, two of them while the agent thinks, the last one 11 s long"); time.sleep(1)
+    got = {}
+    for f in sorted((pi.dir / "got").iterdir()):
+        head, _, body = f.read_bytes().partition(b"\r\n\r\n"); at = body.find(b"RIFF")
+        if (m := re.match(rb"POST \S+\?(phrase|so-far)=(\S+)", head)) and at >= 0: n = struct.unpack("<I", body[at + 40:at + 44])[0]; got.setdefault(m[1].decode(), []).append(body[at + 44:at + 44 + n])
+    whole, some = got.get("phrase", []), got.get("so-far", []); same = sum(any(w.startswith(p[:-9600]) for w in whole) for p in some)          # its last 0.3 s: the pause may still have been open
+    pi.tell(len(whole) == 3 and len(some) > 15 and same == len(some), f"{len(some)} times the words so far, {same} of them exactly the beginning of a whole sentence; whole ones: {len(whole)}")
+    for i, (w, file) in enumerate(zip(whole, (SENTENCE, SENTENCE, long)), 1):
+        bad, windows, worst, shift = compare(file, w); pi.tell(windows > 25 and bad == 0, f"sentence {i}, {len(w) / 32000:.1f} s: {windows} pieces of 0.1 s with a voice, {bad} of them damaged or moved, the worst one {worst:.3f} like the file")
+    fan, random_ = pi.dir / "fan.wav", __import__("random").Random(5); y = struct.unpack(f"<{len(one) // 2}h", one)
+    with wave.open(str(fan), "wb") as o: o.setparams(form); o.writeframes(struct.pack(f"<{len(y)}h", *(max(-32768, min(32767, round(v + random_.gauss(0, 330)))) for v in y)))      # hiss at -40 dB
+    left, said, sent = {}, {}, {}
+    for n, how in (4, "off"), (5, "on"):
+        pi.run("sh", "quiet " + how); pi.run("say", str(fan)); pi.said(f"order {n}: an answer", 60); last = [f.read_bytes() for f in sorted((pi.dir / "got").iterdir()) if re.match(rb"POST \S+\?phrase=", f.read_bytes()[:200])][-1]
+        at = last.find(b"RIFF"); w = last[at + 44:at + 44 + struct.unpack("<I", last[at + 40:at + 44])[0]]; v = struct.unpack("<4800h", w[1600:11200]); left[how] = 20 * math.log10(math.sqrt(sum(x * x for x in v) / 4800) / 32768 + 1e-6)
+        v = struct.unpack(f"<{len(w) // 2}h", w[:len(w) // 2 * 2]); power = [sum(x * x for x in v[i:i + 1600]) / 1600 for i in range(0, len(v) - 1599, 1600)]; db = lambda p: 10 * math.log10(p / 32768 ** 2 + 1e-10)
+        sent[how] = [db(sum(x * x for x in v) / len(v)), db(max(x * x for x in v)), db(min(sum(power[i:i + 4]) / 4 for i in range(len(power) - 3)))]
+        said[how] = [float(x) for x in (re.findall(rf"order {n}: [\d.]+ s of sound, (-?\d+) dB, loudest (-?\d+), the room (-?\d+)", pi.log()) or [()])[0]]
+    pi.tell(left["on"] < left["off"] - 8 and -46 < left["off"] < -34, f"a hiss in the room, before the voice begins: {left['off']:.0f} dB in what goes out, with quiet = on {left['on']:.0f} dB; " + (re.findall(r"turned down, (in \d+ ms for [\d.]+ s)", pi.log()) or ["no line in the log"])[-1])
+    show = lambda x: "/".join(f"{y:.0f}" for y in x); near = lambda x, y, most=.7: len(x) == len(y) == 3 and all(abs(p - q) <= most for p, q in zip(x, y))
+    pi.tell(near(said["off"], sent["off"]), f"the log says how loud the sentence, its loudest moment and the room were: {show(said['off'])} dB; counted from what went out: {show(sent['off'])}")
+    # both are rounded, and it was said twice: so 1 dB apart is the same
+    pi.tell(near(said["on"], said["off"], 1.5) and sent["on"][2] < said["on"][2] - 8, f"and with quiet = on still as the microphones heard it: {show(said['on'])}; what went out: {show(sent['on'])}")
+    for loud in "0.02", "0.2":
+        pi.run("tone", "330", "17", loud); q = quiet(); heard.append(q); pi.tell(q.get("tone_hz") == 330 and abs(q["left"] - q["right"]) < 1 and abs(q["tone"] - q["left"]) < 2, f"a steady tone of 330 Hz, {loud} of the loudest: {q}")
+    pi.tell(18 < heard[1]["tone"] - heard[0]["tone"] < 22, f"ten times as loud: {heard[1]['tone'] - heard[0]['tone']:.1f} dB more")
+    until(lambda: quiet().get("tone", 0) < -80, 30); pi.tell(quiet().get("tone", 0) < -80, f"the tone is over: it is not held: {quiet()}")
+
+
+def compare(file, got):
+    """-> pieces that are not as in the file, all with a voice in them, how alike the worst one is (1: the same), where the sound begins in the file"""
+    with wave.open(str(file)) as w: a = struct.unpack(f"<{w.getnframes()}h", w.readframes(w.getnframes()))
+    b = struct.unpack(f"<{len(got) // 2}h", got); N = 1600
+    def like(i, j, step=1):
+        x, y = a[i:i + N:step], b[j:j + N:step]
+        if i < 0 or j < 0 or len(x) != len(y) or len(x) < N // step: return 0
+        return sum(p * q for p, q in zip(x, y)) / (math.sqrt(sum(p * p for p in x) * sum(q * q for q in y)) or 1)
+    loud = [i for i in range(0, len(a) - N, N) if max(map(abs, a[i:i + N])) > 3000]; first = loud[len(loud) // 3]
+    each = [like(first, j, 8) for j in range(0, len(b) - N, 2)]; top = max(each); j = 2 * next(i for i, v in enumerate(each) if v > top - .05); j = max(range(max(0, j - 12), j + 13), key=lambda j: like(first, j)); shift = j - first
+    each = [max(like(i, i + shift + d) for d in range(-2, 3)) for i in loud if 0 <= i + shift - 2 and i + shift + N + 2 <= len(b)]
+    return sum(v < .95 for v in each), len(each), min(each, default=0), -shift / 16000
+
+
+def ssh(pi):
+    """The other way in, which the board gets its new systems through. Another class with the name of its door once took its place in the finished program, and nothing said so"""
+    pi.start(); out = lambda *c: subprocess.run(["timeout", "20", LAB / "run", "ssh", *c], env=pi.env, stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+    pi.tell('"system"' in out("state"), "ssh answers"); pi.tell("claw: orders go to" in out("log"), "and once more, another command"); pi.tell("ssh: " in pi.log(), "the log knows who came")
+
+
+def still(pi):
+    """Core 0 stands still, on purpose: the monitor says so while it lasts, the log after it, and the next start if it never ends"""
+    band = lambda: pi.colour(0, 965, 600, 30); pi.start(); time.sleep(2); b = band(); log = lambda: (pi.dir / "serial.log").read_text(errors="replace")
+    pi.tell(b < 40 and "still: " not in log(), f"nothing stands still during the start, and nobody says so (colour of the band: {b})")
+    for n, how in enumerate((["9"], ["9", "deaf"]), 1):
+        p = subprocess.Popen([LAB / "run", "sh", "stand", *how], env=pi.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(6.5); b = band(); pi.shot(f"{n}-stands"); p.wait()
+        pi.tell(b > 80, f"stand {' '.join(how)}: the monitor says it while it lasts (colour {b})"); ok = until(lambda: log().count("and went on") == n, 20); time.sleep(1.5); b = band()
+        pi.tell(ok and b < 40, f"it goes on: the log says so, and the monitor is as before (colour {b}): " + (re.findall(r"still: (core 0 stood.*)", log()) or ["-"])[-1])
+    p = subprocess.Popen([LAB / "run", "sh", "stand", "60"], env=pi.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(6); starts = log().count("started by: "); ask(pi, {"execute": "system_reset"}); p.kill()
+    pi.tell(until(lambda: log().count("started by: ") > starts, 40), "it does not go on, and the chip starts it again")
+    said = until(lambda: re.findall(r"still: (the start before this one.*)", log()), 20); pi.tell(said and "shell" in said[0], f"the next start knows: {said and said[0]}")
+    time.sleep(3); b = band(); pi.shot("3-next-start"); pi.tell(b > 40, f"and shows it (colour {b})")
+    names = [(int(l[1], 16), int(l[2], 0), l[7]) for l in map(str.split, subprocess.run(["readelf", "-sW", WORK / "kernel/3/kernel8.elf"], capture_output=True, text=True).stdout.splitlines()) if len(l) == 8 and l[3] == "FUNC"]
+    built = re.search(rb"FLOW-KERNEL FOR BOARD 3 VERSION ([!-~]+)", (WORK / "kernel/3/kernel8.elf").read_bytes())[1].decode(); pi.tell(re.search(r"\+[0-9a-f]{7}(\.x)?$", built) and said and f"({built})" in said[0] and json.loads(pi.run("sh", "state"))["version"] == built, f"with the commit of the build, there and in state: {built}")
+    chain = [next((n for a, size, n in names if a <= int(x, 16) < a + size), "?") for x in re.findall(r"(?:at|<) ([0-9a-f]+)", said[0] if said else "")]; at = [next((i for i, n in enumerate(chain) if w in n), 99) for w in ("stand_still", "5standP5Shell")]
+    pi.tell(at[0] < at[1] <= 3 and any("5Shell" in n for n in chain[at[1] + 1:]), f"its addresses, by name: {' < '.join(chain)}")
+
+
+def debug(pi):
+    """The page for a developer. What the bridge gets asked for it, and when, stands in the log of a small relay between the two"""
+    traces = lambda: (pi.dir / "asked").read_text().count("/trace") if (pi.dir / "asked").exists() else 0
+    (pi.dir / "x/tell").write_text(TELL); pi.inside("python3", "/pi/x/tell", detach=True); said = lambda: ("--engine", "'false name, only a test'", "--way", "'stand-in → nobody'", "--model", "stand-in/none")
+    begin = lambda command, *more: pi.bridge(command, "--listen", f"{ROOM}:6417", *said(), *more)
+    begin("/pi/x/claw-pi/tools/stand-in.py --thinks 6", "--only", ROOM); pi.start(); pi.order(); pi.tell(pi.said("order 1: an answer", 30) and traces() == 0, "an order on the terminal: nobody asks for its trace")
+    pi.press(1.4); pi.press(1.4); pi.tell(pi.said("claw: page debug", 4) and until(lambda: traces() == 1, 5), "held twice: the page Debug asks for the trace of the last order"); time.sleep(2); pi.tell(traces() == 1, "once"); pi.shot("1-answer")
+    pi.order(); pi.said("order 2: ", 10); time.sleep(3); pi.shot("2-works"); pi.tell(pi.said("order 2: an answer", 30) and traces() > 2, "the next one, followed while it works"); pi.tell(pi.moves() > 5, "and the orb moves")
+    (pi.dir / "x/fails").write_text("#!/bin/sh\necho 'connecting to https://user:pass@nowhere.example/v1?key=abc' >&2\necho 'HTTP 401, api_key=sk-a1b2c3d4e5f6a7b8c9d0e1f2 is refused' >&2\nexit 7\n"); (pi.dir / "x/fails").chmod(0o755)
+    begin("/pi/x/fails", "--only", ROOM); pi.order(); pi.tell(pi.said("order 3: no answer", 30), "a command that fails"); pi.shot("3-fails")
+    log = (pi.dir / "bridge.log").read_text() + pi.log(); pi.tell(not any(x in log for x in ("HTTP 401", "is refused", "api_key", "sk-a1", "nowhere.example")) and not re.search("[฀-๿]", log), "neither its error nor a word is in a log")
+    pi.no_bridge(); pi.order(); pi.tell(pi.said("order 4: no answer", 60), "no bridge there"); pi.shot("4-no-bridge")
+
+
+KEEP = """import itertools, socket, threading
+number = itertools.count()
+def serve(c):
+    t = socket.create_connection(("10.0.3.2", 6417)); f = open(f"/pi/got/{next(number):04}", "wb")
+    def back():
+        while d := t.recv(65536): c.sendall(d)
+        try: c.shutdown(socket.SHUT_WR)
+        except OSError: pass
+    b = threading.Thread(target=back); b.start()
+    try:
+        while d := c.recv(65536): f.write(d); f.flush(); t.sendall(d)
+        t.shutdown(socket.SHUT_WR)
+    except OSError: pass
+    b.join(); f.close(); c.close(); t.close()
+s = socket.create_server(("10.0.3.2", 6416))
+while True: threading.Thread(target=serve, args=(s.accept()[0],)).start()
+"""
+TELL = """import socket, threading
+def pump(a, b, log):
+    first = b""
+    while True:
+        try: d = a.recv(65536)
+        except OSError: d = b""
+        if log and b"\\r\\n" not in first:
+            first += d
+            if b"\\r\\n" in first: open("/pi/asked", "ab").write(first.split(b"\\r\\n")[0] + b"\\n")
+        if not d: break
+        try: b.sendall(d)
+        except OSError: break
+    for s in (a, b):
+        try: s.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+s = socket.create_server(("10.0.3.2", 6416))
+while True:
+    c, _ = s.accept()
+    try: t = socket.create_connection(("10.0.3.2", 6417))
+    except OSError: c.close(); continue
+    threading.Thread(target=pump, args=(c, t, True)).start(); threading.Thread(target=pump, args=(t, c, False)).start()
+"""
+
+
+# ---- the answer is heard. The emulated socket writes down what comes out of it: ../flow-os-pi/test/jack-pi.py knows that file
+
+def jack(pi):
+    """-> all that came out of the pins, in 1/5208 of what they can do, without what is before the first sound of the driver"""
+    f = pi.dir / "jack.raw"; size = -1
+    while size != (size := f.stat().st_size if f.exists() else 0): time.sleep(1)
+    a = array.array("H", f.read_bytes() if size else b""); return [-(-v * 5208 // 65535) for v in a[0::2]]
+
+
+def spoken(pi, name="tone.wav", hz=330, seconds=3, top=20000):
+    """A voice for the bridge that is a tone: so we know what has to come out"""
+    n = 48000 * seconds; form = [int(top * math.sin(2 * math.pi * hz * i / 48000)) for i in range(n)]
+    with wave.open(str(pi.dir / name), "wb") as w: w.setparams((1, 2, 48000, 0, "NONE", "")); w.writeframes(array.array("h", form).tobytes())
+    (pi.dir / "voice.sh").write_text(f'cat > /dev/null; exec cat /pi/{name}\n'); middle = 5207 // 2
+    return [middle + int(v * middle / (32768 * 3)) for v in form]
+
+
+def same(got, want):
+    begin = next((i for i, v in enumerate(got) if v >= want[0]), len(got)); have = got[begin:begin + len(want)]
+    return len(have) == len(want) and max(abs(a - b) for a, b in zip(have, want)) <= 1
+
+
+def speaks(pi):
+    want = spoken(pi, seconds=10); pi.bridge("/pi/x/claw-pi/tools/stand-in.py", '--voice "Tone=sh /pi/voice.sh"'); pi.start(); pi.order()
+    pi.tell(pi.said("order 1: an answer", 30), "an answer"); time.sleep(1.5); pi.shot("1-speaks"); pi.tell("speaks" in pi.run("sh", "voice"), "it speaks")
+    n = pi.orders(); pi.order(); got = jack(pi); pi.tell(same(got, want), f"all {len(want):,} samples of the bridge's voice came out of the 3.5 mm socket, each at its place"); pi.shot("2-said")
+    pi.tell(max(got) - 5207 // 2 <= 5208 / 6, "never more than a third of what the socket can do"); time.sleep(4)
+    pi.tell(pi.orders() == n, f"a sentence while it speaks: no order ({pi.orders()} of {n})")
+    pi.order(); pi.tell(pi.said("order 2: an answer", 30), "after that it hears the next sentence"); time.sleep(1); until(lambda: "speaks" not in pi.run("sh", "voice"), 20); size = len(jack(pi)) - len(got); pi.tell(size > len(want), "and says that answer, too")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py"); pi.order(); pi.tell(pi.said("order 3: an answer", 30) and pi.said("without a voice", 10), "a bridge without a voice: the answer is there, and the log says why nobody hears it"); pi.shot("3-why")
+    pi.run("sh", "voice off"); pi.bridge("/pi/x/claw-pi/tools/stand-in.py", '--voice "Tone=sh /pi/voice.sh"'); size = len(jack(pi)); pi.order(); pi.tell(pi.said("order 4: an answer", 30), "voice off"); time.sleep(3); pi.tell(len(jack(pi)) == size, "nothing comes out"); pi.tell(pi.moves() > 5, "the orb moves")
+
+
+def keys(pi):
+    """A hub with a keyboard and a network adapter: type an order, turn the pages, hush (#93)"""
+    pi.run("set", "voice = jack"); spoken(pi, seconds=20); (pi.dir / "keep.sh").write_text("tee -a /pi/heard | /pi/x/claw-pi/tools/stand-in.py 1\n"); (pi.dir / "heard").write_text(""); pi.start(); pi.run("plug", "lan")
+    cable = lambda: (json.loads(pi.run("sh", "state")).get("ethernet") or {}).get("address"); until(cable, 30); pi.bridge("sh /pi/keep.sh", '--voice "Tone=sh /pi/voice.sh"', "--only", cable())        # with the adapter the Pi has two addresses
+    usb = pi.run("sh", "usb"); pi.tell(all(x in usb for x in ("(hub)", "(keyboard)", "(network adapter)")), f"behind one hub: {[l.split(' (')[-1].rstrip(')') for l in usb.splitlines() if '(' in l]}")
+    page = lambda: pi.run("sh", "page").split()[-1]; press = lambda *k: [(pi.run("press", x), time.sleep(.25)) for x in k]; answered = lambda: pi.log().count(": an answer"); typed = lambda: pi.log().count(": typed")
+    seen = [page()]; [(press("tab"), seen.append(page())) for _ in range(4)]; pi.tell(seen == ["terminal", "flow", "debug", "herdr", "terminal"], f"Tab turns the page: {seen}")
+    seen = [(press(k), page())[1] for k in ("f2", "f3", "f4", "f1")]; pi.tell(seen == ["flow", "debug", "herdr", "terminal"], f"F2, F3, F4, F1: {seen}"); look = lambda: json.loads(pi.run("sh", "state"))["look"]; before = look()
+    pi.press(); pi.said("claw: muted", 5); pi.run("type", "what vhs "); press("shift-equal", "minus", "equal", "grave_accent"); pi.run("type", " is this"); time.sleep(.6); pi.shot("1-typing"); pi.tell(look() == before and pi.log().count("claw: voice") == 1, "v, h, s, space, +, - and ` are letters now: the look and the voice stay as they are")
+    pi.run("press", "backspace"); press("ret"); pi.tell(pi.said("order 1: typed", 5) and pi.said("order 1: an answer", 20), "Enter: an order and its answer, while the microphones are muted"); pi.said("its first sound", 10); time.sleep(1); pi.shot("2-answer")
+    on = "speaks" in pi.run("sh", "voice"); press("esc"); pi.tell(on and pi.said("no more of this answer", 5) and until(lambda: "speaks" not in pi.run("sh", "voice"), 2) and pi.log().count("claw: listening") == 0, "Esc while it speaks: quiet, and still muted")
+    press("ctrl-spc"); pi.run("type", "l;ylfu"); press("apostrophe"); time.sleep(.6); pi.shot("3-thai"); press("ret"); said = until(lambda: answered() == 2, 20); looks = pi.dir / "bridge.log"; heard = (pi.dir / "heard").read_text(); pi.tell(said and "what vhs +-=` is thi" in heard and "สวัสดีง" in heard, "Ctrl and the space bar: Thai, and its answer. The agent has got both lines letter by letter"); press("esc"); press("f2"); time.sleep(1); pi.shot("4-flow"); pi.run("type", "l;y"); time.sleep(.6); pi.shot("5-flow-typing"); press("esc"); n = typed()
+    press("ret"); time.sleep(1); pi.tell(typed() == n == 2, "Esc empties the line, and an empty line is no order"); press("ctrl-spc", "f9"); pi.tell('"console":true' in json.dumps(look(), separators=(",", ":")), "F9 opens the shell"); press("f9")
+    words = re.compile("[\u0e00-\u0e7f]"); pi.tell(not words.search(looks.read_text()) and "what vhs" not in looks.read_text() + pi.log(), "no word of it is in a log"); pi.tell(pi.moves() > 5, "and the orb moves")
+
+
+def mouse(pi):
+    """A mouse behind a hub: an arrow while it moves, the menu, what the button does, quiet or mute with the right one, and the wheel (#93)"""
+    from PIL import Image, ImageChops
+    pi.run("set", "voice = jack"); spoken(pi, seconds=20); pi.start(); pi.bridge("/pi/x/claw-pi/tools/stand-in.py 1", '--voice "Tone=sh /pi/voice.sh"'); time.sleep(2)
+    page = lambda: pi.run("sh", "page").split()[-1]; at = lambda x, y: pi.run("point", str(x / 1280), str(y / 720))
+    def click(x, y, b="left"): at(x, y); time.sleep(.2); pi.run("click", b); time.sleep(.5)
+    def seen(name): pi.run("shot", str(OUT / f"mouse-{name}.png")); return Image.open(OUT / f"mouse-{name}.png").convert("RGB")
+    place = (700, 300, 730, 330); none = seen("0-none"); at(705, 305); time.sleep(.5); there = seen("1-arrow"); tip = json.loads(pi.run("sh", "state"))["pointer"]; tip = tip["x"], tip["y"]; box = ImageChops.difference(none.crop(place), there.crop(place)).getbbox()
+    pi.tell(box and (700 + box[0], 300 + box[1]) == tip and abs(tip[0] - 705) < 2 and abs(tip[1] - 305) < 2 and (box[2] - box[0], box[3] - box[1]) == (12, 19) and there.getpixel((tip[0] + 2, tip[1] + 7)) == (255, 255, 255),
+            f"the tip of the arrow is where the mouse points: {tip}, and the arrow is {box[2] - box[0]} x {box[3] - box[1]}")
+    at(900, 200); time.sleep(.5); pi.tell(not ImageChops.difference(none.crop(place), seen("2-moved").crop(place)).getbbox(), "where it was before, nothing of it is left"); time.sleep(3.5)
+    far = (880, 180, 930, 230); pi.tell(not ImageChops.difference(none.crop(far), seen("3-gone").crop(far)).getbbox(), "3 s after the last move it is gone")
+    at(100, 560); time.sleep(.5); orb = seen("4-orb").getpixel((102, 567)); pi.tell(orb == (255, 255, 255), "over the orb, too")
+    pages = []
+    for x in (167, 640, 249, 338, 70): click(x, 25); pages.append(page())
+    pi.tell(pages == ["flow", "terminal", "debug", "herdr", "terminal"], f"a click on each name of the menu, and one on the large orb goes back: {pages}")
+    muted = lambda: (pi.log().count("claw: muted"), pi.log().count("claw: listening")); click(620, 400); pi.tell(muted() == (0, 0) and page() == "terminal", "a click on nothing does nothing")
+    click(120, 700); one = muted(); click(120, 700); pi.tell((one, muted()) == ((1, 0), (1, 1)), "a click on the words about the button does what the button does")
+    click(620, 400, "right"); one = muted(); click(620, 400, "right"); pi.tell((one, muted()) == ((2, 1), (2, 2)), "the right button: the microphones off, and on")
+    for n in (1, 2, 3): pi.order(); pi.said(f"order {n}: an answer", 40); n < 3 and (pi.said("no more of this answer", 1), until(lambda: "speaks" in pi.run("sh", "voice"), 10), click(620, 400, "right"))
+    until(lambda: "speaks" in pi.run("sh", "voice"), 10); before = pi.log().count("no more of this answer"); click(620, 400, "right"); pi.tell(until(lambda: pi.log().count("no more of this answer") == before + 1, 3) and muted() == (2, 2), "the right button while it speaks: quiet, and not muted")
+    time.sleep(4); body = (260, 60, 1270, 715); new = seen("5-newest").crop(body); [(pi.run("click", "up"), time.sleep(.3)) for _ in range(2)]; time.sleep(4); old = seen("6-older").crop(body)
+    [(pi.run("click", "down"), time.sleep(.3)) for _ in range(3)]; time.sleep(4); again = seen("7-newest").crop(body); pi.tell(ImageChops.difference(new, old).getbbox() and not ImageChops.difference(new, again).getbbox(), "the wheel: older turns, and back to the newest")
+    pi.tell(pi.moves() > 5, "and the orb moves")
+
+
+def rest(pi):
+    """After a minute in which nothing happens 30 pictures a second, and 60 again at once: for a key, and for somebody who speaks (#93). The heat: test/rest.cpp"""
+    pi.start(); pi.bridge("/pi/x/claw-pi/tools/stand-in.py 1"); began = time.time()
+    slow, fast = "claw: 30 pictures a second, nothing has happened for a minute", "claw: 60 pictures a second again"
+    count = lambda: (pi.log().count(slow), pi.log().count(fast)); fps = lambda: pi.frame()[1]
+    before = fps(); pi.tell(pi.said(slow, 100) and time.time() - began > 45, f"nobody there: after {time.time() - began:.0f} s every other picture"); time.sleep(3); after = fps()
+    print(f"     {before} pictures a second before, {after} now", flush=True); pi.tell(pi.moves() > 5, "and the orb still moves")
+    pi.run("press", "a"); pi.tell(until(lambda: count() == (1, 1), 3), f"a key: 60 again: {count()}"); pi.run("press", "backspace")
+    pi.tell(pi.said(slow + "", 1) and until(lambda: count() == (2, 1), 100), f"and a minute later 30: {count()}"); pi.order()
+    pi.tell(until(lambda: count() == (2, 2), 6), f"somebody speaks: 60: {count()}"); pi.tell(pi.said("order 1: an answer", 40), "and what was said is there from its first word on: the order gets its answer")
+
+
+def own(pi):
+    """ears = own (#155): the model on the card writes it down. The bridge has no ears here, so nobody else can have done it"""
+    shutil.copy(ears, pi.dir / "ears.bin"); r = pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/ears.bin", "::ears.bin"); pi.run("set", "ears = own"); log = pi.dir / "bridge.log"
+    if r.returncode: raise RuntimeError(r.stderr)
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 8", ears="/pi/nobody.sock"); pi.start(); pi.tell(pi.said("speech: ears.bin", 60) and pi.said("claw: its own ears", 10), "its model is ready"); pi.tell(pi.said("speech: words.bin", 60) and " helps it" in pi.log(), "with the words that follow each other, as on the board (.work/flow/words.bin, before ./build)")    # it comes seconds after ears.bin, and what is said before that waits for it
+    pi.order(); time.sleep(3); pi.shot("1-writes")
+    pi.tell(pi.said("order 1: an answer", 240), "a sentence gets its answer from a bridge without ears"); pi.shot("2-answer"); took = re.findall(r"its own ears: ([\d.]+) s of sound, written down after (\d+) ms", pi.log())
+    # of each sentence by itself: one without any has no line, and the next one must not stand in for it
+    drafts = lambda second: [tuple(map(int, x)) for x in re.findall(r"the words so far: (\d+) times, the slowest after (\d+) ms", pi.log().partition("order 1: an answer")[2 * second])]
+    pi.tell(drafts(0) and drafts(0)[0][0] >= 1, f"words stood there while somebody still spoke: so many times, the slowest after so many ms, in this emulator: {drafts(0)}")
+    pi.tell(bool(took), f"seconds of sound, and ms until its words were there, in this emulator: {took}"); pi.tell("s of sound" not in log.read_text(), "no sound has gone to the bridge"); pi.tell(pi.moves() > 5, "and the orb moves")
+    talk = goes_on(pi, 26); talk.wait(); pi.tell(pi.said("order 2: an answer", 400) and pi.log().count("of a long talk: ") == 1, "26 s without a pause: the pieces are joined on the Pi, one order"); pi.tell(bool(drafts(1)), f"and its words came meanwhile, too: {drafts(1)}"); pi.shot("3-long")
+    words = re.compile("[\u0e00-\u0e7f]"); pi.tell(not words.search(log.read_text()) and not words.search(pi.log()), "no word of it is in a log")
+
+
+def chip(pi, name):
+    """What the emulated HAT says about itself: ../flow-os-pi/tools/qemu/new/hw/audio/respeaker-2mic.c"""
+    code = ("import json,socket,sys;s=socket.socket(socket.AF_UNIX);s.connect('/pi/qmp.sock');f=s.makefile('rw');f.readline();"
+            "a=[(f.write(json.dumps(c)+'\\n'),f.flush(),f.readline())[2] for c in ({'execute':'qmp_capabilities'},{'execute':'qom-get','arguments':{'path':sys.argv[1],'property':sys.argv[2]}})];print(a[1])")
+    return json.loads(pi.inside("python3", "-c", code, HAT, name).stdout)["return"]
+
+
+def hat(pi):
+    """voice = hat: the same, out of the loudspeaker at the ReSpeaker HAT. In mV, as the emulated amplifier has it. ../flow-os-pi/test/hat-voice.py looks at the rest of it"""
+    spoken(pi, seconds=2, top=32767); (pi.dir / "voice.sh").write_text('t=$(cat); [ -n "$t" ] || exit 0; exec cat /pi/tone.wav\n'); limit = float(os.environ.get("HAT_LIMIT", "-12.5")); full = 4000 * 10 ** (limit / 20)
+    want = [int(32767 * math.sin(2 * math.pi * 330 * i / 48000)) / 32768 * full for i in range(96000)]
+    muted = lambda: "0.43=80 " in chip(pi, "registers"); speaking = lambda: "speaks" in pi.run("sh", "voice")
+    def out(since=0): chip(pi, "played"); f = pi.dir / "hat.raw"; return array.array("h", f.read_bytes()[2 * since:] if f.exists() else b"").tolist()
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py --slow 5", '--voice "Tone=sh /pi/voice.sh"'); pi.start(); pi.tell(muted() and not chip(pi, "played"), "the loudspeaker is muted at the start")
+    pi.order(); pi.tell(until(speaking, 40) and "an answer after" not in pi.log(), "it speaks before the answer is complete"); time.sleep(.6); pi.shot("1-speaks"); pi.tell(not muted(), "and is not muted then"); n = pi.orders()
+    pi.run("say", str(SENTENCE.with_name("1.wav"))); pi.order(); pi.said("order 1: an answer", 40); until(lambda: not speaking(), 30); ends = time.time(); pi.tell(until(muted, 5), "after the last word it is muted again"); got = out(); pi.shot("2-said")
+    def at(i): return next((k for k in range(i, len(got) - 5) if abs(got[k] - want[1]) <= 1 and all(abs(got[k + j] - want[1 + j]) <= 1 for j in range(5))), None)
+    parts, i = 0, 0
+    while (k := at(i)) is not None:
+        have = got[k:k + len(want) - 1]
+        if len(have) == len(want) - 1 and max(abs(a - b) for a, b in zip(have, want[1:])) <= 1: parts, i = parts + 1, k + len(have)
+        else: i = k + 1
+    loud = sum(v != 0 for v in got) / 48000; pi.tell(parts == 4 and loud < 8.05, f"four sentences came to the loudspeaker, each sample at its place, each once: {parts}, {loud:.2f} s that are not silent")
+    time.sleep(4); pi.tell(pi.orders() == n, f"two sentences that somebody says meanwhile: no order ({pi.orders()} of {n})")
+    pi.order(); pi.tell(until(speaking, 40), "the next sentence is an order, and it speaks again"); time.sleep(.5); pi.press(); pi.tell(pi.said("no more of this answer", 5) and until(lambda: not speaking(), 3), "one press, and it is quiet"); pi.tell(until(muted, 5), "and muted")
+    size = len(out()); pi.said("order 2: an answer", 40); time.sleep(3); pi.tell(len(out()) == size and "claw: muted" not in pi.log(), "nothing more of it comes")
+    red = lambda: chip(pi, "lights")[2:4] == "00"; until(lambda: not red(), 5); n = pi.orders(); ears_open = not red()              # red: nothing counts that the microphones hear
+    with concurrent.futures.ThreadPoolExecutor(1) as pool: tone = pool.submit(pi.run, "sh", "tone 440 9"); time.sleep(.5); pi.order(); tone.result()
+    since = time.time(); deaf = red(); until(lambda: not red(), 5); deaf_for = time.time() - since; time.sleep(3)
+    pi.tell(ears_open and deaf and .05 < deaf_for < 1.2 and pi.orders() == n, f"a tone counts as speech, too: no order while it plays ({pi.orders()} of {n}), and nothing is heard for {deaf_for:.2f} s after it (0.2, and what it takes to look)")
+    pi.tell("only with" in pi.run("sh", "voice jack"), "voice jack: not without a new start"); f = pi.dir / "jack.raw"; pi.tell(not f.exists(), "the 3.5 mm socket was not touched")
+    pi.tell(full - 50 < chip(pi, "loudest") <= full + 1 and 0 < chip(pi, "possible") <= (1900 if limit == -6.5 else 1000) and not chip(pi, "right"), f"at most {chip(pi, 'loudest')} mV at the loudspeaker, never more than {chip(pi, 'possible')} possible, and nothing from the right side")
+    wrong = [l for l in chip(pi, "complaints").splitlines() if limit != -6.5 or "more than 1000 mV" not in l]; pi.tell(not wrong, f"what the HAT complains about: {wrong or 'nothing'}"); pi.tell(pi.moves() > 5, "the orb moves")
+
+
+def early(pi):
+    """The answer is said while it is still being written. The agent (--slow) writes four sentences, the voice is a tone of 2 s for each: so one can count them"""
+    def voice(seconds): spoken(pi, seconds=seconds); (pi.dir / "voice.sh").write_text('t=$(cat); [ -n "$t" ] || exit 0; echo x >> /pi/asked; exec cat /pi/tone.wav\n')
+    voice(2); asked = lambda: len((pi.dir / "asked").read_text().split()) if (pi.dir / "asked").exists() else 0
+    def tones(got): return sum(max(b) - min(b) > 800 for b in (got[i:i + 480] for i in range(0, len(got) - 480, 480))) / 100
+    speaking = lambda: "speaks" in pi.run("sh", "voice"); agent = lambda *how: pi.bridge("/pi/x/claw-pi/tools/stand-in.py --slow " + " ".join(how), '--voice "Tone=sh /pi/voice.sh"')
+    agent("3"); pi.start(); pi.order(); pi.tell(until(speaking, 40) and "an answer after" not in pi.log(), "it speaks before the answer is complete"); time.sleep(.6); pi.shot("1-early"); n = pi.orders()
+    pi.order(); pi.shot("2-gap"); pi.tell(pi.said("order 1: an answer", 30), "then the answer is complete"); until(lambda: not speaking(), 30); got = jack(pi); first = re.findall(r"its first sound after ([\d.]+) s, the answer is still being written", pi.log()); whole = re.findall(r"order 1: an answer after ([\d.]+) s", pi.log())
+    pi.tell(abs(tones(got) - 8) < .1 and asked() == 4, f"four sentences, each once: {tones(got):.2f} s of tones, the voice was asked {asked()} times"); pi.tell(bool(first and whole) and float(first[0]) < float(whole[0]) - 5, f"its first sound after {first} s, the whole answer after {whole} s")
+    jump = max(abs(a - b) for a, b in zip(got, got[1:])); pi.tell(jump < 60, f"no crack anywhere, also not at the gaps: at most {jump} of 5208 from one sample to the next"); time.sleep(3); pi.tell(pi.orders() == n, f"a sentence that somebody says meanwhile: no order ({pi.orders()} of {n})"); pi.shot("3-said")
+    pi.order(); pi.tell(until(speaking, 40), "the next sentence is an order, and it speaks again"); time.sleep(3.5); pi.press(); pi.tell(pi.said("no more of this answer", 5) and until(lambda: not speaking(), 3), "one press, and it is quiet"); had, so_far = asked(), tones(jack(pi))
+    pi.tell(pi.said("order 2: an answer", 30), "its answer is written to the end all the same"); time.sleep(4); pi.tell(asked() == had and tones(jack(pi)) == so_far and "claw: muted" not in pi.log(), f"but nothing more of it is made or heard: {asked()} of {had} sentences"); pi.shot("4-hushed")
+    agent("1.5", "breaks"); pi.order(); pi.tell(pi.said("this answer is not heard to its end: it breaks off", 40), "an agent that fails in the middle: the log says so"); pi.shot("5-breaks"); until(lambda: not speaking(), 5)
+    voice(1); agent("7"); pi.order(); ok = until(speaking, 40); n, had = pi.orders(), asked(); time.sleep(.7); pi.run("say", str(SENTENCE.with_name("1.wav"))); time.sleep(.9)           # a gap of 6 s: all of a sentence of 3.7 s fits into it, with the pause behind it
+    gap = asked() == had; pi.tell(ok and gap and speaking() and pi.orders() == n, f"a whole sentence in the gap between two others: no order ({pi.orders()} of {n}{'' if gap else ', but the gap was too short to tell'})"); pi.said("order 4: an answer", 40); until(lambda: not speaking(), 20); time.sleep(3); pi.tell(pi.orders() == n, "nor later"); voice(2)
+    agent("1", "22"); n, had, so_far = pi.orders(), asked(), tones(jack(pi)); pi.order(); pi.tell(until(speaking, 40) and until(lambda: not speaking(), 40) and pi.orders() == n + 1 and "order 5: an answer" not in pi.log(), "it hears after that, and a long silence of the model ends the speech for a while")
+    pi.tell(pi.said("order 5: an answer", 40) and until(lambda: asked() == had + 4, 10), "the last sentence comes when it is written"); until(lambda: not speaking(), 20); pi.tell(abs(tones(jack(pi)) - so_far - 8) < .1, f"and nothing twice: {tones(jack(pi)) - so_far:.2f} s of tones"); pi.tell(pi.moves() > 5, "the orb moves")
+
+
+def aloud(pi):
+    """Somebody speaks just when an answer is ready. It waits for the end of that sentence, and is said all the same, also if what was said gets no answer. Only a newer answer takes its place. The voice is a tone of 2 s"""
+    def voice(seconds): spoken(pi, seconds=seconds); (pi.dir / "voice.sh").write_text('t=$(cat); [ -n "$t" ] || exit 0; exec cat /pi/tone.wav\n')
+    def tones(): chip(pi, "played"); f = pi.dir / "hat.raw"; got = array.array("h", f.read_bytes() if f.exists() else b""); return sum(max(b) - min(b) > 60 for b in (got[i:i + 480] for i in range(0, len(got) - 480, 480))) / 100
+    (pi.dir / "agent.sh").write_text('cat > /dev/null; n=$(($(cat /pi/n 2>/dev/null || echo 0) + 1)); echo $n > /pi/n; while [ ! -e /pi/go ]; do sleep .05; done; rm /pi/go; [ ! -e /pi/fails ] || exit 1; echo "นี่คือคำตอบทดสอบ"\n')
+    ran = lambda n: until(lambda: (pi.dir / "n").exists() and (pi.dir / "n").read_text().strip() == str(n), 20); go = lambda: ((pi.dir / "go").touch(), until(lambda: not (pi.dir / "go").exists(), 5)); fails = pi.dir / "fails"
+    said = lambda file: subprocess.Popen([LAB / "run", "say", str(file)], env=pi.env, stdout=subprocess.DEVNULL); quiet = lambda: (time.sleep(2.5), until(lambda: "speaks" not in pi.run("sh", "voice"), 20), time.sleep(1))
+    first = lambda n: [float(v) for v in re.findall(rf"order {n}: its first sound .*?([\d.]+) s after the answer", pi.log())]
+    words = lambda text: (pi.dir / "words").write_text(text); words("ฉันจองโรงแรมในบาหลี"); (pi.dir / "ears.py").write_text(FALSE_EARS.replace("false.sock", "words.sock").replace('"หยุดครับ" if n < 5 * 32000 else "ช่วยดูไฟล์ในโฟลเดอร์นี้"', 'open("/pi/words").read()')); pi.inside("python3", "/pi/ears.py", detach=True)
+    voice(2); pi.bridge("sh /pi/agent.sh", '--voice "Tone=sh /pi/voice.sh"', ears="/pi/words.sock"); pi.start(); pi.order(); ran(1)
+    heard = lambda: len(re.findall(r"claw: (?:4\.[4-9]|5\.\d) s of sound", (pi.dir / "bridge.log").read_text())); before = heard(); talk = said(SENTENCE); until(lambda: heard() > before, 15); go(); pi.tell(pi.said("order 1: an answer", 10), "answer 1, while somebody speaks"); talk.wait(); ran(2); fails.touch(); go(); pi.tell(pi.said("order 2: no answer", 10), "what was said is order 2, and fails"); quiet(); fails.unlink(); pi.shot("1-said")
+    pi.tell(abs(tones() - 2) < .1 and len(first(1)) == 1 and first(1)[0] > .15, f"answer 1 is said all the same: {tones():.2f} s of tones, {first(1)} s after the answer")
+    speaks_on = lambda n, seconds: (pi.order(), ran(n), talks.append((tones(), pi.orders(), said(long_one(pi, seconds)))), time.sleep(3), go(), pi.said(f"order {n}: its first sound", 15)); talks = []
+    speaks_on(3, 16); time.sleep(1); pi.shot("2-goes-on"); so_far, n, talk = talks[-1]; talk.wait(); quiet(); ok = first(3); lost = pi.log().count("of what somebody says is no order")
+    pi.tell(len(ok) == 1 and 7.5 < ok[0] < 9 and abs(tones() - so_far - 2) < .1, f"somebody speaks on and on: it waits 8 s and no more, its first sound {ok} s after the answer"); pi.tell(pi.orders() == n and lost == 1, "that talk is no order, and the log says so")
+    pi.order(); ran(4); words(""); so_far, talk = tones(), said(long_one(pi, 12)); time.sleep(3); go(); pi.said("order 4: its first sound", 15); talk.wait(); words("ฉันจองโรงแรมในบาหลี"); quiet(); ok = first(4)
+    pi.tell(len(ok) == 1 and 1.5 < ok[0] < 3 and abs(tones() - so_far - 2) < .1, f"a sound without words that does not stop: it waits 2 s, its first sound {ok} s after the answer")
+    voice(12); pi.order(); ran(5); pi.order(); pi.run("say", str(SENTENCE.with_name("1.wav"))); so_far = tones(); go(); pi.said("order 5: its first sound", 10); voice(2); ran(6); go(); pi.said("order 6: an answer", 10); ran(7); go(); pi.said("order 7: an answer", 10); pi.shot("3-newer")
+    pi.said("order 7: its first sound", 20); quiet(); pi.tell(pi.said("order 6: its answer is not heard: there is a newer one", 1) and first(7) and not first(6) and abs(tones() - so_far - 14) < .2, f"while answer 5 is said, 6 and 7 get ready: only 7 is said, and the log says why ({tones() - so_far:.2f} s of tones)"); pi.shot("4-only-7")
+    voice(12); pi.order(); ran(8); pi.order(); pi.run("say", str(SENTENCE.with_name("1.wav"))); so_far = tones(); go(); pi.said("order 8: its first sound", 10); voice(2); ran(9); go(); pi.said("order 9: an answer", 10); ran(10); fails.touch(); go(); pi.said("order 10: no answer", 10)
+    pi.said("order 9: its first sound", 20); quiet(); pi.tell(first(9) and abs(tones() - so_far - 14) < .2, f"the same, but 10 fails: 9 is said ({tones() - so_far:.2f} s of tones)"); pi.tell(pi.moves() > 5, "the orb moves")
+
+
+ECHO = """import array, json, os, socket, sys, time, wave
+def ask(what, **more):                                         # one at a time: the emulator talks to nobody else meanwhile
+    s = socket.socket(socket.AF_UNIX); s.connect("/pi/qmp.sock"); f = s.makefile("rw"); f.readline()
+    for q in dict(execute="qmp_capabilities"), dict(execute=what, arguments=more): f.write(json.dumps(q) + "\\n"); f.flush(); f.readline()
+    f.close(); s.close()
+def sound(file):
+    w = wave.open(file); a = array.array("h", w.readframes(w.getnframes())); k = 48000 // w.getframerate(); a = [v for v in a for _ in range(k)]; loud = [i for i, v in enumerate(a) if abs(v) > 150]; return a, loud[0], loud[-1]
+# In pieces of 20 ms, as time goes by: what the loudspeaker says, the echo of a room (60 dB less after 0.4 s), and somebody who answers. /pi/person: so many s after the last word
+hat = sys.argv[1]; ask("qom-set", path=hat, property="latency", value=300); voice, first, last = sound("/pi/voice.wav"); person, begins, ends = sound("/pi/person.wav"); person = [round(v * .0398) for v in person[begins:ends + 24000]]
+N = 960; at, says, tail, answers, ear = os.path.getsize("/pi/hat.raw") // 2 if os.path.exists("/pi/hat.raw") else 0, [], [0] * N, [], None; count = -1; next_ = time.time()
+ear = socket.socket(socket.AF_UNIX); ear.connect("/pi/hat.sock")
+while True:
+    next_ += .02; time.sleep(max(0, next_ - time.time())); ask("qom-get", path=hat, property="played")
+    if os.path.exists("/pi/hat.raw"):
+        out = open("/pi/hat.raw", "rb"); out.seek(at * 2); got = array.array("h", (raw := out.read())[:len(raw) // 2 * 2]); out.close(); at += len(got); says += got
+    now, says = says[:N], says[N:]; now += [0] * (N - len(now)); tail = [a + .707 * b for a, b in zip(now, tail)]
+    if count < 0 and (i := next((i for i, v in enumerate(now) if abs(v) > 4), None)) is not None: count = -i
+    if count > -N and any(now) or count > 0: count += N
+    if count > 0 and os.path.exists("/pi/person") and count >= (start := last - first + round(48000 * float(open("/pi/person").read()))): answers = [0] * max(0, N - (count - start)) + person; os.remove("/pi/person")
+    if count > last - first + 48000 * 3: count = -N * 2
+    mine, answers = answers[:N], answers[N:]; mine += [0] * (N - len(mine))
+    ear.sendall(array.array("h", (max(-32768, min(32767, round(a + b))) for a, b in zip(tail, mine) for _ in (0, 1))).tobytes())
+"""
+
+
+def echo(pi):
+    """The loudspeaker sits beside the microphones: what it says goes into them, as loud as on the real board. The voice is a recorded sentence, so our ears would take it for an order.
+    An agent that writes a second sentence 1 s after the first has been said, one that uses a tool for as long, and one that works on for a long time: then it hears somebody again.
+    AFTER=".2 .3 .5": only from when on somebody who answers is heard"""
+    shutil.copy(SENTENCE, pi.dir / "voice.wav"); shutil.copy(SENTENCE.with_name("1.wav"), pi.dir / "person.wav"); (pi.dir / "voice.sh").write_text('t=$(cat); [ -n "$t" ] || exit 0; exec cat /pi/voice.wav\n'); (pi.dir / "echo.py").write_text(ECHO)
+    (pi.dir / "agent.py").write_text("""import json, sys, time
+def tell(**e): print("claw-trace " + json.dumps(e, ensure_ascii=False), file=sys.stderr, flush=True)
+tool, gap = sys.argv[1] == "tool", float(sys.argv[2]); sys.stdin.read(); one, two = "ประโยคแรกของคำตอบนี้ยาวพอที่จะพูดออกมาได้เลย", "ประโยคที่สองมาทีหลังและจบคำตอบนี้"
+tell(kind="answer", id=1, text=one + " และ"); time.sleep(1)
+if tool: tell(kind="tool", id="1.1", at=time.time(), name="Read", request=1, **{"with": "{}"}); tell(kind="request", id=2, at=time.time(), method="POST", url="https://nowhere.example/", model="stand-in", out=1, messages=2, tools=["Read"])
+time.sleep(gap); tell(kind="answer", id=2 if tool else 1, text=two if tool else one + " และ" + two); print(two if tool else one + " และ" + two)
+""")
+    speaking = lambda: "speaks" in pi.run("sh", "voice"); agent = lambda how, gap: pi.bridge(f"python3 /pi/agent.py {how} {gap}", '--voice "Tone=sh /pi/voice.sh"')
+    def near(): pi.inside("python3", "/pi/echo.py", HAT, detach=True)                          # the loudspeaker is beside the microphones; and it is not, so that a sentence can come in one piece
+    def alone(): pi.inside("pkill", "-f", "echo.py"); time.sleep(.5); ask(pi, {"execute": "qom-set", "arguments": {"path": HAT, "property": "latency", "value": 0}})
+    def quiet(): (time.sleep(2), until(lambda: not speaking(), 30), time.sleep(4))
+    def whole(n): pi.said(f"order {n}: an answer", 40); quiet()
+    agent("writes", 7); pi.start(); pi.order(); near(); whole(1)
+    pi.tell(pi.orders() == 1, f"the second sentence comes about 1 s after the first: no order out of its own words ({pi.orders()} of 1)"); pi.shot("1-writes")
+    agent("tool", 7); alone(); pi.order(); near(); whole(2)
+    pi.tell(pi.orders() == 2, f"it uses a tool between the two: the same ({pi.orders()} of 2)"); pi.shot("2-tool")
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py", '--voice "Tone=sh /pi/voice.sh"')
+    def answers(after):                                        # somebody does, so many s after the last word -> new orders, and how often it says that the beginning is missing
+        n, lost = pi.orders(), pi.log().count("in the middle of a sentence"); alone(); pi.order(); near(); (pi.dir / "person").write_text(str(after)); until(lambda: not (pi.dir / "person").exists(), 30); time.sleep(6); quiet(); return pi.orders() - n - 1, pi.log().count("in the middle of a sentence") - lost
+    if tries := os.environ.get("AFTER"): return print(*(f"     echo: {t} s after the last word: {answers(float(t))}" for t in tries.split()), sep="\n", flush=True)
+    got = answers(.5); pi.tell(got == (1, 0), f"somebody answers 0.5 s after its last word, in a room with an echo: that is an order {got}"); got = answers(-1); pi.tell(got == (0, 1), f"somebody who begins 1 s before its last word is asked to say it again {got}"); pi.shot("3-again")
+    agent("tool", 20); alone(); n = pi.orders(); pi.order(); until(speaking, 30); until(lambda: not speaking(), 30); time.sleep(1); deaf = chip(pi, "lights")[2:4] == "00"; time.sleep(2); hears = chip(pi, "lights")[2:4] != "00"; pi.order(); pi.tell(deaf and hears, "a long pause for a tool: 1 s after the last word it does not listen yet, after 3 s it does")
+    pi.tell(until(lambda: pi.orders() == n + 2, 60), "and what somebody says then is an order"); pi.tell(int(chip(pi, "pushed")) > 48000 * 20, f"and the microphones had all of it: {chip(pi, 'pushed') / 48000:.0f} s")
+
+
+def itself(pi):
+    """ears = own, and a sentence 0.5 s after its last word (#92). When it has just said the same words, that is its own voice and no order. When it has said others, or when they come later, it is an order"""
+    shutil.copy(ears, pi.dir / "ears.bin"); r = pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/ears.bin", "::ears.bin"); pi.run("set", "ears = own")
+    if r.returncode: raise RuntimeError(r.stderr)
+    said = SENTENCE.with_name("1.txt").read_text().strip(); shutil.copy(SENTENCE, pi.dir / "voice.wav"); shutil.copy(SENTENCE.with_name("1.wav"), pi.dir / "person.wav"); (pi.dir / "voice.sh").write_text('t=$(cat); [ -n "$t" ] || exit 0; exec cat /pi/voice.wav\n'); (pi.dir / "echo.py").write_text(ECHO)
+    def agent(text): (pi.dir / "agent.py").write_text(f"import sys, time; sys.stdin.read(); time.sleep(4); print({text!r})\n"); pi.bridge("python3 /pi/agent.py", '--voice "Tone=sh /pi/voice.sh"', ears="/pi/nobody.sock")
+    speaking = lambda: "speaks" in pi.run("sh", "voice"); after = lambda: re.findall(r"began (\d+) ms after its own voice(.*)", pi.log())
+    def again(gap=.5):                                               # an order, its answer, and the sentence so many s after that -> new orders beside the first
+        n = pi.orders(); pi.inside("pkill", "-f", "echo.py"); time.sleep(.5); ask(pi, {"execute": "qom-set", "arguments": {"path": HAT, "property": "latency", "value": 0}}); pi.order(); pi.inside("python3", "/pi/echo.py", HAT, detach=True)
+        (pi.dir / "person").write_text(str(gap)); until(lambda: not (pi.dir / "person").exists(), 90); had = len(after()); until(lambda: len(after()) > had, 60); time.sleep(3); until(lambda: not speaking(), 60); return pi.orders() - n - 1, after()[had:]
+    agent("ได้ครับ " + said); pi.start(); pi.said("speech: words.bin", 60); got = again(); pi.shot("1-its-own")
+    pi.tell(got[0] == 0 and len(got[1]) == 1 and "its own, no order" in got[1][0][1], f"the words that it has just said come back: no order {got}")
+    got = again(1.5); pi.tell(got[0] == 1 and got[1] and "no order" not in got[1][0][1], f"the same words 1.5 s after its last one: that is somebody, and an order {got}")
+    agent("ไฟในห้องครัวปิดแล้วเรียบร้อย"); got = again(); pi.shot("2-somebody")
+    pi.tell(got[0] == 1 and got[1] and "no order" not in got[1][0][1], f"it has said something else: that is an order {got}")
+    words = re.compile("[\u0e00-\u0e7f]"); pi.tell(not words.search(pi.log()), "no word of it is in a log")
+
+
+def hush(pi):
+    """The button while it speaks"""
+    spoken(pi, seconds=20); pi.bridge("/pi/x/claw-pi/tools/stand-in.py", '--voice "Tone=sh /pi/voice.sh"'); pi.start(); pi.order(); pi.said("order 1: an answer", 30)
+    pi.tell(until(lambda: "speaks" in pi.run("sh", "voice"), 10), "it speaks, for 20 s"); time.sleep(3); pi.press(); pi.tell(pi.said("no more of this answer", 5), "one press")
+    pi.tell(until(lambda: "speaks" not in pi.run("sh", "voice"), 3), "and it is quiet"); got = jack(pi); pi.tell(48000 < len(got) < 12 * 48000 and got[-1] == 0, f"after {len(got) / 48000:.1f} s of sound, and the socket is at 0 V again")
+    jump = max(abs(a - b) for a, b in zip(got[-9600:], got[-9599:])); pi.tell(jump < 60, f"without a crack: at most {jump} of 5208 from one sample to the next"); pi.tell("claw: muted" not in pi.log(), "it is not muted by that")
+    time.sleep(1); pi.order(); pi.tell(pi.said("order 2: an answer", 30), "and hears the next sentence")
+
+
+def button(pi):
+    """A press at any moment of an answer means quiet, and never mute: before its first sound, twice, in the middle, in the gap between two sentences, while it thinks, and just after the last word. The voice is a tone"""
+    def voice(seconds, slow=0): spoken(pi, seconds=seconds); (pi.dir / "voice.sh").write_text(f't=$(cat); [ -n "$t" ] || exit 0; echo x >> /pi/asked; sleep {slow}; exec cat /pi/tone.wav\n')
+    def out(): chip(pi, "played"); f = pi.dir / "hat.raw"; return array.array("h", f.read_bytes() if f.exists() else b"")
+    def last(got): return next((i for i in range(len(got) - 1, -1, -1) if abs(got[i]) > 2), -1)
+    asked = lambda: len((pi.dir / "asked").read_text().split()) if (pi.dir / "asked").exists() else 0; speaking = lambda: "speaks" in pi.run("sh", "voice"); agent = lambda *how: pi.bridge("/pi/x/claw-pi/tools/stand-in.py " + " ".join(how), '--voice "Tone=sh /pi/voice.sh"')
+    hushed = lambda: pi.log().count("claw: no more of this answer"); muted = lambda: pi.log().count("claw: muted"); first = lambda n: f"order {n}: its first sound" in pi.log()
+    voice(2, 4); agent(); pi.start(); pi.order(); pi.said("order 1: an answer", 30); time.sleep(.3); pi.press(); time.sleep(.3); pi.press(); pi.tell(hushed() == 1 and not muted(), f"pressed when the answer is there and not heard yet, and once more a second later: {hushed()} times no more of it, {muted()} times muted")
+    time.sleep(7); pi.shot("1-not-a-sound"); pi.tell(last(out()) < 0 and not first(1), "not a sound of it comes")
+    voice(8); pi.order(); pi.tell(pi.said("order 2: its first sound", 40), "it hears the next sentence, and says its answer"); time.sleep(2); at = len(out()); pi.press(); time.sleep(1.5); got = out(); more = (last(got) - at) / 48000
+    pi.tell(hushed() == 2 and 0 < last(got) and more < .4, f"pressed in the middle of a sentence of 8 s: heard for {more:.2f} s more, with what it takes to press here"); time.sleep(8); pi.tell(last(out()) == last(got), "and nothing after that")
+    voice(1); agent("--slow 5"); pi.order(); pi.said("order 3: its first sound", 40); until(speaking, 5); time.sleep(2.5); so_far, had = last(out()), asked(); time.sleep(.3); gap = last(out()) == so_far; pi.press(); pi.shot("2-gap")
+    pi.tell(gap and hushed() == 3 and not muted(), "pressed in the gap between two sentences: quiet, not muted"); pi.tell(pi.said("order 3: an answer", 40), "its answer is written to the end all the same"); time.sleep(4); pi.tell(last(out()) == so_far and asked() == had, f"not a sound more, and nothing more was made ({asked()} of {had})"); pi.shot("3-written")
+    agent("6"); pi.order(); time.sleep(2.5); so_far = last(out()); pi.shot("4-thinks"); pi.press(); pi.tell(hushed() == 4 and not muted() and "order 4: an answer" not in pi.log(), "pressed while it thinks"); pi.said("order 4: an answer", 30); time.sleep(4); pi.tell(last(out()) == so_far, "the answer comes to the monitor, and is not heard"); pi.shot("5-only-read")
+    agent(); pi.order(); pi.said("order 5: its first sound", 40); until(speaking, 5); until(lambda: not speaking(), 20); pi.press(); time.sleep(.3); pi.tell(not muted(), "pressed just after the last word: not muted"); time.sleep(3); pi.press(); pi.tell(until(lambda: muted() == 1, 3), "three seconds later a press mutes, as always")
+    pi.press(); pi.tell(pi.said("claw: listening", 3), "and one more: it listens at once"); pi.order(); pi.tell(pi.said("order 6: its first sound", 40), "and says the next answer"); pi.tell(pi.moves() > 5, "the orb moves")
+
+
+def home(pi):
+    (pi.dir / "say.sh").write_text('cat | wc -m >> /pi/home.txt; echo 6\n'); pi.bridge("/pi/x/claw-pi/tools/stand-in.py", '--home "sh /pi/say.sh"'); pi.start(); pi.press(1.4); pi.order(); pi.tell(pi.said("order 1: an answer", 30), "an answer")
+    pi.tell(until(lambda: (pi.dir / "home.txt").exists() and (pi.dir / "home.txt").read_text().split(), 10), "the command for the loudspeaker of the home has got a text"); pi.shot("1-home"); n = pi.orders(); pi.order(); time.sleep(3)
+    pi.tell(pi.orders() == n, "a sentence during these 6 s: no order"); pi.order(); pi.tell(pi.said("order 2: an answer", 30), "after that, one more"); time.sleep(2)
+    pi.tell(len((pi.dir / "home.txt").read_text().split()) == 2, "each answer was said once"); pi.shot("2-flow"); pi.press(1.4); time.sleep(1); pi.shot("3-debug"); pi.tell(not jack(pi), "nobody has touched the 3.5 mm socket")
+
+
+def pixels(path):
+    kind, size, _, px = path.read_bytes().split(b"\n", 3); W, H = map(int, size.split())
+    if kind != b"P6" or len(px) != 3 * W * H: raise RuntimeError("a picture of another kind")
+    return W, H, px
+
+
+def alike(monitor, seen, box):
+    """How far the picture in the browser is from the monitor, 0 to 255 in the mean, in a part of it (thousandths of both sides). Each of its pixels is four of the monitor"""
+    (W, H, a), (w, h, b), k = pixels(monitor), pixels(seen), pixels(monitor)[0] // pixels(seen)[0]; off = n = 0
+    for y in range(box[1] * h // 1000, (box[1] + box[3]) * h // 1000, 3):
+        for x in range(box[0] * w // 1000, (box[0] + box[2]) * w // 1000, 3):
+            for c in range(3): off += abs(sum(a[3 * ((k * y + j) * W + k * x + i) + c] for i in range(k) for j in range(k)) / k ** 2 - b[3 * (y * w + x) + c]); n += 1
+    return off / n
+
+
+def browser(pi):
+    """Somebody looks from a browser: aiortc in its place (test/looks.py), through the door and the bridge. What it sees against the monitor of the emulator, and what that costs the picture there"""
+    site = WORK.parent / "peer"
+    if not (site / "aiortc").is_dir(): subprocess.run(["uv", "pip", "install", "-q", "--target", site, "--python-version", "3.13", "--python-platform", "x86_64-manylinux_2_28", "aiortc==1.18.0", "numpy"], check=True)
+    shutil.copytree(site, pi.dir / "x/peer", copy_function=os.link); shutil.copy(LAB / "test/looks.py", pi.dir / "x/looks.py")
+    pi.run("set", "webrtc = on"); pi.inside("sh", "-c", "exec python3 -Bu /pi/x/claw-pi/tools/rtc_door.py --socket /pi/r/s > /pi/door.log 2>&1", detach=True)
+    pi.bridge("/pi/x/claw-pi/tools/stand-in.py 3", "--rtc", "/pi/r/s"); pi.start(); pi.tell(pi.said("live: ready after", 60), "the Pi has a key of its own, and asks its bridge whether somebody wants to look")
+    def looks(seconds, name, *speaks, do=pi.order, **more):
+        p = subprocess.Popen(["docker", "exec", "-u", f"{os.getuid()}:{os.getgid()}", "-e", "PYTHONPATH=/pi/x/peer", *(x for k, v in more.items() for x in ("-e", f"{k}={v}")), pi.name, "python3", "-B", "/pi/x/looks.py", "http://127.0.0.1:8906", str(seconds), "/pi", *speaks], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(2); do(); time.sleep(seconds - 2.2); cost = pi.frame(); ask(pi, {"execute": "screendump", "arguments": {"filename": "/pi/monitor.ppm"}}); out, err = p.communicate(timeout=60)
+        for f in "looks", "monitor": (pi.dir / f"{f}.ppm").exists() and shutil.copy(pi.dir / f"{f}.ppm", OUT / f"browser-{name}-{f}.ppm")
+        return (json.loads(out.splitlines()[-1]) if out.strip() else {"error": err[-500:]}), cost
+    pi.tell(until(lambda: pi.moves() > 5, 5), "and its picture moves"); before = pi.frame(); s, cost = looks(14, "1-terminal")
+    pi.tell(s.get("state") == "connected" and s.get("pictures", 0) > 20 and s.get("size") == [1280, 720], f"the terminal, in full size: {({k: v for k, v in s.items() if k != 'words'})}")
+    if "size" in s: off = alike(pi.dir / "monitor.ppm", pi.dir / "looks.ppm", (220, 0, 780, 1000)); pi.tell(off < 6, f"the picture in the browser is that of the monitor, {off:.1f} of 255 away in the mean")
+    pi.tell(s.get("sounds", 0) > 300 and s.get("loud", 0) > 1000, f"somebody speaks, and it is heard there: the loudest sample is {s.get('loud')}"); pi.tell(s.get("number_of_words", 0) > 3, f"once a second how it goes: {s.get('words')}")
+    pi.tell(True, f"a picture of the monitor takes {before[0]} ms alone and {cost[0]} ms with somebody looking; {before[1]:.0f} and {cost[1]:.0f} a second")
+    pi.tell(pi.said("live: nobody looks any more", 45), "it notices that nobody looks any more"); pi.press(1.4); pi.said("claw: page flow", 4); before = pi.frame(); s, cost = looks(14, "2-flow")
+    pi.tell(s.get("state") == "connected" and s.get("pictures", 0) > 20 and s.get("size") == [640, 360], f"the large orb, halved: {({k: v for k, v in s.items() if k != 'words'})}")
+    if "size" in s: off = alike(pi.dir / "monitor.ppm", pi.dir / "looks.ppm", (0, 0, 250, 1000)); pi.tell(off < 6, f"beside the orb, which moves: {off:.1f} of 255 away")
+    pi.tell(True, f"a picture of the monitor takes {before[0]} ms alone and {cost[0]} ms with somebody looking; {before[1]:.0f} and {cost[1]:.0f} a second")
+    pi.press(); pi.said("claw: muted", 5); s, _ = looks(8, "3-muted"); pi.tell(s.get("sounds", 0) > 100 and s.get("loud", 1e9) < 200, f"muted with the button, somebody speaks: nothing is heard there, the loudest sample is {s.get('loud')}")
+    pi.press(); pi.said("claw: listening", 5); shutil.copy(SENTENCE, pi.dir / "x/sentence.wav")
+    for name, first in ("4-speaks", 1 << 28), ("4-speaks-again", 11 << 28):          # the clock of the second one stands where a packet of the first one would be far too late
+        n, answers, ended = pi.orders(), pi.log().count("an answer after"), pi.log().count("live: nothing comes from the browser"); s, _ = looks(16, name, "/pi/x/sentence.wav", do=lambda: None, LOOKS_FIRST=first)
+        pi.tell(s.get("codec") == "G.722" and pi.orders() == n + 1 and until(lambda: pi.log().count("an answer after") > answers, 15), f"somebody speaks into the browser and not into the HAT: one order, and it is answered ({s.get('codec')}, {pi.orders() - n})")
+        pi.tell(pi.said("live: nothing comes from the browser", 15, ended + 1), "nobody there any more: the microphones of the HAT have the word again")
+    n = pi.orders(); pi.order(); pi.tell(until(lambda: pi.orders() == n + 1, 15), "and they hear")
+    s, _ = looks(9, "5-tone", do=lambda: pi.run("sh", "tone 6000 3", check=False)); pi.tell(s.get("codec") == "G.722" and abs(s.get("tone", 0) - 6000) < 20, f"what the Pi plays at its 3.5 mm socket is heard in the browser, higher than any telephone: {s.get('tone')} Hz, the loudest sample {s.get('loud')}")
+    n = pi.orders(); s, _ = looks(16, "5-telephone", "/pi/x/sentence.wav", do=lambda: pi.run("sh", "tone 1000 1", check=False), LOOKS_SOUND=0)
+    pi.tell(s.get("codec") == "G.711" and abs(s.get("tone", 0) - 1000) < 20 and pi.orders() == n + 1, f"a browser without G.722: {s.get('codec')}, {s.get('tone')} Hz, and its voice is an order, too"); pi.said("live: nothing comes from the browser", 15, ended + 2)
+    free = lambda: json.loads(pi.run("sh", "state"))["memory_mb"]["free"]; short = lambda: pi.inside("env", "PYTHONPATH=/pi/x/peer", "python3", "-B", "/pi/x/looks.py", "http://127.0.0.1:8906", "1.5", "/pi").stdout
+    short(); before = free(); n = sum('"state": "connected"' in short() for _ in range(10)); after = free(); pi.tell(n == 10 and before - after < 2, f"ten more, one right after the other: {n} of 10, and {before} and then {after} MB are free"); pi.tell(pi.moves() > 5, "the orb still moves")
+    spoken(pi, seconds=30); pi.bridge("/pi/x/claw-pi/tools/stand-in.py", "--rtc", "/pi/r/s", "--voice", "'Tone=sh /pi/voice.sh'"); pi.order(); pi.tell(until(lambda: "speaks" in pi.run("sh", "voice"), 30), "the Pi says its answer, for 30 s"); n, words = pi.orders(), pi.log().count("the browser has the word")
+    s, _ = looks(16, "6-both", "/pi/x/sentence.wav", do=lambda: None); pi.tell("speaks" in pi.run("sh", "voice") and pi.log().count("the browser has the word") == words + 1 and pi.orders() == n, "somebody speaks into the browser meanwhile: no order")
+    until(lambda: "speaks" not in pi.run("sh", "voice"), 30); time.sleep(3); pi.tell(pi.orders() == n, "and none when it has ended"); pi.said("live: nothing comes from the browser", 15); pi.order(); pi.tell(until(lambda: pi.orders() == n + 1, 15), "the next sentence is one")
+    pi.tell(not re.search("[฀-๿]", pi.log()) and "ice" not in (pi.dir / "door.log").read_text(), "no word and no password is in a log"); shutil.copy(pi.dir / "door.log", OUT / "browser-door.log")
+
+
+def small(pi):
+    pi.run("set", "screen = 640x480"); beside(pi, "nobody"); pi.bridge("/pi/x/claw-pi/tools/stand-in.py --stream 2", "--stream", "--herdr", "/pi/h/s"); pi.start(); time.sleep(2); pi.shot("1-start")
+    s = json.loads(pi.run("sh", "state"))["screen"]; pi.tell((s["width"], s["height"]) == (640, 480), "a monitor with 640x480"); pi.order(); pi.tell(pi.said("order 1: an answer", 30), "an order"); pi.shot("2-terminal"); pi.press(1.4); pi.shot("3-flow"); pi.press(1.4); pi.shot("4-debug"); pi.press(1.4); time.sleep(2); pi.shot("5-herdr")
+    pi.tell(pi.moves() > 5, "and the orb moves")
+
+
+def one(part):
+    pi = Pi(part, "other" if part == "plain" else "claw", os.environ.get("NET", WORK / "out/flow-net-small.img") if part == "cable" or part in STUCK else None, *(["-global", f"bcm43455.stuck={part}"] if part in STUCK else []), *(["-global", "bcm2835-pwm.record=jack.raw", "-global", "respeaker-2mic.speaker=hat.raw"] if part in VOICE else []))
+    try: (stuck if part in STUCK else globals()[part])(pi)
+    except Exception as e: pi.tell(False, str(e))
+    finally: pi.end()
+    return pi.bad
+
+
+ears, parts = pathlib.Path(os.environ.get("EARS") or WORK / "ears.bin"), sys.argv[1:] or PARTS
+if not ears.is_file(): sys.exit("which speech model? EARS=FILE ./prove")
+if {"cable", *STUCK} & set(parts) and "send_to" not in ((WORK / "net.txt").read_text() if (WORK / "net.txt").is_file() else ""):
+    sys.exit(f"the network image has nobody to send to: {WORK / 'net.txt'} needs a send_to, then ./build net small")
+# An image that was copied, or built before the last change, would prove nothing
+now = subprocess.run([LAB / "build", "tree"], capture_output=True, text=True, check=True).stdout.strip()
+net = {"cable", *STUCK} & set(parts)
+for kind, needed in ("all", set(parts) - net), ("net-small", net if "NET" not in os.environ else ()):
+    built = WORK.parent / f"built-{kind}"
+    if needed and not (built.is_file() and built.read_text().strip() == now): sys.exit(f"the image is not of these sources: ./build{'' if kind == 'all' else ' net small'}")
+alone = open(WORK.parent / "prove.lock", "w")                  # the ears have one socket in each worktree: a second run would take it away from the first
+try: fcntl.flock(alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError: sys.exit("somebody proves in this worktree already")
+OUT.mkdir(parents=True, exist_ok=True); SOCKET.parent.mkdir(exist_ok=True); SOCKET.unlink(missing_ok=True)
+for p in parts: [f.unlink() for f in OUT.glob(f"{p}-*")]
+# From within the folder: the whole path of a socket may only have 107 bytes
+hears = subprocess.Popen([TREE / "tools/speech/start.sh", f"ears=cpu:{ears.resolve()}", "--listen", "unix:.work/speech.sock"], cwd=TREE, env={**os.environ, "SPEECH_BOX": os.environ.get("SPEECH_BOX", "claw-ears")}, stdout=open(OUT / "ears.log", "w"), stderr=subprocess.STDOUT)
+try:
+    if not until(lambda: "Ready" in (OUT / "ears.log").read_text() or hears.poll() is not None, 600) or hears.poll() is not None: sys.exit((OUT / "ears.log").read_text())
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("JOBS", "3"))) as pool: bad = sum(pool.map(one, parts))
+finally:
+    hears.send_signal(signal.SIGTERM); hears.wait()
+print(f"{bad} BAD. Pictures: {OUT}"); sys.exit(bad > 0)

@@ -1,0 +1,27 @@
+# voice-pi: a Raspberry Pi 3 without Linux sends what you say, while you hold its button, to black. Every recipe is a line around ./build, ./run or ./prove
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# the kernel for net-boot-pi, .work/out/voice-pi.img (or one step: tools, circle, system, loader, test). SERVER= PORT=: where the receiver listens
+build *step:
+    ./build "$@"
+
+# the way from 48000 to 16000, and the receiver, on this computer
+test:
+    ./build test
+
+# takes the phrases on this computer: --lan, --engine unix:/a/file, --keep FOLDER
+receive *options:
+    ./tools/receive.py "$@"
+
+# an emulated Pi 3 A+: up, say FILE.wav, shot, log, rm
+run *what:
+    ./run "$@"
+
+# everything that the README claims, in the emulator
+prove *parts:
+    ./prove "$@"

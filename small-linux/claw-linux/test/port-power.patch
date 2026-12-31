@@ -1,0 +1,43 @@
+The USB port of the Pi 3 loses its power, and gets it back: hprt0, bit 12. QEMU kept the device connected all the time, and never said again that one is there.
+
+--- a/hw/usb/hcd-dwc2.c
++++ b/hw/usb/hcd-dwc2.c
+@@ -879,6 +879,7 @@
+     uint32_t tval, told, old;
+     int prst = 0;
+     int iflg = 0;
++    bool pon = false;
+ 
+     if (addr < HCFG || addr > HPRT0) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: Bad offset 0x%"HWADDR_PRIx"\n",
+@@ -929,6 +930,17 @@
+                 prst = 1;
+             }
+         }
++        if (!(val & HPRT0_PWR)) {
++            /* a port without power sees nothing, and forgets what it saw */
++            val &= ~(HPRT0_SPD_MASK | HPRT0_SUSP | HPRT0_RES | HPRT0_ENA |
++                     HPRT0_ENACHG | HPRT0_CONNSTS | HPRT0_CONNDET);
++            prst = 0;
++            if (old & HPRT0_PWR) {
++                dwc2_bus_stop(s);
++            }
++        } else if (!(old & HPRT0_PWR)) {
++            pon = dev && dev->attached;
++        }
+         if (val & (HPRT0_OVRCURRCHG | HPRT0_ENACHG | HPRT0_CONNDET)) {
+             iflg = 1;
+         } else {
+@@ -957,6 +969,12 @@
+     } else if (iflg < 0) {
+         trace_usb_dwc2_hreg0_action("disable PRTINT");
+         dwc2_lower_global_irq(s, GINTSTS_PRTINT);
++    }
++
++    if (pon) {
++        /* power is back: the device comes as if somebody had plugged it in */
++        usb_device_reset(dev);
++        dwc2_attach(&s->uport);
+     }
+ }
+ 

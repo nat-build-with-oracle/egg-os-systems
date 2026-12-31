@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Hatcher OS in an emulated Raspberry Pi 3 A+, loaded by net-boot-pi over an emulated network adapter. A Mosquitto beside it plays the broker on black.
+
+  run up [FOLDER=NAME]   ./build system and ./build loader have to be done. Both our apps are on its shelf, and this one of somebody else, signed anew for the emulator
+  run say WORDS          to pi/ID/say
+  run order NAME [WORDS] to pi/ID/cmd/NAME: reboot, before, install
+  run keep               the program on black that installs the apps, until ctrl+c. In another terminal
+  run board [--shelf]    what ./board does with a real Pi
+  run button             presses the button of the HAT
+  run heard              all that was said below pi/ so far
+  run cable in | out,  plug | unplug (the adapter),  broker on | off
+  run shot               a picture of the monitor, and where it is
+  run log | rm
+
+Nothing here reaches a real network or a real board."""
+import os, pathlib, re, shutil, subprocess, sys, time
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "tools"))
+import pi as ours
+
+pi = ours.load(os.environ.get("HATCHER_NAME", "try")); far = ours.Broker(pi)
+what, rest, black = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:], {**os.environ, "MOSQUITTO": f"docker exec -i {far.name}"}
+if what == "up":
+    for app in ("hatcher-os", "chick"): subprocess.run([ours.LAB / "shelf", "put", ours.signed(app)], check=True)
+    others = [(pathlib.Path(folder) / "kernel", name) for folder, _, name in (x.rpartition("=") for x in rest)]
+    for kernel, name in others: shutil.copyfile(kernel, ours.WORK / "out" / f"{name}.img"); subprocess.run([ours.LAB / "shelf", "put", ours.signed(name), "--as", name], check=True)
+    subprocess.run([ours.LAB / "shelf", "place", "hatcher-os"], check=True)
+    pi.new("server = 10.0.5.2", "system = egg", ours.pack()); pi.server()
+    for kernel, name in others:                         # an address that is built in is that of the real black. Here it is this one: the emulated network has no way out
+        for a in set(re.findall(rb"(?<![0-9.])(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+(?![0-9.])", kernel.read_bytes())): pi.inside("ip", "addr", "add", a.decode() + "/32", "dev", "lo", user="0"); print(f"{name} has an address built in. The emulated black has it now, too")
+    far.start(); pi.power(True, "1280x720", *ours.HAT); pi.plug()
+    print("on. In a quarter of a minute: ./run shot")
+elif what == "keep": os.execve(ours.LAB / "shelf", ["shelf", "keep"], black)
+elif what == "board": os.execve(ours.LAB / "board", ["board", *rest], black)
+elif what == "say": far.say(f"{ours.ME}/say", " ".join(rest))
+elif what == "order" and rest: far.say(f"{ours.ME}/cmd/{rest[0]}", " ".join(rest[1:]))
+elif what == "button":
+    for down in (True, False): pi.qmp("qom-set", path="/machine/peripheral/hat", property="button", value=down); time.sleep(.2)
+elif what == "heard":
+    for old, topic, text in far.heard: print("retained" if old == "1" else "        ", topic, text)
+elif what == "cable" and rest in (["in"], ["out"]): pi.cable(rest == ["in"])
+elif what == "plug": pi.plug()
+elif what == "unplug": pi.unplug()
+elif what == "broker" and rest in (["on"], ["off"]): far.start() if rest == ["on"] else far.stop()
+elif what == "shot": print(pi.picture())
+elif what == "log": print(pi.serial(), end="")
+elif what == "rm": far.stop(); pi.rm()
+else: sys.exit(__doc__)

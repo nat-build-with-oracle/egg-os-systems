@@ -1,0 +1,33 @@
+--- a/src/core/compiler/frontend/Frontend.cpp
++++ b/src/core/compiler/frontend/Frontend.cpp
+@@ -1398,8 +1398,11 @@
+         validationStack_.validateAndPrepareLoop(sigIndex);
+ 
+         bool const originalFrameUnreachable{currentFrameIsUnreachable()};
+-        if (originalFrameUnreachable) {
++        if (originalFrameUnreachable) { // nothing gets here: no code, only what the end of the loop expects on the stack
++          moduleInfo_.fnc.lastBlockReference = stack_.push(StackElement::loop(compiler_.output_.size(), common_.getCurrentMaximumUsedStackFramePosition(),
++                                                                              moduleInfo_.fnc.lastBlockReference, sigIndex, moduleInfo_.fnc.stackFrameSize, true));
+           pushDummyParamsOnUnreachable(sigIndex);
++          break;
+         }
+         if (isBasicType) {
+           // Notify the backend that we're entering a block so it can do stuff,
+@@ -1484,9 +1487,15 @@
+ 
+         BC branchCond{BC::UNCONDITIONAL};
+         bool const originalFrameUnreachable{currentFrameIsUnreachable()};
+-        if (originalFrameUnreachable) {
++        if (originalFrameUnreachable) { // nothing gets here: no code, only what ELSE and END expect on the stack. The first parameters are for ELSE
++          uint32_t const offset{common_.getCurrentMaximumUsedStackFramePosition()};
++          Stack::iterator const outerBlock{
++              stack_.push(StackElement::block(UnknownIndex, offset, moduleInfo_.fnc.lastBlockReference, sigIndex, moduleInfo_.fnc.stackFrameSize, true))};
+           pushDummyParamsOnUnreachable(sigIndex);
+-          static_cast<void>(stack_.push(StackElement::dummyConst(MachineType::I32)));
++          moduleInfo_.fnc.lastBlockReference = stack_.push(StackElement::ifblock(UnknownIndex, offset, outerBlock, sigIndex, moduleInfo_.fnc.stackFrameSize, true));
++          common_.emitBranchDivergePoint(false, moduleInfo_.fnc.lastBlockReference);
++          pushDummyParamsOnUnreachable(sigIndex);
++          break;
+         }
+ 
+         // Push a (synthetic) block from the start of the if instruction to the

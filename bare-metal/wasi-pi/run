@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""wasi-pi in an emulated Raspberry Pi 3 A+ (QEMU). net-boot-pi, from its card, fetches our kernel over an emulated network, and the kernel fetches programs from the same server.
+
+  run up [--size 1280x720]            a new Pi, power on. First: ./build
+  run program FILE.wasm [OPTION ...] [-- ARGUMENT ...]     a program for it, and what it writes until its end. The options: tools/program.py
+  run button down | up                the button of the HAT
+  run type "text"                     into the serial port. \\n is a new line, \\x04 the end of the input
+  run shot [FILE.png]                 the monitor
+  run log                             all that came out of the serial port
+  run rm                              stop it all
+
+It needs docker and Python on Linux. WASI_PI_NAME=other ./run ... is another Pi beside the first one."""
+import hashlib, importlib.machinery, importlib.util, os, pathlib, re, shutil, socket, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+LAB = pathlib.Path(__file__).resolve().parent; NET = LAB.parent / "net-boot-pi"
+WORK = pathlib.Path(os.environ.get("WASI_PI_WORK", LAB / ".work")).resolve(); SERVE = WORK / "net-boot/serve"
+HAT = ("-chardev", "socket,id=hat,path=hat.sock,server=on,wait=off", "-device", "respeaker-2mic,id=hat,version=2,chardev=hat")
+# As net-boot-pi switches the Pi on, but its serial port is a socket, too: so somebody can type
+ON = '''sed 's|-serial file:serial.log|-chardev socket,id=serial,path=serial.sock,server=on,wait=off,logfile=serial.log -serial chardev:serial|' "$0" | bash -s -- "$@"'''
+
+
+def module(file, name):
+    l = importlib.machinery.SourceFileLoader(name, str(file)); m = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, l)); l.exec_module(m); return m
+
+
+program = module(LAB / "tools/program.py", "program")
+
+
+class Pi:
+    def __init__(self, name="wasi-pi"):
+        here = hashlib.sha256(str(WORK).encode()).hexdigest()[:6]              # another checkout has Pis with the same names, and may run at the same time
+        os.environ.update(NET_BOOT_WORK=str(WORK / "net-boot"), NET_BOOT_KEYS=str(WORK / "keys"), NET_BOOT_NAME=f"net-boot-{name}-{here}")
+        self.system, self.pi, self.mark = name, module(NET / "run", "net_boot_run"), 0; inside = self.pi.inside
+        self.pi.inside = lambda *what, **more: inside(*(("bash", "-c", ON) if what[0].endswith("/power-on.sh") else ()), *what, **more)
+
+    def up(self, *lines, size="1280x720", stick=False):
+        for f in (WORK / "out/kernel8.img", self.pi.IMAGE):
+            if not f.exists(): sys.exit(f"First: ./build. There is no {f}")
+        key = re.search(r"key = (\w+)", subprocess.run([NET / "build", "key"], capture_output=True, text=True).stdout)[1]
+        kernel = WORK / "net-boot/wasi-pi.img"
+        if not kernel.exists() or kernel.read_bytes() != (WORK / "out/kernel8.img").read_bytes():      # several Pis may start at once
+            shutil.copyfile(WORK / "out/kernel8.img", f"{kernel}.{os.getpid()}"); os.replace(f"{kernel}.{os.getpid()}", kernel)
+        r = subprocess.run([NET / "build", "pack", "file", "/work/wasi-pi.img", "--name", self.system, "--watchdog", "on"], capture_output=True, text=True)
+        if r.returncode: sys.exit(r.stdout + r.stderr)
+        self.pi.rm(); self.pi.new("server = 10.0.5.2", f"system = {self.system}", f"key = {key}", *lines); self.pi.server()
+        self.pi.power(True, size, *HAT); self.pi.stick() if stick else self.pi.plug()
+        self.mark = 0
+
+    def said(self, words, seconds=30, again=True):      # from the last mark on. What stands up to the end of this line, or None
+        end = time.time() + seconds
+        while True:
+            text = self.pi.serial()[self.mark:]; m = re.search(words, text)
+            if m and "\n" in text[m.end():]: return text[:text.index("\n", m.end())]
+            if time.time() > end: return None
+            time.sleep(.05)
+
+    def program(self, wasm, name, seconds_to_wait=60, key=True, **more):       # what it wrote, and how it ended: (text, end). None: no end came
+        text = program.plan(self.system, name, wasm, **more)
+        if key: text = program.sign(text, str(WORK / "keys/key.pem"))
+        self.mark = len(self.pi.serial())
+        program.put(SERVE, self.system, text, wasm, more.get("files"))
+        said = self.said(rf"(?m)^\[ *[0-9.]+\] {re.escape(name)}: .* KB with the engine and the files", seconds_to_wait)
+        return self.parts(said, name) if said else None
+
+    def parts(self, said, name):
+        said = said[re.search(rf"(?m)^\[ *[0-9.]+\] {re.escape(name)}: \d+ bytes, .*\n", said).end():]
+        end = re.search(rf"(?m)^\[ *[0-9.]+\] {re.escape(name)}: (.*), after ([0-9.]+) s\n", said)
+        return said[:end.start()], end[1], float(end[2])
+
+    def button(self, down): self.pi.qmp("qom-set", path="/machine/peripheral/hat", property="button", value=down)
+
+    def type(self, text):                               # into the serial port
+        os.chdir(self.pi.RUN)                           # a socket's path has at most 107 characters
+        with socket.socket(socket.AF_UNIX) as s: s.connect("serial.sock"); s.sendall(text.encode()); time.sleep(.1 + len(text) / 2000)       # if it closes too early, the rest is lost
+
+
+def main(args):
+    what, rest = (args[0] if args else ""), args[1:]
+    p = Pi(os.environ.get("WASI_PI_NAME", "wasi-pi"))
+    if what == "up": p.up(size=rest[1] if rest[:1] == ["--size"] else "1280x720"); print(p.said(r"\d+ MB for a program", 60) or "it does not come up: run log")
+    elif what == "program" and rest:
+        p.mark = len(p.pi.serial())
+        program.main([str(SERVE), *rest[:1], "--system", p.system, "--key", str(WORK / "keys/key.pem"), *rest[1:]])
+        shown = p.mark
+        while True:
+            text = p.pi.serial(); print(text[shown:], end="", flush=True); shown = len(text)
+            if re.search(r"KB with the engine and the files\n", text[p.mark:]): break
+            time.sleep(.05)
+    elif what == "button" and rest in (["down"], ["up"]): p.button(rest == ["down"])
+    elif what == "type" and len(rest) == 1: p.type(re.sub(r"\\(n|x[0-9a-f]{2})", lambda m: "\n" if m[1] == "n" else chr(int(m[1][1:], 16)), rest[0]))
+    elif what == "shot": shot = p.pi.picture(); to = rest[0] if rest else str(WORK / "shown.png"); shutil.copy(shot, to); print(to)
+    elif what == "log": print(p.pi.serial(), end="")
+    elif what == "rm": p.pi.rm()
+    else: sys.exit(__doc__)
+
+
+if __name__ == "__main__": main(sys.argv[1:])

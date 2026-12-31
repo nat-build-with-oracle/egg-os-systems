@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""voice-pi in an emulated Raspberry Pi 3 A+, loaded by net-boot-pi, with a HAT, and a receiver beside it that stands for black.
+
+  run up [1|2]          this version of the HAT (2). ./build system and ./build loader have to be done
+  run say FILE.wav      holds the button, plays this into the microphones, and lets go. 16 bits, 48000 or 16000 Hz, one or two channels
+  run shot              a picture of the monitor, and where it is
+  run log | black       what the Pi has said, and the receiver
+  run rm                stops it, and what the receiver kept is gone, too
+
+Nothing here reaches a real network or a real board."""
+import array, os, pathlib, sys, time, wave
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "tools"))
+import pi as ours
+
+here = os.getcwd(); pi = ours.load(os.environ.get("VOICE_NAME", "try"))
+what, rest = (sys.argv + [""])[1], sys.argv[2:]
+if what == "up": pi.on(ours.pack(), int((rest or ["2"])[0])); print("on. In half a minute: ./run shot")
+elif what == "say" and rest:
+    with wave.open(os.path.join(here, rest[0])) as w: rate, channels, x = w.getframerate(), w.getnchannels(), array.array("h", w.readframes(w.getnframes()))
+    if rate not in (16000, 48000): sys.exit("48000 or 16000 Hz")
+    frames = array.array("h", (v // 30 for i in range(0, len(x), channels) for _ in range(48000 // rate) for v in (x[i], x[i + channels - 1])))      # quieter: the codec makes it louder again
+    pi.button(True); time.sleep(.3); pi.play(frames.tobytes()); time.sleep(.1); pi.button(False)
+elif what == "shot": print(pi.picture())
+elif what == "log": print(pi.serial(), end="")
+elif what == "black": print((pi.RUN / "receive.py.log").read_text(), end="")
+elif what == "rm": pi.rm()
+else: sys.exit(__doc__)

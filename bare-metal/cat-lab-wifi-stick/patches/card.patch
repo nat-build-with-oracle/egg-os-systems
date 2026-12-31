@@ -1,0 +1,115 @@
+Only for this card: for the Raspberry Pi 3 Model A+ alone, with its own name, the desktop first, and the licences of the stick.
+
+diff --git a/card/config.txt b/card/config.txt
+index b217aeb..a957dbf 100644
+--- a/card/config.txt
++++ b/card/config.txt
+@@ -4,14 +4,7 @@
+ arm_64bit=1
+ kernel_address=0x80000
+ 
+-# Each board starts its own program: here the Raspberry Pi 4 Model B.
+-[pi4]
+-kernel=kernel8-rpi4.img
+-# The firmware also reads vnc.txt into memory, and tells our program where it is: that program has no driver for the SD card.
+-# (It is meant for the first file system of Linux. The line has no "=".)
+-initramfs vnc.txt 0x10000000
+-
+-# The Raspberry Pi 3 Model A+
++# The Raspberry Pi 3 Model A+. This card is for no other one
+ [pi3+]
+ kernel=kernel8-rpi3.img
+ 
+@@ -20,6 +13,8 @@ kernel=kernel8-rpi3.img
+ # All of the monitor, and a picture even if the monitor is switched on after the Pi
+ disable_overscan=1
+ hdmi_force_hotplug=1
++# The highest byte of a pixel means nothing. Our program asks for that as well
++framebuffer_ignore_alpha=1
+ # Is that picture small or coarse? A monitor that is off may not tell its size. Switch it on before the Pi, or fix the size here by
+ # taking away the "#" of two lines, for 1920x1080 at 60 Hz. Only if the monitor can show that: with a wrong size it stays black.
+ # A television:
+diff --git a/card/vnc.txt b/card/vnc.txt
+index 57c8376..3f3d1f7 100644
+--- a/card/vnc.txt
++++ b/card/vnc.txt
+@@ -19,7 +19,7 @@ password =
+ # yes: only show the screen. no: a keyboard and mouse on this Pi control that computer.
+ view_only = no
+ 
+-# Wi-Fi, only for a Raspberry Pi 3 Model A+, which has no other network. A Raspberry Pi 4 needs a network cable in this version.
++# Wi-Fi: with a stick at the USB port (chip RT3070, USB 148f:3070) if one is plugged in at the start, and otherwise with the chip of this Pi.
+ # All three lines: the name of the network, exactly as it is written; its password; and your country in two letters, like TH, DE or US,
+ # because each country has its own radio rules. 2.4 GHz, WPA2 with a password. Whoever has this SD card can read the password.
+ wifi =
+@@ -51,4 +51,4 @@ stats = no
+ # yes: the desktop of this Pi stays until you ask for that screen, with a click on a server or on "Show it".
+ # With both, Ctrl+Alt+D brings the desktop back at any time, and the connection stays (D is the key where a US keyboard has it).
+ # A server that you click on there may ask for the user and password from above, and gets them.
+-desktop = no
++desktop = yes
+diff --git a/tools/make-card.sh b/tools/make-card.sh
+index 24b49d8..69cb316 100755
+--- a/tools/make-card.sh
++++ b/tools/make-card.sh
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env bash
+-# In the tool box: puts our program for each board, its settings and the firmware on an SD card: /work/out/rpi-vnc-baremetal.img
++# In the tool box: puts our program for each board, its settings and the firmware on an SD card: /work/out/cat-lab-wifi-stick.img
+ # The same files make the same image, byte by byte.
+ set -euo pipefail
+ cd /work/out
+@@ -7,7 +7,7 @@ export SOURCE_DATE_EPOCH=1767225600 TZ=UTC
+ new=$(mktemp -d -p /work)
+ trap 'rm -rf "$new" "$new.img"' EXIT
+ size=64 start=4                                                # MB: of the partition, and before it
+-cp /opt/firmware/{start4.elf,fixup4.dat,bcm2711-rpi-4-b.dtb,LICENCE.broadcom,COPYING.linux,bootcode.bin,start.elf,fixup.dat} kernel8-rpi{3,4}.img "$new"
++cp /opt/firmware/{LICENCE.broadcom,COPYING.linux,bootcode.bin,start.elf,fixup.dat} kernel8-rpi3.img "$new"
+ text() { sed 's/$/\r/' > "$new/$1"; }                           # Windows shows it as lines, too
+ for f in /lab/card/*; do text "${f##*/}" < "$f"; done
+ printf '%s ' "$(cat /lab/card/cmdline.txt)" > "$new/cmdline.txt"  # one line without an end: Circle would read "78\r", which is no number
+@@ -18,6 +18,7 @@ head_of() { sed -n '\#^//#!q; s#^// \{0,1\}##p' "$1"; }         # the comment at
+ text COPYING.txt < /lab/LICENSE
+ head_of /lab/src/core/shapes.c | text LICENCE-font.txt
+ head_of /lab/src/core/keymaps.c | text LICENCE-keymaps.txt
++{ sed -n '/^\/\*-/,/\*\//p' /lab/src/pi/ralink.cpp; echo; sed -n '/^\/\*/,/\*\//p' /lab/src/pi/ralink-reg.h; } | text LICENCE-stick.txt
+ {
+   echo "Notices of others in the parts of Circle that our program has in it. First its lib/usb/README, then lib/cxa_guard.cpp."
+   echo; cat "$CIRCLE/lib/usb/README"
+@@ -32,9 +33,9 @@ head_of /lab/src/core/keymaps.c | text LICENCE-keymaps.txt
+   echo; head_of "$CIRCLE_PI3/addon/SDCard/emmc.cpp"
+   echo; head_of "$CIRCLE_PI3/addon/SDCard/sdhost.cpp"
+ } | text LICENCE-wifi.txt
+-for f in LICENCE-wifi.txt:"Jouni Malinen" LICENCE-wifi.txt:"Lucent Public License" LICENCE-wifi.txt:ChaN LICENCE-wifi.txt:"John Cronin" \
++for f in LICENCE-stick.txt:"Kevin Lo" LICENCE-stick.txt:"Copyright (c) 2007" LICENCE-stick.txt:"Permission to use" LICENCE-wifi.txt:"Jouni Malinen" LICENCE-wifi.txt:"Lucent Public License" LICENCE-wifi.txt:ChaN LICENCE-wifi.txt:"John Cronin" \
+          LICENCE-wifi.txt:"Phil Elwell" LICENCE-font.txt:"SIL OPEN FONT LICENSE" LICENCE-keymaps.txt:"Permission is hereby granted" LICENCE-circle.txt:"LLVM Release License" \
+-         LICENCE-circle.txt:"Embedded Xinu"; do
++         LICENCE-circle.txt:"Embedded Xinu" COPYING.linux:"Version 2, June 1991"; do
+   grep -q "${f#*:}" "$new/${f%%:*}" || { echo "${f%%:*} has not got its text: ${f#*:}" >&2; exit 1; }
+ done
+ mkdir "$new/firmware"                                          # the program of the Wi-Fi chip
+@@ -44,14 +45,16 @@ chmod 644 "$new"/*.* "$new"/firmware/*
+ touch -d @$SOURCE_DATE_EPOCH "$new"/firmware/* "$new"/*
+ 
+ truncate -s $((size + start))M "$new.img"
+-printf 'label: dos\nlabel-id: 0x56434e34\n%d, %d, c, *\n' $((start * 2048)) $((size * 2048)) | sfdisk -q "$new.img"
++printf 'label: dos\nlabel-id: 0x57494649\n%d, %d, c, *\n' $((start * 2048)) $((size * 2048)) | sfdisk -q "$new.img"
+ partition=$new.img@@${start}M
+-mformat -i "$partition" -F -c 1 -T $((size * 2048)) -h 16 -s 63 -H $((start * 2048)) -N 56434e34 -v RPI-VNC ::
+-mcopy -s -m -i "$partition" "$new"/* ::
+-mv "$new.img" rpi-vnc-baremetal.img
++mformat -i "$partition" -F -c 1 -T $((size * 2048)) -h 16 -s 63 -H $((start * 2048)) -N 57494649 -v CATLAB ::
++# In the order of their names. A folder copied as a whole comes in the order that this computer's disk has it in
++mmd -i "$partition" ::firmware
++find "$new" -type f -printf '%P\n' | LC_ALL=C sort | while read -r f; do mcopy -m -i "$partition" "$new/$f" "::$f"; done
++mv "$new.img" cat-lab-wifi-stick.img
+ {
+-  echo "rpi-vnc-baremetal.img: a VNC viewer for the Raspberry Pi 4 Model B and the Raspberry Pi 3 Model A+, without an operating system"
++  echo "cat-lab-wifi-stick.img: Cat Lab OS for the Raspberry Pi 3 Model A+ with a Wi-Fi stick (148f:3070), without an operating system"
+   echo "made from commit $COMMIT"
+-  sha256sum rpi-vnc-baremetal.img kernel8-rpi4.img kernel8-rpi3.img
+-} > rpi-vnc-baremetal.txt
+-mdir -/ -i rpi-vnc-baremetal.img@@${start}M :: | sed -n '3,$p'
++  sha256sum cat-lab-wifi-stick.img kernel8-rpi3.img
++} > cat-lab-wifi-stick.txt
++mdir -/ -i cat-lab-wifi-stick.img@@${start}M :: | sed -n '3,$p'

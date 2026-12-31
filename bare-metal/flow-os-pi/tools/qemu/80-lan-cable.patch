@@ -1,0 +1,27 @@
+The network adapter at USB says whether its cable is in: with "set_link", as for every other network card. QEMU's own always says yes.
+
+--- a/hw/usb/dev-network.c
++++ b/hw/usb/dev-network.c
+@@ -1334,6 +1334,14 @@
+     return size;
+ }
+ 
++/* What CDC Ethernet says at its interrupt endpoint: is the cable in? */
++static void usbnet_link_status_changed(NetClientState *nc)
++{
++    USBNetState *s = qemu_get_nic_opaque(nc);
++
++    s->connection = !nc->link_down;
++}
++
+ static void usbnet_cleanup(NetClientState *nc)
+ {
+     USBNetState *s = qemu_get_nic_opaque(nc);
+@@ -1354,6 +1362,7 @@
+     .type = NET_CLIENT_DRIVER_NIC,
+     .size = sizeof(NICState),
+     .receive = usbnet_receive,
++    .link_status_changed = usbnet_link_status_changed,
+     .cleanup = usbnet_cleanup,
+ };
+ 

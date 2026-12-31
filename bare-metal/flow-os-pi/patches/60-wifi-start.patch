@@ -1,0 +1,133 @@
+The start of the Wi-Fi chip on the board. More than a megabyte goes over its bus, and then some thirty settings. One command that got lost there cost the whole
+try, and after three of them there was no Wi-Fi until the power went off and on. Now only the piece that it was about goes again, and a setting that was not
+taken does not end the start. As in our other project, rpi-vnc-baremetal.
+If the command got lost that selects the chip, it said nothing any more, whatever came: it gets selected first. And from the third try on it starts
+without its power, as in Linux, whose names for that are wifi_pwrseq and WL_ON.
+
+--- a/addon/wlan/ether4330.c
++++ b/addon/wlan/ether4330.c
+@@ -540,6 +540,16 @@
+ 		trysdiocmd(IO_RW_DIRECT, 1<<31 | Ioabort<<9 | 1<<3);
+ 		ocr = trysdiocmd(IO_SEND_OP_COND, 0);
+ 	}
++	if(ocr == 0){
++		/*
++		 * Or it has an address, and the command that selects it got lost. Then
++		 * it hears nothing but the two for that, not even a reset.
++		 */
++		rca = trysdiocmd(SEND_RELATIVE_ADDR, 0) >> Rcashift;
++		trysdiocmd(SELECT_CARD, rca << Rcashift);
++		trysdiocmd(IO_RW_DIRECT, 1<<31 | Ioabort<<9 | 1<<3);
++		ocr = trysdiocmd(IO_SEND_OP_COND, 0);
++	}
+ 	i = 0;
+ 	while((ocr & (1<<31)) == 0){
+ 		if(++i > 5){
+@@ -683,10 +693,15 @@
+ 	poperror();
+ }
+ 
++/*
++ * Only for the start, more than a megabyte. It does no harm if the chip gets a
++ * piece twice, so one lost command does not cost all of it.
++ */
+ static void
+ sbmem(int write, uchar *buf, int len, ulong off)
+ {
+ 	ulong n;
++	int retry;
+ 
+ 	n = ROUNDUP(off, Sbwsize) - off;
+ 	if(n == 0)
+@@ -694,8 +709,13 @@
+ 	while(len > 0){
+ 		if(n > len)
+ 			n = len;
++		retry = 0;
++		while(waserror())
++			if(++retry == 10)
++				nexterror();
+ 		sbwindow(off);
+ 		sbrw(Fn1, write, buf, n, off & (Sbwsize-1));
++		poperror();
+ 		off += n;
+ 		buf += n;
+ 		len -= n;
+@@ -2725,12 +2745,17 @@
+ 		 */
+ 		tries = 1;
+ 		while(waserror()){
+-			if(tries == 3 || strcmp(up->errstr, Eio) != 0)
++			if(tries == 10 || strcmp(up->errstr, Eio) != 0)
+ 				nexterror();
+-			tries++;
+-			warning("The Wi-Fi chip did not start, one more try");
++			if(tries++ < 4)
++				warning("The Wi-Fi chip did not start, one more try");
+ 			ctlr->chipid = 0;
+-			tsleep(&up->sleep, return0, nil, 500);
++			if(tries > 2){
++				wlanpower(0);
++				tsleep(&up->sleep, return0, nil, 50);
++				wlanpower(1);
++			}
++			tsleep(&up->sleep, return0, nil, tries < 5 ? 500 : 2000);
+ 		}
+ 		if(ctlr->chipid == 0){
+ 			sdioinit();
+@@ -2741,9 +2766,19 @@
+ 		poperror();
+ 		kproc("wifireader", rproc, edev);
+ 		kproc("wifitimer", lproc, edev);
++		/* The same for its settings. Its program runs now, and stays. */
++		tries = 1;
++		while(waserror()){
++			if(tries == 10)
++				nexterror();
++			if(tries++ < 4)
++				warning("The Wi-Fi chip did not take its settings, one more try");
++			tsleep(&up->sleep, return0, nil, tries < 5 ? 500 : 2000);
++		}
+ 		if(ctlr->regufile)
+ 			reguload(ctlr, ctlr->regufile);
+ 		wlinit(edev, ctlr);
++		poperror();
+ 		ctlr->edev = edev;
+ 	}
+ 	qunlock(&ctlr->alock);
+--- a/addon/wlan/p9arch.cpp
++++ b/addon/wlan/p9arch.cpp
+@@ -4,6 +4,7 @@
+ #include <circle/machineinfo.h>
+ #include <circle/interrupt.h>
+ #include <circle/dmachannel.h>
++#include <circle/bcmpropertytags.h>
+ #include <circle/bcm2712.h>
+ #include <circle/memio.h>
+ #include <assert.h>
+@@ -236,3 +237,14 @@
+ 
+ 	CTimer::Get ()->RegisterPeriodicHandler (PeriodicHandler);
+ }
++
++void wlanpower (int on)
++{
++#if RASPPI == 3 || RASPPI == 4
++	CBcmPropertyTags Tags;		// the chip's pin WL_ON belongs to the firmware
++	TPropertyTagGPIOState GPIOState;
++	GPIOState.nGPIO = EXP_GPIO_BASE + 1;
++	GPIOState.nState = on;
++	Tags.GetTag (PROPTAG_SET_SET_GPIO_STATE, &GPIOState, sizeof GPIOState, 8);
++#endif
++}
+--- a/addon/wlan/p9arch.h
++++ b/addon/wlan/p9arch.h
+@@ -43,6 +43,8 @@
+ void gpiopulloff (unsigned pin);
+ void gpiopullup (unsigned pin);
+ 
++void wlanpower (int on);
++
+ #if RASPPI >= 5
+ void gpioset (unsigned pin, unsigned val);
+ 

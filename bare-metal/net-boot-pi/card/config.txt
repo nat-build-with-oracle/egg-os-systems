@@ -1,0 +1,15 @@
+# How this Raspberry Pi 3 A+ starts. What people change is in boot.txt.
+# https://www.raspberrypi.com/documentation/computers/config_txt.html
+arm_64bit=1
+kernel=kernel8.img
+kernel_address=0x80000
+
+# All of the monitor, and a picture even if the monitor is switched on after the Pi
+disable_overscan=1
+hdmi_force_hotplug=1
+framebuffer_ignore_alpha=1
+disable_splash=1
+
+# A steady clock from the start, and the serial port (GPIO 14 and 15, 115200) for the log
+initial_turbo=0
+enable_uart=1

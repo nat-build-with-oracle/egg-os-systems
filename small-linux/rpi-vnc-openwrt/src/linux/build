@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Makes the two programs of Cat Lab for OpenWrt: .work/viewer/cable and .work/viewer/wifi.
+#
+#   src/linux/build         with the compiler of OpenWrt's SDK, for a 64-bit Raspberry Pi. What is there already is not made again
+#   src/linux/build here    for this computer, with checks for memory errors: .work/viewer-here/
+#
+# The viewer itself (view.cpp, core/, the pictures) is that of Cat Lab OS, unchanged: https://github.com/Soul-Brews-Studio/rpi-vnc-baremetal
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+lab=$(cd "$here/../.." && pwd)
+work=$lab/.work cat=$lab/.work/cat-lab
+out=$work/viewer
+[ "${1:-}" != here ] || out=$work/viewer-here
+mkdir -p "$out/obj" "$work/download"
+
+# The same zlib as in Cat Lab OS
+zlib_sum=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+if [ ! -d "$work/zlib" ]; then
+  [ -f "$work/download/zlib.tar.gz" ] || curl -sSfL -o "$work/download/zlib.tar.gz" https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
+  echo "$zlib_sum  $work/download/zlib.tar.gz" | sha256sum -c --quiet
+  mkdir -p "$work/zlib.new"
+  tar xf "$work/download/zlib.tar.gz" -C "$work/zlib.new" --strip-components=1
+  mv "$work/zlib.new" "$work/zlib"
+fi
+
+if [ "${1:-}" = here ]; then
+  cc=gcc cxx=g++ flags=(-g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer '-DFOLDER="."') end=(-fsanitize=address,undefined -lm)
+else
+  export STAGING_DIR=$work/openwrt/sdk/staging_dir
+  tools=$(/bin/ls -d "$STAGING_DIR"/toolchain-aarch64*/bin)/aarch64-openwrt-linux-musl-
+  cc=${tools}gcc cxx=${tools}g++ flags=(-O3 -mcpu=cortex-a53 -mfix-cortex-a53-835769 -ffunction-sections -fdata-sections)
+  end=(-static -Wl,--gc-sections,--fix-cortex-a53-843419,--fix-cortex-a53-835769 -s)      # two faults of the processor of the Pi 3
+fi
+
+cd "$out/obj"
+for i in cable look connect alone; do
+  [ "$i.art" -nt "$cat/src/art/$i.jpg" ] || python3 "$cat/tools/make-art.py" "$cat/src/art/$i.jpg" "$i.art"
+done
+
+make_one() {                                                   # NAME OPTIONS...
+  local name=$1 f o objects=() jobs=()
+  shift
+  local all=("${flags[@]}" -Wall -Wextra -Wno-unused-parameter -DOPENWRT -I "$here" -I "$cat/src/pi" -I "$work/zlib" "$@")
+  compile() { o=$name-$(basename "$1").o; objects+=("$o"); "${@:2}" "${all[@]}" -c -o "$o" "$1" & jobs+=($!); }
+  for f in "$cat"/src/core/*.c; do compile "$f" "$cc" -std=gnu11; done
+  for f in adler32 inffast inflate inftrees zutil; do compile "$work/zlib/$f.c" "$cc" -DNO_GZIP -w; done
+  for f in "$cat/src/pi/view.cpp" "$here"/{main,tasks,screen,input,net,config}.cpp; do compile "$f" "$cxx" -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics; done
+  [ "$name" != wifi ] || compile "$here/wifi.cpp" "$cxx" -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics
+  compile "$here/art.S" "$cc" -I .
+  compile "$here/switch.S" "$cc"
+  [ "$cc" != gcc ] || { compile "$here/test/fake.c" "$cc" -std=gnu11; end+=(-Wl,--wrap=ioctl); }
+  for o in "${jobs[@]}"; do wait "$o"; done
+  "$cc" "${end[@]}" -o "$out/$name.new" "${objects[@]}" -lpthread
+  mv "$out/$name.new" "$out/$name"
+}
+make_one cable
+make_one wifi -DWIFI
+/bin/ls -l "$out/cable" "$out/wifi"

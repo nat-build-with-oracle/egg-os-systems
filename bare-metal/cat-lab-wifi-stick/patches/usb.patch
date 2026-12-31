@@ -1,0 +1,348 @@
+For a USB device that is used by tasks and not only by interrupts, like the Wi-Fi stick, on a Raspberry Pi 3 (DWC2). On top of the patches of
+rpi-vnc-baremetal and of flow-os-pi/patches/50-stick.patch.
+
+- A program may bring drivers of its own: OwnUSBDevice(). As in flow-os-pi/patches/40-usb.patch.
+- When such a device is pulled out, its open requests end with an error, and new ones are refused. Until now they were deleted: a task that waited
+  for one had it on its stack, and a driver waited for ever for the end of its own.
+- NYET at the end of a complete transfer says as little as NAK: at high speed the stick answers so.
+- How much of a write has been sent: all of it if it is complete, and otherwise its packets, as in Linux. The controller's byte
+  counter cannot be trusted for a write, and the driver of the stick compares it.
+- When the controller switches the port off after a disturbance, the device is taken away and set up anew.
+- What is at the root port: GetRootPortState(). Something that never says what it is could be seen only on the serial port.
+- What another program has left going on at the controller is ended at the start, and an interrupt of it is cleared, as in Linux. Loaded by
+  net-boot-pi, this system stopped there in the emulator, whose controller does not really reset itself.
+- More than eight things to do in one frame stopped the system. A channel is stopped with both bits, as in Linux and flow-os-pi/patches/30-pi3.patch.
+
+diff --git a/include/circle/usb/dwhcidevice.h b/include/circle/usb/dwhcidevice.h
+index 42b7621..3e23e81 100644
+--- a/include/circle/usb/dwhcidevice.h
++++ b/include/circle/usb/dwhcidevice.h
+@@ -57,6 +57,10 @@ public:
+ 
+ 	void CancelDeviceTransactions (CUSBDevice *pUSBDevice);
+ 
++	// What is at the root port? For somebody who has to say it on a screen
++	enum TRootPortState { RootPortEmpty, RootPortBusy, RootPortWorks, RootPortSilent };	// silent: something is there, but it does not answer
++	TRootPortState GetRootPortState (void);
++
+ private:
+ 	boolean DeviceConnected (void);
+ 	TUSBSpeed GetPortSpeed (void);
+@@ -170,6 +174,7 @@ private:
+ 	CDWHCIRootPort m_RootPort;
+ 	volatile boolean m_bRootPortEnabled;
+ 	volatile boolean m_bDisconnected;		// see HasDisconnected()
++	volatile boolean m_bDeviceWorks;		// the device at the root port has been set up
+ 
+ 	unsigned m_nRecoveryAttempts;		// number of retries so far
+ 	unsigned m_nRecoveryRetryAtTicks;	// tick count (HZ units) at which the next retry is allowed
+diff --git a/include/circle/usb/dwhcixactqueue.h b/include/circle/usb/dwhcixactqueue.h
+index 420c9ff..aed1b72 100644
+--- a/include/circle/usb/dwhcixactqueue.h
++++ b/include/circle/usb/dwhcixactqueue.h
+@@ -43,6 +43,9 @@ public:
+ 	// remove entries for device
+ 	void FlushDevice (CUSBDevice *pUSBDevice);
+ 
++	// the device of this request is gone: ends it, if a task may wait for it, and deletes it otherwise
++	static void Drop (CUSBRequest *pURB);
++
+ 	// remove the entry for this request, which is not deleted
+ 	void Remove (CUSBRequest *pURB);
+ 
+diff --git a/include/circle/usb/usbdevice.h b/include/circle/usb/usbdevice.h
+index 1456e16..cd86a2e 100644
+--- a/include/circle/usb/usbdevice.h
++++ b/include/circle/usb/usbdevice.h
+@@ -87,6 +87,13 @@ public:
+ 	// the buffer of an open request. Such a buffer must not be used for anything else.
+ 	boolean IsHeld (void) const	{ return m_bHeld; }
+ 
++	// Tasks use this device, not only its interrupts: when it goes away, its open requests end with
++	// USBErrorAborted, and each new one is refused. Those of all other devices are just deleted.
++	void SetUsedByTasks (void)	{ m_bUsedByTasks = TRUE; }
++	boolean IsUsedByTasks (void) const	{ return m_bUsedByTasks; }
++	void SetRemoved (void)		{ m_bRemoved = TRUE; }
++	boolean IsRemoved (void) const	{ return m_bRemoved; }
++
+ #if RASPPI >= 4
+ 	virtual boolean EnableHubFunction (void) = 0;
+ 
+@@ -106,6 +113,9 @@ protected:
+ 	boolean m_bHeld;
+ 
+ private:
++	boolean m_bUsedByTasks = FALSE;
++	volatile boolean m_bRemoved = FALSE;
++
+ #if RASPPI >= 4
+ 	static u32 AppendPortToRouteString (u32 nRouteString, unsigned nPort);
+ #endif
+diff --git a/lib/usb/dwhcidevice.cpp b/lib/usb/dwhcidevice.cpp
+index 8b412d8..21b10d8 100644
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -84,6 +84,7 @@ CDWHCIDevice::CDWHCIDevice (CInterruptSystem *pInterruptSystem, CTimer *pTimer,
+ 	m_RootPort (this),
+ 	m_bRootPortEnabled (FALSE),
+ 	m_bDisconnected (FALSE),
++	m_bDeviceWorks (FALSE),
+ 	m_nRecoveryAttempts (0),
+ 	m_nRecoveryRetryAtTicks (0),
+ 	m_bRecoveryGiveUp (FALSE),
+@@ -229,6 +230,7 @@ void CDWHCIDevice::ReScanDevices (void)
+ 				}
+ 				m_nRecoveryAttempts = 0;
+ 				m_bRecoveryGiveUp   = FALSE;
++				m_bDeviceWorks      = TRUE;
+ 			}
+ 			else
+ 			{
+@@ -252,6 +254,17 @@ void CDWHCIDevice::ReScanDevices (void)
+ 	PeripheralExit ();
+ }
+ 
++CDWHCIDevice::TRootPortState CDWHCIDevice::GetRootPortState (void)
++{
++	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
++	if (!(HostPort.Read () & DWHCI_HOST_PORT_CONNECT))
++	{
++		return RootPortEmpty;
++	}
++
++	return m_bDeviceWorks ? RootPortWorks : m_bRecoveryGiveUp ? RootPortSilent : RootPortBusy;
++}
++
+ void CDWHCIDevice::BeginRecoveryBackoff (void)
+ {
+ 	m_nRecoveryAttempts++;
+@@ -388,6 +401,8 @@ void CDWHCIDevice::CancelDeviceTransactions (CUSBDevice *pUSBDevice)
+ {
+ 	EnterCritical (IRQ_LEVEL);
+ 
++	pUSBDevice->SetRemoved ();
++
+ #ifdef USE_USB_SOF_INTR
+ 	m_TransactionQueue.FlushDevice (pUSBDevice);
+ #endif
+@@ -400,7 +415,7 @@ void CDWHCIDevice::CancelDeviceTransactions (CUSBDevice *pUSBDevice)
+ 		{
+ 			CUSBRequest *pURB = pStageData->GetURB ();
+ 			ReleaseChannel (nChannel);
+-			delete pURB;
++			CDWHCITransactionQueue::Drop (pURB);
+ 		}
+ 	}
+ 
+@@ -438,8 +453,7 @@ void CDWHCIDevice::ReleaseChannel (unsigned nChannel)
+ 	Character.Read ();
+ 	if (Character.IsSet (DWHCI_HOST_CHAN_CHARACTER_ENABLE))
+ 	{
+-		Character.And (~DWHCI_HOST_CHAN_CHARACTER_ENABLE);
+-		Character.Or (DWHCI_HOST_CHAN_CHARACTER_DISABLE);
++		Character.Or (DWHCI_HOST_CHAN_CHARACTER_ENABLE | DWHCI_HOST_CHAN_CHARACTER_DISABLE);	// both: that is how it stops
+ 		Character.Write ();
+ 
+ 		// it ends with the current (micro-)frame at the latest
+@@ -519,6 +533,7 @@ boolean CDWHCIDevice::OvercurrentDetected (void)
+ void CDWHCIDevice::DisableRootPort (boolean bPowerOff)
+ {
+ 	m_bRootPortEnabled = FALSE;
++	m_bDeviceWorks = FALSE;
+ 
+ 	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
+ 	HostPort.Read ();
+@@ -646,6 +661,20 @@ boolean CDWHCIDevice::InitHost (void)
+ 	FlushTxFIFO (0x10);	 	// Flush all TX FIFOs
+ 	FlushRxFIFO ();
+ 
++	// What still goes on from the time of a boot loader would write into memory that is ours now. As in Linux. After a reset there is nothing
++	for (unsigned nChannel = 0; nChannel < m_nChannels; nChannel++)
++	{
++		CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
++		Character.Read ();
++		if (Character.IsSet (DWHCI_HOST_CHAN_CHARACTER_ENABLE))
++		{
++			Character.And (~DWHCI_HOST_CHAN_CHARACTER_EP_DIRECTION_IN);
++			Character.Or (DWHCI_HOST_CHAN_CHARACTER_ENABLE | DWHCI_HOST_CHAN_CHARACTER_DISABLE);
++			Character.Write ();
++			WaitForBit (&Character, DWHCI_HOST_CHAN_CHARACTER_ENABLE, FALSE, 2);
++		}
++	}
++
+ 	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
+ 	HostPort.Read ();
+ 	HostPort.And (~DWHCI_HOST_PORT_DEFAULT_MASK);
+@@ -913,6 +942,14 @@ boolean CDWHCIDevice::TransferStageAsync (CUSBRequest *pURB, boolean bIn, boolea
+ 					  unsigned nTimeoutMs)
+ {
+ 	assert (pURB != 0);
++
++	if (pURB->GetEndpoint ()->GetDevice ()->IsRemoved ())
++	{
++		pURB->SetStatus (0);
++		pURB->SetUSBError (USBErrorAborted);
++
++		return FALSE;
++	}
+ 	
+ #ifndef USE_USB_SOF_INTR
+ 	unsigned nChannel = AllocateChannel ();
+@@ -1199,7 +1236,16 @@ void CDWHCIDevice::ChannelInterruptHandler (unsigned nChannel)
+ 	}
+ 
+ 	CDWHCITransferStageData *pStageData = m_pStageData[nChannel];
+-	assert (pStageData != 0);
++	if (pStageData == 0)
++	{
++		// Not ours: a boot loader may have left it. Linux clears it, too, and goes on
++		CDWHCIRegister ChanInterrupt (DWHCI_HOST_CHAN_INT (nChannel));
++		ChanInterrupt.Read ();
++		ChanInterrupt.Write ();
++
++		return;
++	}
++
+ 	CUSBRequest *pURB = pStageData->GetURB ();
+ 	assert (pURB != 0);
+ 
+@@ -1562,15 +1608,9 @@ void CDWHCIDevice::SOFInterruptHandler (void)
+ #endif
+ 
+ 		unsigned nChannel = AllocateChannel ();
+-		assert (nChannel < m_nChannels);	// too many parallel transactions otherwise
+-
+ 		if (nChannel >= m_nChannels)
+ 		{
+-			// No free channel this SOF. The assert() above is
+-			// compiled out in release builds, so nChannel (== m_nChannels,
+-			// out of range) was used as an array index anyway - silent
+-			// out-of-bounds write into m_pStageData[]. Re-queue for the
+-			// next frame instead.
++			// All of them are busy, which is no fault. The next frame, then
+ 			QueueTransaction (pStageData);
+ 
+ 			break;
+@@ -1637,7 +1677,10 @@ void CDWHCIDevice::InterruptHandler (void)
+ 
+ 			//LOGDBG ("Port interrupt (status 0x%08X)", HostPort.Get ());
+ 
+-			if (HostPort.Get () & DWHCI_HOST_PORT_CONNECT_CHANGED)
++			// The controller switches the port off after a disturbance, too. Then the device is still there, but nobody reaches it
++			if (   (HostPort.Get () & DWHCI_HOST_PORT_CONNECT_CHANGED)
++			    || (   m_bRootPortEnabled
++				&& !(HostPort.Get () & DWHCI_HOST_PORT_ENABLE)))
+ 			{
+ 				if (!(HostPort.Get () & DWHCI_HOST_PORT_CONNECT))
+ 				{
+diff --git a/lib/usb/dwhcixactqueue.cpp b/lib/usb/dwhcixactqueue.cpp
+index 84d1330..abd4e51 100644
+--- a/lib/usb/dwhcixactqueue.cpp
++++ b/lib/usb/dwhcixactqueue.cpp
+@@ -83,9 +83,8 @@ void CDWHCITransactionQueue::Flush (void)
+ 
+ 		assert (pEntry->pStageData != 0);
+ 		CUSBRequest *pURB = pEntry->pStageData->GetURB ();
+-		delete pURB;
+-
+ 		delete pEntry->pStageData;
++		Drop (pURB);
+ 
+ #ifndef NDEBUG
+ 		pEntry->nMagic = 0;
+@@ -120,9 +119,8 @@ void CDWHCITransactionQueue::FlushDevice (CUSBDevice *pUSBDevice)
+ 
+ 			assert (pEntry->pStageData != 0);
+ 			CUSBRequest *pURB = pEntry->pStageData->GetURB ();
+-			delete pURB;
+-
+ 			delete pEntry->pStageData;
++			Drop (pURB);
+ 
+ #ifndef NDEBUG
+ 			pEntry->nMagic = 0;
+@@ -136,6 +134,26 @@ void CDWHCITransactionQueue::FlushDevice (CUSBDevice *pUSBDevice)
+ 	m_SpinLock.Release ();
+ }
+ 
++void CDWHCITransactionQueue::Drop (CUSBRequest *pURB)
++{
++	assert (pURB != 0);
++	CUSBDevice *pDevice = pURB->GetEndpoint ()->GetDevice ();
++	assert (pDevice != 0);
++
++	if (!pDevice->IsUsedByTasks ())
++	{
++		delete pURB;
++
++		return;
++	}
++
++	pDevice->SetRemoved ();		// first: the completion routine may want to go on with the next one
++
++	pURB->SetStatus (0);
++	pURB->SetUSBError (USBErrorAborted);
++	pURB->CallCompletionRoutine ();
++}
++
+ void CDWHCITransactionQueue::Remove (CUSBRequest *pURB)
+ {
+ 	m_SpinLock.Acquire ();
+diff --git a/lib/usb/dwhcixferstagedata.cpp b/lib/usb/dwhcixferstagedata.cpp
+index a6c0e8a..d2e917d 100644
+--- a/lib/usb/dwhcixferstagedata.cpp
++++ b/lib/usb/dwhcixferstagedata.cpp
+@@ -208,7 +208,7 @@ void CDWHCITransferStageData::TransactionComplete (u32 nStatus, u32 nPacketsLeft
+ 	    && !m_bSplitTransaction
+ 	    && !IsPeriodic ())
+ 	{
+-		nStatus &= ~DWHCI_HOST_CHAN_INT_NAK;
++		nStatus &= ~(DWHCI_HOST_CHAN_INT_NAK | DWHCI_HOST_CHAN_INT_NYET);
+ 	}
+ 
+ 	m_nTransactionStatus = nStatus;
+@@ -238,6 +238,17 @@ void CDWHCITransferStageData::TransactionComplete (u32 nStatus, u32 nPacketsLeft
+ 	}
+ 
+ 	u32 nPacketsTransfered = m_nPacketsPerTransaction - nPacketsLeft;
++
++	// For a write, the controller counts the bytes that it took from the memory, not those that it sent. The packets are right in both directions
++	if (   !m_bIn
++	    && !m_bSplitTransaction
++	    && !IsPeriodic ())
++	{
++		nBytesLeft =   (nStatus & DWHCI_HOST_CHAN_INT_XFER_COMPLETE)
++			    || nPacketsLeft == 0
++			     ? 0 : m_nBytesPerTransaction - nPacketsTransfered * m_nMaxPacketSize;
++	}
++
+ 	u32 nBytesTransfered = m_nBytesPerTransaction - nBytesLeft;
+ 
+ 	if (   nBytesTransfered == 0
+diff --git a/lib/usb/usbdevicefactory.cpp b/lib/usb/usbdevicefactory.cpp
+index 66872a8..b2d4bda 100644
+--- a/lib/usb/usbdevicefactory.cpp
++++ b/lib/usb/usbdevicefactory.cpp
+@@ -63,6 +63,9 @@ void CUSBDeviceFactory::RegisterHIDFactory (THIDFactory *pFactory)
+ 	s_pHIDFactory = pFactory;
+ }
+ 
++// A program may bring drivers of its own: 0 if this device is not for them
++CUSBFunction *OwnUSBDevice (CUSBFunction *pParent, const char *pName) __attribute__ ((weak));
++
+ CUSBFunction *CUSBDeviceFactory::GetDevice (CUSBFunction *pParent, CString *pName)
+ {
+ 	assert (pParent != 0);
+@@ -281,6 +284,12 @@ CUSBFunction *CUSBDeviceFactory::GetDevice (CUSBFunction *pParent, CString *pNam
+ #endif
+ 	// new devices follow
+ 
++	if (   pResult == 0
++	    && OwnUSBDevice != 0)
++	{
++		pResult = OwnUSBDevice (pParent, *pName);
++	}
++
+ 	if (pResult != 0)
+ 	{
+ 		pResult->GetDevice ()->LogWrite (LogNotice, "Using device/interface %s", (const char *) *pName);

@@ -1,0 +1,70 @@
+The picture to measure the graphics chip against, one pixel at a time: bars, smaller and shorter as in claw-pi (bars.patch, fire.patch). build makes src/pi/orb-exact.h: a copy of test/flow-exact.h, then this
+--- a/src/pi/orb-exact.h
++++ b/src/pi/orb-exact.h
+@@ -4,7 +4,7 @@
+ #ifndef FLOW_EXACT_H
+ #define FLOW_EXACT_H
+ 
+-#include "../src/core/flow.h"
++#include "../core/flow.h"
+ #include <math.h>
+ 
+ static float fe_clamp(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
+@@ -36,17 +36,18 @@
+     return fe_mix(engine, fe_mix(a, b, f) / 255, box);
+ }
+ 
+-static void flow_exact(const struct flow_look *k, int width, int height, int px, int py, float out[3])
++// atx, aty: a place in pixels, 0.5 0.5 is the middle of the first one. The end of a bar is hard, so who compares two ways may want to look a little beside it
++static void flow_exact_at(const struct flow_look *k, int width, int height, float atx, float aty, float out[3])
+ {
+     static const float tau = 6.28318530718f, rad = 0.40f;
+     static const float deep[3] = { 0.02f, 0.05f, 0.15f }, ultra[3] = { 0.08f, 0.28f, 0.68f };
+     static const float cyan[3] = { 0.32f, 0.72f, 1.0f }, gold[3] = { 1.0f, 0.82f, 0.26f };
+     static const float ground[3] = { 0.035f, 0.055f, 0.09f };
+     float t = k->time, voice = k->voice, box = k->box, flip = k->flip, pw = fe_clamp(k->power, 0, 1);
+-    float scale = fe_mix(1, 0.68f, box), reach = fe_mix(0.20f, 0.32f, box), sharp = box;
+-    float side = (float)(width < height ? width : height);
+-    float ux = ((float)px + 0.5f - 0.5f * (float)width) / (side * scale);
+-    float uy = (0.5f * (float)height - ((float)py + 0.5f)) / (side * scale);
++    float scale = fe_mix(1, 0.68f, box) * (1 - 0.5f * fe_clamp(2 * k->smaller, 0, 1)), reach = fe_mix(0.20f, 0.32f, box) * (1 - 0.9f * fe_clamp(k->shorter, 0, 1)), sharp = box;
++    float side = (float)(width < height ? width : height), soft = fe_clamp(92 / side, 0.10f, 0.32f);          // the sides of a bar: as sharp as pixels allow
++    float ux = (atx - 0.5f * (float)width) / (side * scale);
++    float uy = (0.5f * (float)height - aty) / (side * scale);
+     float r = sqrtf(ux * ux + uy * uy);
+     float lv = fe_clamp(k->level, 0, 1), drive = fe_max(lv, k->bass), dc = drive / (0.6f + drive);
+     float col[3], fbar[3], top[3];
+@@ -69,17 +70,17 @@
+     float rays = (0.5f + 0.5f * sinf(sang * 6 + t * 0.3f)) * expf(-r * r * 12) * (0.06f + 0.10f * breath + 0.20f * voice);
+     float bloom = expf(-r * r * 5) * k->peak * k->peak * 0.6f;
+ 
+-    // the ring of bars; each value of the spectrum has its own angle
+-    float a0 = atan2f(uy, ux), aa = fe_fract(a0 / tau + 0.75f), mag = fe_spectrum(k->spectrum, aa * aa, box);
++    // the ring of bars: each is as loud as its middle
++    float a0 = atan2f(uy, ux), aa = fe_fract((floorf(a0 / tau * 96) + 0.5f) / 96 + 0.75f), mag = fe_spectrum(k->spectrum, aa * aa, box);
+     mag *= mag;
+     float off = fabsf(fe_fract(a0 / tau * 96) - 0.5f) * 2, length = reach * (1 + 0.55f * pw);
+     float inner = rad - mag * length, outer = rad + mag * length;
+     float along = fe_clamp(fabsf(r - rad) / fe_max(mag * length, 1e-4f), 0, 1);
+     float taper = fe_mix(1, powf(1 - along, 0.9f), sharp);
+-    float mask = fe_smooth(0.60f * taper + 0.002f * sharp, 0.28f * taper, off);
++    float mask = fe_smooth((0.44f + soft / 2) * taper + 0.002f * sharp, (0.44f - soft / 2) * taper, off);
+     float in = fe_step(inner, r) * fe_step(r, rad), over = fe_step(rad, r) * fe_step(r, outer);
+     float bar = fe_mix(in, over, flip) * mask, gate = 0.18f + 1.05f * voice + 0.9f * pw;
+-    float dtip = (r - fe_mix(inner, outer, flip)) * 42, tip = expf(-dtip * dtip) * mask * mag * gate;
++    float dtip = (r - fe_mix(inner, outer, flip)) * 84, tip = expf(-dtip * dtip) * mask * mag * gate;
+     float halo = fe_smooth(1, 0, off) * over * (1 - along) * mag * gate * 0.35f * sharp;
+ 
+     float shade = 0.55f + 0.45f * fe_smooth(rad, 0.05f, r), disc = 1 - fe_smooth(rad - 0.02f, rad + 0.08f, r);
+@@ -130,6 +131,11 @@
+     }
+ }
+ 
++static void flow_exact(const struct flow_look *k, int width, int height, int px, int py, float out[3])
++{
++    flow_exact_at(k, width, height, (float)px + 0.5f, (float)py + 0.5f, out);
++}
++
+ static uint32_t flow_exact_colour(const struct flow_look *k, int width, int height, int px, int py)
+ {
+     float c[3];

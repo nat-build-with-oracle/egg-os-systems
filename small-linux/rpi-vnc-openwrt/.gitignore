@@ -1,0 +1,4 @@
+# Everything that is downloaded or built
+.work/
+.envrc
+__pycache__/

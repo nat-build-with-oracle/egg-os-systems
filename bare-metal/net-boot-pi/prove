@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""Everything that the README claims, with the card of ./build in emulated Raspberry Pis 3 A+. In the emulator only: nothing here says what a real board does.
+
+  ./prove                 all parts, several Pis at once (JOBS=7). About ten minutes, and "upgrade-wait" a quarter of an hour
+  ./prove straight hang   these parts
+  ./prove lost            all parts that begin with "lost-"
+
+What each Pi said, and pictures of its monitor: .work/prove/"""
+import fcntl, hashlib, importlib.machinery, importlib.util, os, pathlib, random, re, resource, shutil, subprocess, sys, time
+
+LAB = pathlib.Path(__file__).resolve().parent; WORK = pathlib.Path(os.environ.get("NET_BOOT_WORK", LAB / ".work")).resolve(); OUT = WORK / "prove"
+sys.dont_write_bytecode = True
+BROKER = "eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4"      # plays the broker on the computer, for the part "mqtt"
+CLAW = LAB.parent / "claw-pi/.work/flow/out/flow-net-small.img"                # just claw-pi build net small. Without it the part "keep-claw" is left out
+UPGRADE = all((WORK / f).is_file() for f in ("out/card-upgrade.img", "in/new-loader.img", "in/old-loader.img"))
+# What the others here have compiled: their folders, and what was /work for them. The part "names" looks through those that are there
+MADE = {"net-boot-pi": ("net-boot-pi/.work/loader", "net-boot-pi/.work"), **{f"Flow OS, {f}": (f"flow-os-pi/.work/{f}", "flow-os-pi/.work") for f in ("kernel/3", "kernel/4", "net", "net-small")},
+        **{f"claw-pi, {f}": (f"claw-pi/.work/flow/{f}", "claw-pi/.work/flow") for f in ("kernel/3", "kernel/4", "net", "net-small")}, **{f"hatcher-os, {f}": (f"hatcher-os/.work/make/{f}", "hatcher-os/.work") for f in ("hatcher-os", "chick")}}
+PARTS = ["names", "upgrade", "upgrade-hub", "upgrade-home", "upgrade-look", "upgrade-cut", "upgrade-cut-2", "upgrade-cut-3", "upgrade-wait", "upgrade-try", "upgrade-no", "twice", "link-late", "link-wakes", "link-silent", "keep-trial", "keep-big", "keep-hang", "keep-lost", "keep-claw", "keep-linux", "keep-cut", "keep-order", "keep-reset", "keep-broken", "keep-old", "keep-first", "mqtt", "quiet", "lost-long", "linux", "wifi-out", "lost-cable", "wifi-wrong", "wifi", "straight", "pulled", "hang", "address", "server", "stall", "sizes", "adapter", "hub", "refused", "button", "lost-wifi", "lost-gap", "card"]     # the long ones first
+
+
+def key(which):
+    r = subprocess.run([LAB / "build", "key"], env={**os.environ, "NET_BOOT_KEYS": str(OUT / which)}, capture_output=True, text=True); return r.stdout.split("key = ")[1].strip()
+
+
+def pack(keys, *what):
+    r = subprocess.run([LAB / "build", "pack", *what], env={**os.environ, "NET_BOOT_KEYS": str(OUT / keys)}, capture_output=True, text=True)
+    if r.returncode: sys.exit(f"pack {what}: {r.stdout}{r.stderr}")
+
+
+def one(part, mine, word):
+    os.environ["NET_BOOT_KEYS"] = str(OUT / "key-1"); os.environ["NET_BOOT_NAME"] = f"net-boot-prove-{part}-{hashlib.sha256(bytes(WORK)).hexdigest()[:6]}"        # a proof from another folder may run on this computer at the same time
+    l = importlib.machinery.SourceFileLoader("run", str(LAB / "run")); pi = importlib.util.module_from_spec(importlib.util.spec_from_loader("run", l)); l.exec_module(pi)
+    bad = 0; mark = 0; shots = 0; resource.setrlimit(resource.RLIMIT_DATA, (2 << 30, 2 << 30))         # a part that wants more memory than this fails by itself, and the computer stays
+
+    def tell(good, what):
+        nonlocal bad; bad += not good; print("ok  " if good else "BAD ", f"{part}: {what}", flush=True)
+
+    def here(): nonlocal mark; mark = len(pi.serial())
+    def said(words, seconds=30):                        # since here(). Returns how long it took
+        begin = time.time()
+        while time.time() - begin < seconds:
+            if words in pi.serial()[mark:]: return time.time() - begin or .01
+            time.sleep(.03)
+        return 0
+
+    def put(*what):                                     # a USB hub in the socket, in one moment with all that hangs on it. disk: a USB storage device, /pi/disk.img
+        pi.qmp("stop"); hub = {"hub": dict(driver="usb-hub", port="1"), "keyboard": dict(driver="usb-kbd", port="1.1"), "mouse": dict(driver="usb-mouse", port="1.2"), "adapter": dict(driver="usb-net", port="1.3", netdev="lan", mac="00:00:5e:00:53:0a"), "disk": dict(driver="usb-storage", port="1.4", drive="disk-file")}
+        if "disk" in what: pi.qmp("blockdev-add", **{"driver": "raw", "node-name": "disk-file", "file": {"driver": "file", "filename": "disk.img"}})
+        for w_ in what: pi.qmp("device_add", id=w_, bus="usb-bus.0", **hub[w_])
+        pi.qmp("cont")
+    def disk(*lines):                                   # the storage device as the worst twin of the card: the same bytes, MBR and files. Only its boot.txt says other things. Returns what tells whether anybody wrote on it
+        shutil.copyfile(pi.RUN / "card.img", pi.RUN / "disk.img"); t = (pi.RUN / "boot.txt").read_bytes().decode()
+        for l in lines: t = re.sub(rf"(?m)^{l.split('=')[0].strip()} *=[^\r\n]*", l, t)
+        (pi.RUN / "other.txt").write_bytes(t.encode()); pi.inside("mcopy", "-o", "-i", "/pi/disk.img@@4M", "/pi/other.txt", "::boot.txt"); f_ = pi.RUN / "disk.img"
+        return lambda: hashlib.sha256(f_.read_bytes()).hexdigest()
+
+    def shot():
+        nonlocal shots; shots += 1; name = f"{part}-{shots}.png"; shutil.copy(pi.picture(), OUT / name); return name
+
+    def chick(size="1280x720", w=word, seconds=30):     # the monitor, pixel by pixel, is what src/egg.c of the template draws on this computer
+        want = (OUT / f"want-{size}-{w}.ppm").read_bytes(); end = time.time() + seconds
+        while time.time() < end:
+            if pi.picture("look.ppm").read_bytes() == want: return True
+            time.sleep(.3)
+        return False
+
+    def expect(words, what, seconds=30): t = said(words, seconds); time.sleep(.3); tell(t, f"{what}: \"{words}\" after {t:.1f} s ({shot()})"); return t
+    def start(*lines, size="1280x720", plug=True, server=True, keep=False):
+        pi.rm(); pi.new("server = 10.0.5.2", "system = p-egg", f"key = {mine}", *lines, keep=keep)
+        if server: pi.server()
+        pi.power(True, size)
+        if plug: pi.plug()
+
+    # A start of the Pi opens connection 0 from its port 60000, 1 from 60001, and so on, one for each request. As on the real board, a lost one opens, and then no data of the Pi arrives:
+    # a request has 84 or 86 bytes. What opens, confirms or ends a connection has 40 or 44 and gets through; whether it does on the board is not known, so "lost-gap" loses that, too
+    def lose(*connections):                             # none named: all of them. tools/wire.py notes what the Pi sends, before tc throws any of it away
+        pi.inside("sh", "-c", "exec python3 -IB /lab/tools/wire.py > /pi/wire.log", user="0", detach=True); pi.inside("tc", "qdisc", "add", "dev", "tap0", "clsact", user="0")
+        for port in [f"{60000 + c} 0xffff" for c in connections] or ["0 0"]:
+            drop(f"ingress match u16 0x40 0xffc0 at 2 match ip sport {port}"); drop(f"egress match u16 40 0xffff at 2 match ip dport {port}")             # and the server's questions about a RST that does not fit
+    def drop(which): way, _, what = which.partition(" "); pi.inside(*f"tc filter add dev tap0 {way} protocol ip u32 match ip protocol 6 0xff {what} action drop".split(), user="0")
+
+    def wire():                                         # for each connection [(when, "SYN" | "FIN" | "RST" | bytes of data), ...]
+        sent = {}
+        for when, port, what in map(str.split, (pi.RUN / "wire.log").read_text().splitlines()): sent.setdefault(int(port), []).append((float(when), int(what) if what.isdigit() else what))
+        return [sent[port] for port in sorted(sent)]
+
+    def requests(connection): return [when for when, what in connection if isinstance(what, int) and what]
+    def given_up(connection): what = [w for _, w in connection]; return "RST" in what and not requests(connection[what.index("RST"):])        # with a RST, and nothing goes out after it
+    def clock(*words): return [float(line[1:line.index("]")]) for line in pi.serial().splitlines() if line[:1] == "[" and any(w in line for w in words)]             # the loader's own
+    def got(piece): return (pi.RUN / "server.log").read_text().count(f"GET /p-egg/{piece} ")
+
+    def yellow():                                       # a note that is no fault, on the monitor and not only at the serial port
+        head, size, _, rows = pi.picture("look.ppm").read_bytes().split(b"\n", 3); w, h = map(int, size.split()); below = rows[w * h * 3 * 3 // 4:]
+        return any(below[i:i + 3] == b"\xff\xc9\x3c" for i in range(0, len(below), 3))
+
+    def patient(least, most):                           # how long the third request waited
+        log = [(float(x[1:x.index("]")]), x) for x in pi.serial()[mark:].splitlines() if x[:1] == "["]; since, end = ([t for t, x in log if w in x][-1] for w in ("(3 of 3)", "has stopped sending"))
+        tell(least <= end - since <= most, f"the third request waits {end - since:.1f} s for its answer")
+
+    def arrives(): said("START: p-egg", 90); return chick()              # not at once: each look at the monitor stops the Pi's clock for a moment
+    def lost(what, *connections, lines=(), way=pi.plug):
+        start(*lines, plug=False); lose(*connections); way(); came = arrives(); sent = wire(); first = connections[0]
+        out = clock("SERVER: 10.0.5.2:6480", "has p-egg", "NO ANSWER"); by_clock, by_wire = ([t[c + 1] - t[c] for c in connections] for t in (out, [requests(c)[0] for c in sent]))
+        tell(came and 3 <= min(by_clock + by_wire) and max(by_clock + by_wire) <= 7, f"{what} is lost: the next one goes out {', '.join(f'{s:.1f}' for s in by_clock)} s later, the system starts {clock('START')[0] - out[first]:.1f} s after the "
+             f"first one, by the loader's clock (on the wire {', '.join(f'{s:.1f}' for s in by_wire)} s); the chick ({shot()})")
+        tell(all(given_up(sent[c]) for c in connections) and got("plan") == got("kernel") == 1, f"{what}: sent {', '.join(str(len(requests(sent[c]))) for c in connections)} times, then the connection "
+             f"ends with a RST and sends nothing more. The server got {got('plan')} request for the plan and {got('kernel')} for the kernel")
+
+    def keeps():                                        # TCP connections of the loader and free KB of its heap, read out of the memory of the Pi from outside; and what the server holds
+        shutil.copy(WORK / "loader/kernel8.elf", pi.RUN); names = {n: int(at, 16) for at, _, n in re.findall(r"(?m)^(\w+) (\w) (\w+)$", pi.inside("/opt/arm/bin/aarch64-none-elf-nm", "/pi/kernel8.elf").stdout)}
+        def words(at, n, size="g"): return [int(w, 16) for w in re.findall(r"0x\w+", pi.qmp("human-monitor-command", **{"command-line": f"xp /{n}{size}x {at:#x}"}))]
+        name, end, limit, _, listed = words(words(names["_ZN13CMemorySystem7s_pThisE"], 1)[0] + 24, 5)              # CMemorySystem::m_HeapLow
+        if words(name, 1)[0] != int.from_bytes(b"heaplow\0", "little"): raise ValueError("the heap is somewhere else now")
+        return words(names["_ZN14CTCPConnection14s_nConnectionsE"], 1, "w")[0], limit - end + listed >> 10, pi.inside("ss", "-Htn", "state", "established", "sport = :6480").stdout.count("\n")
+
+    # ---- for the parts that begin with "keep": a server of its own for this Pi, and what stands on the card
+    def serves(which):                                  # OUT/which is the system p-keep from now on. None: there is no server
+        pi.stop_server(); shutil.rmtree(pi.RUN / "serve", ignore_errors=True)
+        if not which: return
+        shutil.copytree(OUT / which, pi.RUN / "serve/p-keep"); pi.inside("sh", "-c", "exec python3 -IB /lab/tools/server.py /pi/serve --listen 10.0.5.2 >> /pi/server.log 2>&1", detach=True)
+    def fresh(which, *lines): pi.rm(); pi.new("server = 10.0.5.2", "system = p-keep", f"key = {mine}", *lines, keep=True); serves(which)
+    def gets(): return (pi.RUN / "server.log").read_text().count("GET /p-keep/kernel ") if (pi.RUN / "server.log").exists() else 0
+    def press(down): pi.qmp("qom-set", path="/machine/peripheral/hat", property="button", value=down)
+    def again(plug=True, held=False):                   # the power off and on. held: with the button down from the first moment on
+        nonlocal mark
+        if pi.powered(): pi.power(False)
+        pi.power(True, "1280x720", *pi.HAT, *(["-S"] if held else []))
+        mark = 0                                        # the log begins anew with the power
+        if held: press(True); pi.qmp("cont")
+        if plug: pi.plug()
+    def files(): return hashlib.sha256((pi.RUN / "card.img").open("rb").read(64 << 20)).hexdigest()           # the MBR and all of the FAT: boot.txt, kernel8.img, the firmware
+    def slots(): return [int.from_bytes(h[16:20], "little") if h[:8] == b"NETSLOT\0" else 0 for h in (at(68), at(200))]
+    def at(mb, n=512):
+        with (pi.RUN / "card.img").open("rb") as f: f.seek(mb << 20); return f.read(n)
+    def damage(where):
+        with (pi.RUN / "card.img").open("r+b") as f: f.seek(where); b = f.read(1); f.seek(where); f.write(bytes([b[0] ^ 1]))
+    def log(): return pi.serial()[mark:]
+    word_a, word_b = word + "-A", word + "-B"
+
+    def until(f, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if f(): return True
+            time.sleep(.1)
+        return False
+
+    try:
+        if part == "keep-first":
+            fresh("keep-a"); same = files(); pi.power(True); pi.plug(); expect("number 1 is on it and was read back", "the first start gets the system from the server and keeps it"); expect("FROM THE SERVER", "the monitor says where it is from")
+            tell(chick(w=word_a), f"the chick with {word_a} ({shot()})"); serves(None)
+            again(plug=False); t = expect("FROM THE CARD, checksum " + hashlib.sha256((OUT / "keep-a/kernel").read_bytes()).hexdigest()[:8] + ", version one", "no server, no adapter, no cable: the same system from the card, with its checksum and version")
+            tell(chick(w=word_a), f"the chick with {word_a}, every pixel ({shot()})"); time.sleep(20); tell(chick(w=word_a, seconds=2) and log().count("net-boot-pi v") == 1, "20 s later it is still there")
+            serves("keep-b"); before = gets(); again(); tell(said("FROM THE CARD") and chick(w=word_a) and gets() == before, "the server has a newer one: a restart takes the same one from the card, and asks nobody"); pi.power(False)
+            tell(files() == same, "the MBR and the files on the card are the same, byte by byte"); pi.settings("keep = no"); again(); tell(said("FROM THE SERVER") and chick(w=word_b) and slots() == [1, 0], "keep = no in boot.txt: from the server, and nothing is written")
+            pi.power(False); pi.settings("keep = yes", "system = p-other"); again(); expect("has no system called", "another system in boot.txt: the kept one does not start")
+            pi.power(False); pi.settings("system = p-keep", f"key = {'0' * 63}1"); again(); expect("wrong signature", "another key in boot.txt: neither the kept one nor that of the server starts")
+            pi.power(False); image = pi.IMAGE.read_bytes(); f = (pi.RUN / "card.img").open("r+b"); f.write(image); f.close(); pi.settings("server = 10.0.5.2", "system = p-keep", f"key = {mine}"); again(plug=False)
+            expect("keeps no system yet", "the card written anew with the image: it has forgotten")
+        elif part == "keep-reset":
+            fresh("keep-a"); same = files(); pi.power(True); pi.plug(); tell(chick(w=word_a), f"kept: {word_a}"); serves("keep-b"); pi.power(False)
+            pi.power(True, "1280x720", "-name", "no-hat"); mark = 0; expect("is always low, so it does not count", "a pin that is always low"); tell(said("FROM THE CARD") and chick(w=word_a), f"it is no factory reset: {word_a} from the card")
+            again(held=True); expect("BUTTON. Hold it", "the button of the HAT is down at the start"); time.sleep(1); press(False); tell(said("FROM THE CARD") and chick(w=word_a), f"let go after a second: {word_a} from the card")
+            again(held=True); expect("LET GO NOW", "held for 3 s"); press(False); expect("FACTORY RESET. It gets", "and let go: factory reset"); tell(said("FROM THE SERVER") and chick(w=word_b), f"then {word_b} from the server ({shot()})")
+            serves(None); again(plug=False); tell(said("FROM THE CARD") and chick(w=word_b), f"the next start, without a server: {word_b} from the card")
+            again(held=True); said("LET GO NOW"); press(False); expect("NO SERVER", "factory reset without a server: it waits for one"); tell("FROM THE CARD" not in log(), "and the old one does not come back")
+            again(); expect("keeps no system yet", "also not after the power was off"); serves("keep-a"); tell(chick(w=word_a, seconds=40), "the server is there again: its system comes by itself"); pi.power(False); tell(files() == same, "the MBR and the files on the card are the same, byte by byte")
+        elif part == "keep-order":                      # the door of the loader, while it waits for a server
+            fresh("keep-a"); pi.power(True); pi.plug(); tell(chick(w=word_a), "a system is kept"); serves(None); pi.power(False); pi.settings("system = p-other"); again(); said("NO SERVER"); shutil.copy(OUT / "key-2/key.pem", pi.RUN / "other.pem")
+            r = pi.remote("status"); tell("state    loader" in r.stdout and "orders   signed" in r.stdout, f"the loader answers: {' | '.join(r.stdout.split(chr(10)))}")
+            def raw(code): return pi.inside("python3", "-IBc", "import sys, importlib.util as u; s = u.spec_from_file_location('r', '/lab/tools/remote.py'); r = u.module_from_spec(s); s.loader.exec_module(r); ip = sys.argv[1]; at = (ip, 6481); key = '/keys/key.pem'\n"
+                                            + code, pi.address(), check=False).stdout.strip()
+            tell("wrong" in pi.remote("factory-reset", key="/pi/other.pem").stdout, "signed with another key: refused")
+            tell(raw("print(r.ask(at, r.order('factory-reset', ip, r.status(at)['number'])))") == "refused: it is not signed", "not signed: refused")
+            tell(raw("print(r.ask(at, r.signed(key, r.order('factory-reset', ip, '00' * 16))))").startswith("refused: its number"), "a number that is not from this Pi: refused")
+            tell(raw("m = r.signed(key, r.order('reboot', ip, r.status(at)['number'])); print(r.ask(at, m.replace(b'do reboot', b'do factory-reset')))") == "refused: the signature is wrong", "a signed reboot made into a factory reset: refused")
+            tell(raw("print(r.ask(at, r.signed(key, r.order('factory-reset', '10.0.5.77', r.status(at)['number']))))") == "refused: it is for another address", "an order for another address: refused")
+            tell(raw("m = r.signed(key, r.order('reboot', ip, r.status(at)['number'])); [r.status(at) for _ in range(8)]; print(r.ask(at, m))").startswith("refused: its number"), "a signed order whose number eight others have pushed out: refused")
+            tell(raw("import time; m = r.signed(key, r.order('reboot', ip, r.status(at)['number'])); time.sleep(31); print(r.ask(at, m))").startswith("refused: its number"), "a signed order 31 s later: refused")
+            tell(raw("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(at); s.settimeout(.5); n = 0\nfor m in (b'', b'x', b'x' * 1400, b'net-boot-pi order 1\\ndo dance\\n', bytes(range(256))): s.send(m)\ntry:\n  while s.recv(999).startswith(b'net-boot-pi answer 1\\nrefused'): n += 1\nexcept OSError: print(n)") in "45",
+                 "nonsense: refused, and the loader goes on"); tell(log().count("net-boot-pi v") == 1 and slots() == [1, 0] and at(64)[16:20] == at(65)[16:20] == bytes(4), "after all of that it has not started again, and nothing is forgotten")
+            m = raw("m = r.signed(key, r.order('reboot', ip, r.status(at)['number'])); print(m.hex(), r.ask(at, m))").split(); tell(m[1:] == ["restarting"], "the right key: restarting"); expect("net-boot-pi v", "and it does", 10); said("NO SERVER")
+            time.sleep(1); here(); tell(raw(f"r.status(at); print(r.ask(at, bytes.fromhex('{m[0]}')))").startswith("refused: its number") and not said("net-boot-pi v", 4), "the same packet once more, after the restart: refused")
+            r = pi.remote("factory-reset"); tell(r.stdout.strip() == "resetting", "factory-reset: resetting"); expect("net-boot-pi v", "it starts again", 10); pi.power(False); pi.settings("system = p-keep"); again(); expect("keeps no system yet", "and the kept system is forgotten, also after the power was off")
+            serves("keep-b"); tell(chick(w=word_b, seconds=40), f"then {word_b} from the server"); pi.power(False); pi.settings("key =", "system = p-other"); again(); said("has no system called"); r = pi.remote("status"); tell("orders   none" in r.stdout, "without a key in boot.txt it only answers questions")
+            tell(raw("print(r.ask(at, r.signed(key, r.order('reboot', ip, r.status(at)['number']))))").startswith("refused: there is no key"), "and takes no order")
+        elif part == "keep-cut":
+            fresh("keep-a", "keep = yes"); pi.power(True); pi.plug(); tell(chick(w=word_a), f"kept: {word_a}"); same = files(); random.seed(part)
+            for n, percent in enumerate((0, 20, 45, 58, 70, 97), 1):
+                pi.power(False); pi.settings("system = p-big"); pi.server(); again(); until = time.time() + 120
+                while not (came := [int(x) for x in re.findall(r"keeps it, (\d+)%", pi.serial())][-1:]) or came[0] < percent:
+                    if time.time() > until: break
+                    time.sleep(.03)
+                time.sleep(random.random() / 5); came = [int(x) for x in re.findall(r"keeps it, (\d+)%", pi.serial())][-1:]; picture = shot() if n == 3 else ""; pi.power(False)
+                was = slots(); pi.settings("system = p-keep"); pi.stop_server(); again(plug=False); tell(came and came[0] >= percent and was == [1, 0] and said("FROM THE CARD") and chick(w=word_a), f"the power goes off while 40 MB are written, at {came} %, " + ("while it is written" if came and came[0] < 60 else "while it is read back") + f" {picture}: "
+                    f"slots {was}, and {word_a} starts from the card")
+            pi.power(False); tell(files() != "" and at(4) == (WORK / "out/net-boot-pi.img").open("rb").read((4 << 20) + 512)[-512:], "the file system is still the one of the image"); pi.settings("system = p-big"); pi.server(); again(); expect("number 2 is on it and was read back", "without a cut all of it is kept", 120)
+        elif part == "keep-broken":
+            fresh("keep-a"); pi.power(True); pi.plug(); tell(chick(w=word_a), f"kept: {word_a}"); pi.power(False); damage((72 << 20) + 5000); again(plug=False); expect("it is damaged (SHA-256)", "one wrong bit in the kept system: it does not start"); expect("NO ADAPTER", "it wants the server")
+            serves("keep-b"); pi.plug(); tell(chick(w=word_b), f"then {word_b} from the server"); again(plug=False); tell(said("FROM THE CARD") and chick(w=word_b), "and from the card at the next start")
+            pi.power(False); s = slots(); damage((68 if s[0] > s[1] else 200) * (1 << 20) + 60); again(plug=False); expect("keeps no system yet", "one wrong bit in its plan: it does not count")
+        elif part == "keep-hang":
+            fresh("keep-hang"); pi.power(True); pi.plug(); expect("FROM THE SERVER", "a system that hangs, from the server")
+            for n in (1, 2): here(); expect(f"started and has ended or hung ({n} times). Next try", f"the loader is back, {n}", 60); expect("FROM THE CARD", "it tries the kept one again", 30)
+            here(); expect("(3 times). It asks the server", "three times in a row", 60); serves("keep-b"); tell(said("FROM THE SERVER", 40) and chick(w=word_b), f"the server has a better one by now: {word_b} ({shot()})")
+            fresh("keep-hang"); pi.power(True); pi.plug(); [said(f"({n} times)", 60) for n in (1, 2, 3)]; serves(None); here(); expect("FROM THE CARD", "no server either: after three rounds the kept one gets another try", 150)
+        elif part == "keep-claw":                       # a system that runs, claw-pi, takes the orders
+            fresh("claw"); same = files(); pi.power(True); pi.plug(); expect("door: the loader has started this system from the server", "claw-pi from the server", 60); said("door: listens", 40); time.sleep(4); r = pi.remote("status")
+            tell(all(x in r.stdout for x in ("state    running", "system   p-keep", "from     server", "kept     yes", "orders   signed")), f"status: {' | '.join(r.stdout.split(chr(10)))}{r.stderr}")
+            serves(None); shutil.copy(OUT / "key-2/key.pem", pi.RUN / "other.pem"); here(); tell("wrong" in pi.remote("factory-reset", key="/pi/other.pem").stdout and "wrong" in pi.remote("reboot", key="/pi/other.pem").stdout and not said("net-boot-pi v", 4), "orders signed with another key: refused, and it goes on")
+            t = time.time(); r = pi.remote("reboot", "--wait", "90"); tell(r.stdout.startswith("restarting") and "from     card" in r.stdout and "FROM THE CARD" in log() and "BACK AGAIN" not in log(), f"reboot, without a server: the same system from the card, it answers again after {time.time() - t:.0f} s ({shot()}): {' | '.join(r.stdout.split(chr(10)))}{r.stderr}")
+            serves("keep-b"); here(); r = pi.remote("factory-reset"); tell(r.stdout.strip() == "resetting", f"factory-reset: {r.stdout.strip()}{r.stderr}"); tell(said("FROM THE SERVER", 60) and chick(w=word_b), f"the loader gets the newer one from the server: {word_b} ({shot()})")
+            serves(None); again(plug=False); tell(said("FROM THE CARD") and chick(w=word_b), "and that one is kept"); pi.power(False); tell(files() == same, "the MBR and the files on the card are the same, byte by byte")
+            fresh("claw"); pi.power(True); pi.plug(); said("door: listens", 60); time.sleep(4); serves(None); r = pi.remote("factory-reset"); pi.power(False); again(plug=False); tell(r.stdout.strip() == "resetting" and said("keeps no system yet"), "the power goes off the moment it has said \"resetting\": it is forgotten all the same")
+        elif part == "keep-old":                        # the card of version 1: no partition 2, another kernel8.img, and settings that nobody may lose
+            fresh("keep-a"); card = pi.RUN / "card.img"; (pi.RUN / "old").write_bytes(b"the old loader" * 1000); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/old", "::kernel8.img"); f = card.open("r+b"); f.seek(462); f.write(bytes(16)); f.seek(64 << 20); f.write(os.urandom(3 << 20)); f.close()
+            def upgrade(): r = pi.inside("env", "HOME=/tmp", "/lab/tools/upgrade-card.sh", "/pi/card.img", "/pi/new.img", check=False); return (r.stdout + r.stderr).strip()
+            shutil.copy(WORK / "out/kernel8.img", pi.RUN / "new.img"); before = pi.inside("mcopy", "-n", "-i", "/pi/card.img@@4M", "::boot.txt", "-").stdout; f = card.open("r+b"); f.seek(478 + 4); f.write(b"\x83"); f.close(); one = files(); a_ = upgrade(); tell("there are other partitions" in a_ and files() == one, f"tools/upgrade-card.sh, another partition on the card: {a_}")
+            f = card.open("r+b"); f.seek(478 + 4); f.write(b"\0"); f.close(); a_ = upgrade(); tell(a_.splitlines()[-1].startswith("ok: ") and pi.inside("mcopy", "-n", "-i", "/pi/card.img@@4M", "::boot.txt", "-").stdout == before, f"a card of version 1: {a_.splitlines()[-1]}")
+            tell(pi.inside("sh", "-c", "mcopy -n -i /pi/card.img@@4M ::kernel8.old - | cmp - /pi/old", check=False).returncode == 0, "the old loader is kernel8.old"); a_ = upgrade(); tell(a_.startswith("ok: "), "once more: nothing to do")
+            pi.power(True); pi.plug(); expect("number 1 is on it and was read back", "it starts, and keeps its system"); tell(chick(w=word_a), "the chick"); serves(None); again(plug=False); tell(said("FROM THE CARD") and chick(w=word_a), "and from the card")
+        elif part == "twice":                           # a new loader tried on a board before it goes onto the card: the loader there gets it over the network like any other system
+            pi.rm(); pi.new("server = 10.0.5.2", "system = p-keep", f"key = {mine}"); old = LAB / "test/old-loader.img"            # another loader for the card, if somebody has put one there
+            if old.exists():
+                shutil.copy(old, pi.RUN / "old.img"); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/old.img", "::kernel8.img")
+                b = pi.RUN / "boot.txt"; b.write_bytes(re.sub(rb"(?m)^keep *=.*\n", b"", b.read_bytes())); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/boot.txt", "::boot.txt")       # one from before 29 December 2026 takes this line for a mistake
+            serves("loader"); same = files(); again(); first = said("net-boot-pi v") and re.search(r"net-boot-pi (v\S+)", log())[1]
+            expect("START: p-keep", f"the loader on the card, {first}, starts the one from the server"); tell(until(lambda: log().count("net-boot-pi v") == 2, 30), f"the second loader is there: {re.findall(r'net-boot-pi (v[^ ]+)', log())}"); here()
+            expect("BACK AGAIN", "it reads boot.txt, and waits 10 s, because it finds the mark of the first one"); serves("keep-a")
+            tell(said("START: p-keep", 60) and chick(w=word_a), f"the second loader gets the next system from the server: {word_a} ({shot()})"); pi.power(False); tell(files() == same, "nothing was written to the card")
+            serves("keep-b"); again(); tell(said("START: p-keep", 60) and chick(w=word_b) and log().count("net-boot-pi v") == 1, "after the power switch the loader on the card is back, and works as before")
+        elif part.startswith("upgrade"):                # the loader as the system that changes the card: ./build card-upgrade. From the real old loader and its card on
+            NEW, OLD = (WORK / "in/new-loader.img").read_bytes(), (WORK / "in/old-loader.img").read_bytes(); NEWEST = "net-boot-pi " + re.search(rb"v\d\d\.\d+\.\d+-alpha\.\d+", NEW)[0].decode(); secret = "door = http://192.0.2.1:1/v1\ntoken = not-a-real-one\nmodel = m\n"; (OUT / f"{part}-claw.txt").write_text(secret)
+            def old_card():
+                pi.rm(); pi.new("server = 10.0.5.2", "system = p-keep", f"key = {mine}", keep=True); (pi.RUN / "old.img").write_bytes(OLD); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/old.img", "::kernel8.img")
+                b = pi.RUN / "boot.txt"; b.write_bytes(re.sub(rb"(?m)^keep *=.*\n", b"", b.read_bytes())); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/boot.txt", "::boot.txt")
+                with (pi.RUN / "card.img").open("r+b") as f: f.seek(462); f.write(bytes(16)); f.seek(64 << 20); f.write(random.randbytes(3 << 20))
+                if part == "upgrade-home":              # a second card, as ./build old-card makes it: no Wi-Fi in its boot.txt
+                    r = subprocess.run([LAB / "build", "old-card", "--to", "/work/prove/home.img", "server = 10.0.5.2", "system = p-keep", f"key = {mine}"], capture_output=True, text=True); tell(not r.returncode and not re.search(r"(?m)^keep", r.stdout) and not re.search(r"wifi_(name|password) = *\S", r.stdout), f"./build old-card: {' | '.join(l for l in r.stdout.splitlines() if not l.startswith('key'))}{r.stderr}")
+                    shutil.copyfile(OUT / "home.img", pi.RUN / "card.img"); os.truncate(pi.RUN / "card.img", 512 << 20)
+                shutil.copy(OUT / f"{part}-claw.txt", pi.RUN / "claw.txt"); serves({"upgrade-look": "look", "upgrade-try": "played"}.get(part, "upgrade"))
+            def order(*what, key="/keys/key.pem"): r = pi.inside("python3", "-IB", "/lab/tools/card.py", pi.address() or "10.0.5.15", *what, "--key", key, check=False); return (r.stdout + r.stderr).strip()
+            def read(name): r = subprocess.run(["docker", "exec", "-u", pi.ME, pi.NAME, "mcopy", "-n", "-i", "/pi/card.img@@4M", f"::{name}", "-"], capture_output=True); return r.stdout if not r.returncode else None
+            def lists(said): return dict(re.findall(r"(try|go)(?: with claw.txt)? list ([0-9a-f]{64})", said))
+            def alive(): "assertion failed" in log() and tell(False, "Circle has stopped with an assertion")
+            def begins(): alive(); again(); return said("orders: listens", 60)
+            def tried():                                # what the lead does: "try", and the firmware starts the new loader one time from the card. The flag is played by us (tools/power-on.sh)
+                t = order("try", *([lists(l_)["try"]] if "try" in lists(l_ := order("look")) else [])); pi.power(False); (pi.RUN / "tryboot").touch(); return ("DONE" in t.splitlines()[-1] or "does not confirm" in t.splitlines()[-1]) and begins() and "started-by the new loader" in order("status")
+            def everything(): return hashlib.sha256((pi.RUN / "card.img").read_bytes()).hexdigest()
+            def whole():                                # the FAT32, by a reader of its own: both tables the same, each chain ends and has one owner, and is as long as its file. Then the clusters that nobody owns
+                b = (pi.RUN / "card.img").open("rb").read(64 << 20)[4 << 20:]; u = lambda at, n: int.from_bytes(b[at:at + n], "little"); kept_, per, long_, root = u(14, 2), b[13], u(36, 4), u(44, 4)
+                one_, two = (b[(kept_ + k * long_) * 512:(kept_ + (k + 1) * long_) * 512] for k in (0, 1)); fat = [int.from_bytes(one_[k:k + 4], "little") & 0xfffffff for k in range(0, len(one_), 4)]; owner, wrong = {}, [] if one_ == two else ["the two tables differ"]
+                def chain(c, who):
+                    data = b""
+                    while c < 0xffffff8:
+                        if not 2 <= c < len(fat) or not fat[c] or c in owner: wrong.append(f"{who}: cluster {c}"); break
+                        owner[c] = who; at_ = (kept_ + 2 * long_ + (c - 2) * per) * 512; data += b[at_:at_ + per * 512]; c = fat[c]
+                    return data
+                def folder(c, who):
+                    d = chain(c, who)
+                    for l in (d[k:k + 32] for k in range(0, len(d), 32)):
+                        if not l[0]: break
+                        if l[0] in (0xe5, 0x2e) or l[11] & 8: continue
+                        first, size, name = int.from_bytes(l[20:22] + b"", "little") << 16 | int.from_bytes(l[26:28], "little"), int.from_bytes(l[28:32], "little"), who + l[:11].decode("latin1")
+                        if l[11] & 16: folder(first, name + "/")
+                        elif size and not size <= len(chain(first, name)) < size + per * 512: wrong.append(f"{name}: another length")
+                folder(root, "/"); lost = sum(1 for k, x in enumerate(fat) if k > 1 and x and k not in owner); return not wrong and len(owner) > 7000, f"{len(owner)} clusters with one owner each, {lost} without one" + "".join("; " + w for w in wrong)
+            old_card(); before, settings_before = everything(), read("boot.txt"); others = {n: read(n) for n in ("config.txt", "bootcode.bin", "start.elf", "fixup.dat", "COPYING.txt")}
+            tell(begins(), f"the old loader {re.search(r'net-boot-pi (v[^ ]+)', log())[1]} starts the card upgrade from the server ({shot()})")
+            if part == "upgrade":
+                s = order("status"); tell("state upgrade" in s and "started-by the old loader" in s, " | ".join(s.splitlines()))
+                l = order("look", "--claw", "/pi/claw.txt"); print("\n".join("     " + x for x in l.splitlines())); tell(set(lists(l)) == {"try", "go"} and everything() == before, "look: the writes and two lists. Nothing was written")
+                g = order("go", lists(l)["go"]); tell("has not started from this card" in g and "Nothing was written" in g and everything() == before, f"go before the new loader has ever started from the card: {g.splitlines()[-1]}")
+                n_ = log().count("net-boot-pi v"); t = order("try", lists(l)["try"]).splitlines()[-1]; time.sleep(17); tell(t.startswith("STOP") and "does not confirm" in t and log().count("net-boot-pi v") == n_ and "state upgrade" in order("status"), f"try, and a firmware that does not take the word, as in the emulator: {t}. 17 s later it still waits for orders")
+                tell(tried(), "try once more, and the new loader starts one time from the card (the flag played by us)"); l = order("look", "--claw", "/pi/claw.txt"); print("\n".join("     " + x for x in l.splitlines())); tell("go does not count" not in l and set(lists(l)) == {"go"}, "look again: go counts now")
+                begin = time.time(); r = subprocess.Popen(["docker", "exec", "-u", pi.ME, pi.NAME, "python3", "-IB", "/lab/tools/card.py", pi.address(), "go", lists(l)["go"], "--key", "/keys/key.pem"], text=True, stdout=subprocess.PIPE)
+                until(lambda: "card: 1 the" in log(), 30); time.sleep(.6); picture = shot(); busy = pi.remote("reboot").stdout; g = r.communicate()[0].strip(); print("\n".join("     " + x for x in g.splitlines()))
+                tell(g.splitlines()[-1].startswith("DONE"), f"go: done after {time.time() - begin:.0f} s, the monitor meanwhile: {picture}"); tell("works on the card" in busy or "DONE" in log(), f"a signed reboot meanwhile: {busy.strip()}")
+                tell(read("kernel8.img") == NEW and read("kernel8.old") == OLD and read("claw.txt") == secret.encode() and read("boot.txt") == settings_before and all(read(n) == b for n, b in others.items()), "read with another program: kernel8.img is the new loader, kernel8.old the old one, claw.txt is there, all other files are the same")
+                ok, words = whole(); tell(ok, f"the FAT32: {words}"); serves("keep-a"); here(); r = pi.remote("reboot"); tell("restarting" in r.stdout and said("net-boot-pi v", 15), "a signed reboot is taken now, and the board restarts")
+                again(); tell(said("is on it and was read back", 60) and chick(w=word_a) and NEWEST in log(), f"the card starts the new loader, which gets a system and keeps it: {word_a} ({shot()})")
+                serves(None); again(plug=False); tell(said("FROM THE CARD") and chick(w=word_a), "without a server, an adapter and a cable: the same system from the card"); tell(read("boot.txt") == settings_before, "boot.txt is the same")
+                if (OUT / "claw").is_dir():             # and a system with a door, as on the real board: claw-pi
+                    serves("claw"); again(held=True); said("LET GO NOW"); press(False); tell(said("FROM THE SERVER", 60) and said("door: listens", 60), "factory reset by the button: claw-pi from the server"); time.sleep(4); serves(None)
+                    here(); r = pi.remote("reboot", "--wait", "90"); tell("from     card" in r.stdout and "kept     yes" in r.stdout and "FROM THE CARD" in log(), f"reboot by packet, without a server: the same system from the card: {' | '.join(r.stdout.split(chr(10)))}")
+                    serves("claw"); before_ = gets(); here(); r = pi.remote("factory-reset", "--wait", "90"); tell("from     server" in r.stdout and "kept     yes" in r.stdout and gets() == before_ + 1, f"factory reset by packet: fetched anew and kept: {' | '.join(r.stdout.split(chr(10)))}")
+                    serves(None); again(plug=False); tell(said("FROM THE CARD"), "and that one starts from the card"); tell(read("kernel8.img") == NEW and read("claw.txt") == secret.encode() and read("boot.txt") == settings_before, "kernel8.img, claw.txt and boot.txt are the same")
+                else: print("     claw-pi is not built here: reboot and factory reset by packet are left out")
+            elif part == "upgrade-try":
+                l = order("look"); t = order("try", lists(l)["try"]); here(); done_ = time.time(); print("\n".join("     " + x for x in t.splitlines())); tell("DONE" in t.splitlines()[-1], "try: kernel8.new and tryboot.txt are written")
+                tell(read("kernel8.img") == OLD and read("kernel8.new") == NEW and read("tryboot.txt") == others["config.txt"].replace(b"kernel=kernel8.img", b"kernel=kernel8.new") and at(0)[462:478] == bytes(16) and read("config.txt") == others["config.txt"], "kernel8.img is the old loader, kernel8.new the new one, tryboot.txt is config.txt with one other word")
+                back_ = said("net-boot-pi v26.12.28", 25); alive(); tell(back_ and 8 < time.time() - done_ < 14, f"it restarts by itself {time.time() - done_:.0f} s after DONE, not by the watchdog. The emulator has no firmware, so this is the old loader"); pi.power(False); (pi.RUN / "tryboot").touch(); tell(begins() and NEWEST in log(), "the flag played by us: the new loader starts, one time")
+                s = order("status"); tell("started-by the new loader" in s, "and the status says so"); begins(); s = order("status"); tell("started-by the old loader" in s, "the power off and on: the old one is back, and the status says so")
+                same = everything(); l = order("look"); g = order("go", lists(l)["go"]); tell("go does not count" in l and "has not started from this card" in g and everything() == same, f"go in this start, by the old loader, with kernel8.new on the card: {g.splitlines()[-1]}")
+                tell("nothing to do" in l.split("card go")[0] and tried(), "try once more: nothing to write, and the new loader starts again")
+                l = order("look", "--claw", "/pi/claw.txt"); print("\n".join("     " + x for x in l.splitlines())); g = order("go", lists(l)["go"]); tell(g.splitlines()[-1].startswith("DONE"), f"go: {g.splitlines()[-1]}")
+                tell(read("kernel8.img") == NEW and read("kernel8.old") == OLD and read("kernel8.new") is None and read("tryboot.txt") is None and read("claw.txt") == secret.encode(), "kernel8.new has become kernel8.img, tryboot.txt is gone"); ok, words = whole(); tell(ok, f"the FAT32: {words}")
+                serves("keep-a"); again(); tell(said("is on it and was read back", 60) and chick(w=word_a), f"it starts from the card and keeps a system ({shot()})")
+            elif part == "upgrade-no":                  # whoever has no right, or asks for something else
+                shutil.copy(OUT / "key-2/key.pem", pi.RUN / "other.pem"); r = order("look", key="/pi/other.pem"); tell("signature is wrong" in r, f"another key: {r}")
+                r = order("go", "0" * 64); tell("another one than that of the order" in r and "Nothing was written" in r, f"go for another list: {r}"); l = order("look"); r = order("go", lists(l)["try"]); tell("another one" in r, "go with the list of try: refused"); r = order("try", lists(l)["go"]); tell("another one" in r, "try with the list of go: refused")
+                raw = "import sys, runpy, socket; r = runpy.run_path('/lab/tools/remote.py', run_name='x'); ip = sys.argv[1]; at = (ip, 6481); n = r['status'](at)['number']; m = f'net-boot-pi upgrade 1\\ndo look\\nto {ip}\\nnumber {n}\\n'.encode()\n"
+                def ask(code): return pi.inside("python3", "-IBc", raw + code, pi.address(), check=False).stdout.strip()
+                r = ask("print(r['ask'](at, m))"); tell("not signed" in r, f"not signed: {r}"); r = ask("s = r['signed']('/keys/key.pem', m); print(r['ask'](at, s)); import time; time.sleep(5); print(r['ask'](at, s))"); tell(r.startswith("begun") and "number is old" in r, f"the same packet twice: {r.splitlines()}")
+                r = ask("s = r['signed']('/keys/key.pem', m); print(r['ask'](at, s.replace(b'do look', b'do go ' + b'0' * 64)))"); tell("signature is wrong" in r, "a signed look made into a go: refused"); time.sleep(6); r = pi.remote("factory-reset").stdout; tell("only knows" in r, f"factory-reset: {r.strip()}")
+                press(True); time.sleep(5); press(False); tell(log().count("net-boot-pi v") == 2, "the button does nothing"); tell(everything() == before, "after all of that nothing was written to the card")
+                pi.unplug(); time.sleep(3); pi.plug(); time.sleep(6); l = order("look"); tell("go" in lists(l), "the adapter out and in again: it takes orders as before"); tell(tried(), "try, and a start by the new loader"); l = order("look"); g = order("go", lists(l)["go"]); tell("DONE" in g, "go"); l = order("look"); tell("all of it is there" in l, f"look once more: {l.splitlines()[-1]}"); g = order("go", "0" * 64); tell("Nothing was written" in g, f"go once more: {g}")
+                same = everything(); time.sleep(6); tell(everything() == same, "and nothing more was written")
+                same = files(); here(); pi.remote("reboot"); tell(said("is on it and was read back", 60) and files() == same, "after a reboot the new loader keeps the system in its place: the MBR and the first partition are the same")
+            elif part == "upgrade-home":
+                serves("keep-b"); had = gets()                   # the card upgrade itself came from there, too
+                for n in (1, 2): again(); tell(chick(w=word_b) and "v26.12.28-alpha.1835" in log() and gets() == had + n, f"start {n}: over the cable the old loader on it starts what the server has: {word_b} ({shot()})")
+                serves("keep-a"); plans = lambda: (pi.RUN / "server.log").read_text().count("GET /p-keep/plan "); p_ = plans(); again(); time.sleep(15); tell(plans() > p_ and gets() == had + 2, f"a plan with a version: the old loader refuses it, as every one before 29 December ({shot()})"); pi.power(False); tell(everything() == before, "nothing was written to it")
+                serves("upgrade"); begins(); l = order("look"); tell(set(lists(l)) == {"try", "go"} and tried(), "the card upgrade takes it like the first one: look, try, and the new loader starts"); l = order("look"); g = order("go", lists(l)["go"]); ok, words = whole(); tell("DONE" in g and ok and read("boot.txt") == settings_before, f"go: {words}"); serves("keep-a"); again(); tell(said("is on it and was read back", 60) and chick(w=word_a), "and then it keeps a system")
+            elif part == "upgrade-hub":                 # the hub of the real board: storage device, mouse, adapter. The storage device is a twin of the card as it was before
+                pi.power(False); other = disk("system = p-none"); same = other(); pi.plug = lambda: put("hub", "disk", "mouse", "adapter")
+                tell(begins(), "through the hub the old loader starts the card upgrade from the server"); l = order("look"); tell(set(lists(l)) == {"try", "go"} and everything() == before and other() == same, "look: two lists, and nothing written on either")
+                tell(tried() and read("kernel8.new") == NEW and other() == same, "try: the card in the slot has the new files, the storage device is the same, byte by byte. And the new loader starts from the card, through the hub")
+                l = order("look", "--claw", "/pi/claw.txt"); g = order("go", lists(l)["go"]); ok, words = whole(); tell("DONE" in g and read("kernel8.img") == NEW and read("kernel8.old") == OLD and read("boot.txt") == settings_before and ok, f"go: the card in the slot has it all: {words}"); tell(other() == same, "the storage device is the same, byte by byte")
+                serves("keep-a"); again(); tell(said("is on it and was read back", 60) and chick(w=word_a), f"the new loader from the card, through the hub: gets a system and keeps it ({shot()})"); serves(None); again(); tell(said("FROM THE CARD") and chick(w=word_a), "without a server, the same system from the card"); pi.power(False); tell(other() == same, "and the storage device is still the same")
+            elif part == "upgrade-look":                # the build that cannot write: ./build card-upgrade --look-only
+                l = order("look"); print("\n".join("     " + x for x in l.splitlines())); tell(set(lists(l)) == {"try", "go"}, f"look: {len(re.findall('card write|^write', l, re.M))} writes and two lists")
+                for what_ in ("try", "go"): g = order(what_, lists(l)[what_]); tell("this one only looks" in g, f"{what_}, signed and with the right list: {g}")
+                l = order("look", "--claw", "/pi/claw.txt"); tell("with claw.txt list" in l, "look with claw.txt"); tell(everything() == before, "nothing was written to the card")
+                here(); r = pi.remote("reboot"); tell("restarting" in r.stdout and said("net-boot-pi v26.12.28", 25), "a signed reboot: the old loader is back"); time.sleep(3); tell(everything() == before, "and the card is still the same, byte by byte")
+            elif part == "upgrade-wait":                # a quarter of an hour
+                begin = time.time(); here(); tell(said("net-boot-pi v26.12.28", 1000) and 850 < time.time() - begin < 950 and "BACK AGAIN" not in log(), f"nobody says anything: after {time.time() - begin:.0f} s it restarts, and the old loader is back"); tell(everything() == before, "nothing was written")
+            else:                                       # upgrade-cut, -2, -3: the plug comes out after each single write. Three parts share these cards. Each card goes into a Pi and starts
+                pool, PIECE = {}, 128 << 10             # a card is a list of pieces, and equal pieces are there once. As whole copies the cards took 5 GB in each part, and black went down (31 December 2026)
+                def thin(b): return [pool.setdefault(x, x) for x in (bytes(b[k:k + PIECE]) for k in range(0, len(b), PIECE))]
+                def full(card): return b"".join(card)
+                def phase(what_, *more_):               # one order, and the cards that the power off after each of its writes would leave
+                    l = order("look", *more_); writes = [(int(a), int(b)) for a, b in re.findall(r"sector (\d+), (\d+) long", l.split("try list")[0 if what_ == "try" else -1])]; first = (pi.RUN / "card.img").open("rb").read(66 << 20)
+                    r = subprocess.Popen(["docker", "exec", "-u", pi.ME, pi.NAME, "python3", "-IB", "/lab/tools/card.py", pi.address(), what_, lists(l)[what_], "--key", "/keys/key.pem"], text=True, stdout=subprocess.PIPE); taken = []
+                    while r.poll() is None:
+                        pi.qmp("stop"); b = (pi.RUN / "card.img").open("rb").read(66 << 20); pi.qmp("cont"); b = thin(b)
+                        if not taken or taken[-1] != b: taken.append(b)
+                        time.sleep(.15)
+                    g = r.communicate()[0]; tell("DONE" in g or (what_ == "try" and "does not confirm" in g), f"{what_}: {g.strip().splitlines()[-1]}"); end = (pi.RUN / "card.img").open("rb").read(66 << 20); pi.power(False)
+                    pieces = [(at_ + k, min(128, n - k)) for at_, n in writes for k in range(0, n, 128)]; states = [thin(first)]
+                    for at_, n in pieces: b = bytearray(full(states[-1])); b[at_ * 512:(at_ + n) * 512] = end[at_ * 512:(at_ + n) * 512]; states.append(thin(b))
+                    tell(full(states[-1]) == end, f"{what_}: the {len(pieces)} writes of the list make the new card out of the old one, byte by byte: nothing else was written")
+                    tell(len(taken) > 2 and all(between(full(b), pieces, states, end) for b in taken), f"{what_}: {len(taken)} looks at the card meanwhile: the writes come in the order of the list"); return states
+                def between(b, pieces, states, end):                         # caught in the middle of the writing: is it one of these cards, or on the way from one to the next, sector by sector?
+                    at_ = 0
+                    while at_ < len(pieces) and all(b[k * 512:(k + 1) * 512] == end[k * 512:(k + 1) * 512] for k in range(pieces[at_][0], sum(pieces[at_]))): at_ += 1
+                    if at_ == len(pieces): return b == end
+                    c_ = bytearray(full(states[at_])); a_, n = pieces[at_]
+                    for k in range(a_, a_ + n):
+                        if b[k * 512:(k + 1) * 512] == end[k * 512:(k + 1) * 512]: c_[k * 512:(k + 1) * 512] = end[k * 512:(k + 1) * 512]
+                    return bytes(c_) == b
+                cards_ = phase("try"); tries = len(cards_); (pi.RUN / "tryboot").touch(); tell(begins() and NEWEST in log(), "the new loader starts one time from the card"); cards_ += phase("go", "--claw", "/pi/claw.txt")
+                serves("upgrade"); mine_ = range({"upgrade-cut": 0, "upgrade-cut-2": 1, "upgrade-cut-3": 2}[part], len(cards_), 3); good = again_good = more = 0; new_ones = []
+                for i in mine_:
+                    print(f"     {part}: the card after write {i}", flush=True)
+                    if pi.powered(): pi.power(False)
+                    with (pi.RUN / "card.img").open("r+b") as f: f.write(full(cards_[i]))
+                    if not begins(): tell(False, f"the power off after write {i}: it does not start"); (OUT / f"cut-{i}.img").write_bytes(full(cards_[i])); continue
+                    good += 1; new_ones += [i] * ("v26.12.28" not in log())
+                    if i % 4 == 0 or i > len(cards_) - 4:
+                        l = order("look", "--claw", "/pi/claw.txt"); more += 1; ok = "all of it is there" in l
+                        if "go does not count" in l: ok = tried(); l = order("look", "--claw", "/pi/claw.txt")
+                        if "all of it is there" not in l.split("card go")[-1].splitlines()[-1]: g = order("go", lists(l).get("go", "0" * 64)); ok = "DONE" in g
+                        ok = ok and read("kernel8.img") == NEW and read("kernel8.old") == OLD and read("claw.txt") == secret.encode() and read("boot.txt") == settings_before and whole()[0]; again_good += ok; ok or tell(False, f"after write {i}, go once more: {l} {g}")
+                tell(good == len(mine_), f"{tries} cards of try, {len(cards_) - tries} of go, the power off after write {mine_[0]}, {mine_[1]}, ... {mine_[-1]}: {good} of {len(mine_)} start and get a system from the server, {new_ones or 'none'} with the new loader"); tell(again_good == more, f"go once more on {more} of them: {again_good} are complete then, and boot.txt is the same")
+            alive()
+        elif part == "keep-lost":                       # a board that loses the count of failed starts. The emulator keeps its memory over a restart, so the power switch plays the loss
+            fresh("keep-hang"); pi.power(True); pi.plug(); said("FROM THE SERVER"); serves("keep-b")
+            for n in range(1, 5): again(); tell(said("FROM THE CARD") and "BACK AGAIN" not in log(), f"start {n} without the count: the kept one that hangs, from the card, and no word of BACK AGAIN" + (f" ({shot()})" if n == 4 else ""))
+            time.sleep(3); here(); press(True); expect("LET GO NOW", "the button goes down while the system hangs, and stays down", 60); press(False); tell(said("FROM THE SERVER", 60) and chick(w=word_b), f"let go: factory reset, and {word_b} from the server ({shot()})")
+            fresh("keep-hang"); pi.power(True); pi.plug(); said("FROM THE SERVER"); serves("keep-b"); pi.power(False); pi.settings("keep = no"); again(); tell(said("FROM THE SERVER") and chick(w=word_b), f"without a button: keep = no in boot.txt, and {word_b} comes from the server")
+        elif part == "keep-linux":
+            start("system = p-linux", keep=True); expect("number 1 is on it and was read back", "a Linux of 32 MB is kept", 180); pi.power(False); pi.stop_server(); again(plug=False); expect("FROM THE CARD", "without a server and a cable, from the card", 60); tell(chick(seconds=90), f"the chick of OpenWrt, every pixel ({shot()})")
+            log_ = pi.serial(); tell("Brought up 1 node, 4 CPUs" in log_, "all four cores run")
+        elif part == "straight":
+            start(); before = hashlib.sha256((pi.RUN / "card.img").read_bytes()).hexdigest(); t = time.time()
+            tell(chick(), f"the chick with {word}, every pixel, {time.time() - t:.1f} s after power-on ({shot()})")
+            time.sleep(20); tell(chick(seconds=2) and pi.serial().count("net-boot-pi v") == 1, "20 s later it is still there: the watchdog was stopped")
+            for n in (2, 3): pi.power(False); pi.power(True); pi.plug(); tell(chick(), f"start {n}, after the plug was pulled")
+            pi.power(False); tell(hashlib.sha256((pi.RUN / "card.img").read_bytes()).hexdigest() == before, "the card is the same, byte by byte, after three starts")
+        elif part == "linux":
+            start("system = p-linux"); expect("START: p-linux", "a Linux of 32 MB is loaded and checked", 120); t = time.time(); picture = chick(seconds=60)
+            tell(picture, f"the chick of OpenWrt with {word}, every pixel, {time.time() - t:.0f} s after its start ({shot()})"); log = pi.serial()
+            tell("All CPU(s) started at EL2" in log and "Brought up 1 node, 4 CPUs" in log, "all four cores run, as after a start from the card")
+            time.sleep(max(1, 32 - (time.time() - t))); tell(chick(seconds=2) and pi.serial().count("net-boot-pi v") == 1, f"{time.time() - t:.0f} s after its start it is still there: Linux feeds the watchdog")
+        elif part == "wifi":
+            join = ("wifi_name = flow-lab", "wifi_password = starry-night")
+            start(*join, plug=False); pi.stick(); t = time.time(); tell(chick(seconds=60), f"over the Wi-Fi stick, WPA2: the chick with {word}, every pixel, after {time.time() - t:.1f} s ({shot()})")
+            time.sleep(20); tell(chick(seconds=2) and pi.serial().count("net-boot-pi v") == 1, "20 s later it is still there"); pi.power(False)
+            pi.power(True); pi.plug(); tell(chick() and "Wi-Fi stick" not in pi.serial(), "the same card with a LAN adapter: it uses the cable"); pi.power(False)
+            pi.settings("wifi_password ="); pi.power(True); pi.stick(passphrase=""); tell(chick(seconds=60), f"a network without a password ({shot()})")
+        elif part == "wifi-wrong":
+            start(plug=False); pi.stick(); expect("NO WI-FI NAME", "a stick, and no name in boot.txt"); pi.power(False)
+            pi.settings("wifi_name = flow-lab", "wifi_password = not-the-right-one"); pi.power(True); pi.stick(); expect("WRONG PASSWORD?", "a wrong password", 60)
+            tell("not-the-right-one" not in pi.serial() and "psk" not in pi.serial().lower(), "the password is not in what the serial port says"); pi.power(False)
+            pi.settings("wifi_name = other-net", "wifi_password = starry-night"); pi.power(True); pi.stick(); expect("NETWORK NOT FOUND", "a network that is not there", 60)
+            pi.air("ssid", "other-net"); tell(chick(seconds=60), "then it is there: the chick by itself")
+        elif part == "wifi-out":
+            start("system = p-big", "wifi_name = flow-lab", "wifi_password = starry-night", plug=False); pi.stick(); said("has p-big", 60)
+            for what, out, back in (("the access point", lambda: pi.air("up", False), lambda: pi.air("up", True)), ("the stick", pi.unplug, pi.stick)):
+                time.sleep(4); picture = shot(); tell("download:" not in pi.serial()[mark:], f"{what}: the download is still going on"); here(); out(); expect("The Wi-Fi is gone, or the stick came out", f"{what} away in the middle of a download ({picture})", 40)
+                here(); time.sleep(3); back(); tell(said("has p-big", 60), f"{what} back: it asks the server anew")
+            tell(pi.serial().count("net-boot-pi v") == 1, "the loader has run all the time")
+        elif part == "server":
+            start(server=False); expect("NO SERVER", "nobody answers"); here()
+            for fault, words in (("noise", "is no net-boot server"), ("500", "The server says 500"), ("cut", "CUT OFF"), ("damage", "REFUSED. The kernel is not what the plan says")):
+                here(); pi.server("--fault", fault); expect(words, f"a server with --fault {fault}", 40)
+            pi.server(); tell(chick(seconds=40), f"then a good one: the chick comes by itself, after all of these ({shot()})")
+        elif part == "stall":
+            start(server=False); pi.server("--fault", "stall"); expect("has stopped sending", "a server that falls asleep in the middle", 40)
+            tell(got("kernel") == 1 and "NO ANSWER" not in pi.serial(), "something had come, so it has not asked again at once"); pi.server(); tell(chick(seconds=40), "then a good one: the chick by itself")
+        elif part == "lost-cable":
+            lost("the first request", 0); lost("each of the first two requests", 0, 1); lost("the request for the kernel", 1)
+            start(plug=False); pi.server("--fault", "slow"); pi.plug(); came = arrives(); log = (pi.RUN / "server.log").read_text()
+            tell(came, f"a server that takes 5 s for each answer: the system starts {clock('START')[0] - clock('SERVER: 10.0.5.2:6480')[0]:.1f} s after the first request; the chick ({shot()})")
+            tell(log.count("bytes in") == 2, f"it sent {log.count('bytes in')} answers, the plan and the kernel; {log.count('hung up')} requests were given up before, and nothing was sent for them")
+        elif part == "lost-wifi":
+            lost("over the Wi-Fi stick, the first request", 0, lines=(join := ("wifi_name = flow-lab", "wifi_password = starry-night")), way=pi.stick)
+            start(*join, plug=False); lose(); pi.stick(); expect("has stopped sending after 0 KB of the plan", "over the Wi-Fi stick, all three are lost", 90); patient(13, 18)
+        elif part == "lost-gap":
+            start(plug=False); lose(0); drop("ingress match u8 4 4 at 33 match ip sport 60000 0xffff")                  # its RST, and all of the next ones
+            for c in (1, 2, 3): drop(f"ingress match ip sport {60000 + c} 0xffff")
+            pi.plug(); said("SERVER: 10.0.5.2:6480", 60); wait = time.time() + 20
+            while not any(map(requests, wire())) and time.time() < wait: time.sleep(.05)
+            time.sleep(max(0, requests(wire()[0])[0] + 5.5 - time.time())); pi.inside("tc", "qdisc", "del", "dev", "tap0", "clsact", user="0"); came = arrives(); took = clock("START")[0] - clock("SERVER: 10.0.5.2:6480")[0]
+            tell(came and took < 12 and "Next try" not in pi.serial(), f"nothing of the Pi gets through for 5.5 s, no new connection either: the system starts {took:.1f} s after the first request, without a red message; the chick ({shot()})")
+        elif part == "lost-long":
+            start(plug=False); lose(); pi.plug(); expect("NO ANSWER. It asks again (2 of 3) for the plan", "all requests are lost"); tell(yellow(), "that stands on the monitor, in yellow"); kept = []
+            for n in (1, 2, 3): expect("has stopped sending after 0 KB of the plan", f"round {n}, all three are lost", 60); patient(7, 12); time.sleep(1); kept.append(keeps()); here()
+            sent = wire(); tell(len(sent) == 9 and all(map(given_up, sent)), f"{len(sent)} connections in three rounds; {sum(map(given_up, sent))} ended with a RST and sent nothing more")
+            tell(len(set(kept)) == 1 and kept[0][0] == kept[0][2] == 0, "after each round: " + "; ".join(f"{c} connections and {m} KB of free memory in the loader, {s} connections at the server" for c, m, s in kept))
+            pi.inside("tc", "qdisc", "del", "dev", "tap0", "clsact", user="0"); tell(chick(seconds=60) and got("plan") == 1, f"then nothing is lost any more: the chick by itself. The server got {got('plan')} request for the plan; more would be late ones")
+        elif part == "sizes":
+            start(size="800x480"); tell(chick("800x480"), f"a monitor with 800x480 ({shot()})"); start("server = boot.test", "usb = slow", size="1920x1080"); time.sleep(3); shot()
+            tell(chick("1920x1080"), f"1920x1080, the server by its name, and usb = slow ({shot()})")
+        elif part == "adapter":
+            start(plug=False); expect("NO ADAPTER", "without an adapter"); time.sleep(5); pi.plug(); pi.cable(False); expect("NO CABLE", "an adapter that comes late, without a cable")
+            time.sleep(4); pi.cable(True); tell(chick(), "the cable comes, too: the chick by itself")
+        elif part == "keep-big":                        # OpenWrt with all of claw-openwrt, 126 MB, as large as a system for the real board (#200)
+            size_ = sum((OUT / f"keep-big/{f}").stat().st_size for f in ("kernel", "tree", "root")); fresh("keep-big"); same = files(); pi.power(True); pi.plug(); expect("number 1 is on it and was read back", f"a system of {size_} bytes is kept; a slot has room for {128 << 20}", 240)
+            print(next(l for l in log().splitlines() if "was read back" in l)); expect("STATE: ", "its Linux runs, from the server", 120); serves(None)
+            for n in (1, 2): again(plug=False); expect("FROM THE CARD", f"start {n} without a server, an adapter and a cable", 120); expect("STATE: NO ADAPTER", "and its Linux runs", 120); tell("NO SERVER" not in log() and slots() == [1, 0], "nobody was asked")
+            serves("keep-a"); again(held=True); expect("LET GO NOW", "the button of the HAT, 3 s"); press(False); expect("FACTORY RESET. It gets", "a factory reset"); tell(said("FROM THE SERVER", 60) and chick(w=word_a), f"the way back: {word_a} from the server"); serves(None); again(plug=False); tell(said("FROM THE CARD") and chick(w=word_a), f"and from now on {word_a} from the card, without a server"); pi.power(False)
+            tell(files() == same, "the MBR and the files on the card are the same, byte by byte")
+        elif part == "keep-trial":                      # a system on trial goes away by itself, so it must not become the kept one
+            fresh("keep-try"); pi.power(True); pi.plug(); expect("on trial: not kept", "a system with claw.try=60 among its words", 120); expect("FROM THE SERVER", "it starts"); serves("keep-a"); expect("STATE: ", "its Linux runs", 120); tell(slots() == [0, 0], "nothing is on the card")
+            here(); expect("net-boot-pi v", "the trial is over, and the loader is back", 150); tell(said("FROM THE SERVER", 90) and chick(w=word_a) and slots() == [1, 0], f"the server has {word_a} by now: it starts, and is kept"); serves(None); again(plug=False); tell(said("FROM THE CARD") and chick(w=word_a), f"without a server: {word_a} from the card")
+        elif part == "link-late":                       # as the adapter on the real board: first it says that there is no cable, and 3 s later that there is one (#200)
+            start(plug=False); pi.dhcp(False); pi.dhcp(True, "--no-ping"); pi.qmp("stop"); pi.plug(); pi.cable(False); pi.qmp("cont"); said("CABLE: ", 10); time.sleep(3); pi.cable(True); tell(chick(), "the adapter needs 3 s for its cable: the chick")
+            l = log(); order_ = [w for _, w in sorted((l.find(w), w) for w in ("waits for the network", "connected", "asks the network") if w in l)]
+            tell(order_ == ["waits for the network", "connected", "asks the network"] and not any(w in l for w in ("came out", "NO CABLE", "not connected", "Retrying")), f"white until the cable is there, green once, DHCP only then, and nothing red: {order_}")
+        elif part == "link-wakes":                      # as the red line of the real board (#200): at first the adapter is silent, then it says that there is no cable, and after 3 s that there is one. ./build loader-late, and loader-guess, which must turn red here
+            for kind in ("late", "guess"):
+                pi.rm(); pi.new("server = 10.0.5.2", "system = p-egg", f"key = {mine}"); shutil.copy(WORK / f"out/kernel8-{kind}.img", pi.RUN / "kind.img"); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/kind.img", "::kernel8.img"); pi.server(); pi.power(True)
+                pi.dhcp(False); pi.dhcp(True, "--no-ping"); pi.qmp("stop"); pi.plug(); pi.cable(False); pi.qmp("cont"); said("CABLE: ", 10); time.sleep(3); pi.cable(True); good = chick(); l = log(); red = [w for w in ("came out", "NO CABLE", "not connected") if w in l]
+                if kind == "late": tell(good and not red and l.count("CABLE: connected") == 1, f"silent for a second, then no cable, then a cable: white, green once, nothing red, and the chick {red}")
+                else: tell(good and "came out" in red and l.count("CABLE: connected") == 2, f"with the old rule, silence is a cable: green, red, green, as on the real board {red}")
+        elif part == "link-silent":                     # an adapter that never says a word about its cable: played by a driver that does not hear it, in ./build loader-silent
+            pi.rm(); pi.new("server = 10.0.5.2", "system = p-egg", f"key = {mine}"); shutil.copy(WORK / "out/kernel8-silent.img", pi.RUN / "silent.img"); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/silent.img", "::kernel8.img"); pi.server(); pi.power(True); pi.plug()
+            tell(chick(), "nothing is said about the cable: the chick all the same"); a_, b_ = clock("waits for the network")[0], clock("CABLE: connected")[0]; tell(3.5 <= b_ - a_ <= 6 and "came out" not in log() and "NO CABLE" not in log(), f"it counts as connected after {b_ - a_:.1f} s, and nothing is red")
+        elif part.startswith("starts"):                 # no claim of the README: how long does the emulator take until it answers? The card is written before each start, as in upgrade-cut
+            pi.WAIT = 170; pi.new("server = 10.0.5.2", "system = p-egg", f"key = {mine}", keep=True); first = (pi.RUN / "card.img").open("rb").read(66 << 20); all_ = []
+            for n in range(50):
+                with (pi.RUN / "card.img").open("r+b") as f: f.write(first)
+                t = time.time(); pi.power(True, "1280x720", *pi.HAT); end = time.time(); steps = [float(l.split()[0]) for l in (pi.RUN / "power.log").read_text().splitlines()]; took = [b - a for a, b in zip([t, *steps], [*steps, end])]; all_.append((end - t, *took)); time.sleep(1); pi.power(False)
+                if end - t > 5: print(f"     {part}, start {n}: {end - t:.1f} s: docker {took[0]:.1f}, config.txt {took[1]:.1f}, the other files {took[2]:.1f}, QEMU until it answers {took[3]:.1f}; load {os.getloadavg()[0]:.0f}", flush=True)
+            for k, what in enumerate(("from the power to the answer", "docker exec", "config.txt from the card", "firmware and kernel from the card", "QEMU until it answers")): v = sorted(x[k] for x in all_); print(f"     {part}: {what}: middle {v[25]:.2f} s, the longest five {', '.join(f'{x:.2f}' for x in v[-5:])}")
+            tell(True, f"50 starts, load {os.getloadavg()[0]:.0f}, {sum(x[0] > 10 for x in all_)} took more than 10 s")
+        elif part == "hub":                             # a USB hub in the socket: a keyboard at 1.1, the network adapter at 1.3. Each loader that there is: the one on Nat's card first
+            for name, image in (("the loader of 28 December", WORK / "in/old-loader.img"), ("the one of 29 December", WORK / "in/new-loader.img"), ("the newest", WORK / "out/kernel8.img")):
+                if not image.is_file(): print(f"     {name} is left out: there is no {image}"); continue
+                def begin():
+                    pi.rm(); pi.new("server = 10.0.5.2", "system = p-egg", f"key = {mine}"); shutil.copy(image, pi.RUN / "loader.img"); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/loader.img", "::kernel8.img")
+                    b = pi.RUN / "boot.txt"; b.write_bytes(re.sub(rb"(?m)^keep *=.*\n", b"", b.read_bytes())); pi.inside("mcopy", "-o", "-i", "/pi/card.img@@4M", "/pi/boot.txt", "::boot.txt"); pi.server()
+                def ends(what): t = time.time(); good = chick(seconds=60); tell(good and pi.serial().count("net-boot-pi v") == 1 and "assertion failed" not in pi.serial(), f"{name}, {re.search(r'net-boot-pi (v[^ ]+)', pi.serial())[1]}: {what}: the chick after {time.time() - t:.0f} s ({shot()})")
+                begin(); pi.power(True, "1280x720", "-S"); put("hub", "keyboard", "adapter"); ends("all of it plugged in before the power comes"); pi.power(False)
+                pi.power(True); here(); said("NO ADAPTER", 20); time.sleep(3); put("hub", "keyboard", "adapter"); ends("nothing at the start, then the hub with all that hangs on it"); pi.power(False)
+                pi.power(True, "1280x720", "-S"); put("hub", "keyboard"); time.sleep(12); picture = shot(); words = [l.partition("] ")[2] for l in pi.serial().splitlines() if "ADAPTER" in l or "driver" in l][-1:]
+                put("adapter"); ends(f"the hub with the keyboard alone ({words}, {picture}), the adapter 12 s later"); here(); pi.power(False)
+                pi.power(True, "1280x720", "-S"); put("hub", "adapter"); ends("the hub with the adapter alone"); pi.power(False)
+                other = disk("system = p-none"); same = other(), files()
+                pi.power(True, "1280x720", "-S"); put("hub", "disk", "mouse", "adapter"); ends("a storage device, a mouse and the adapter, before the power comes. The storage device is a twin of the card that names another system"); pi.power(False)
+                pi.power(True); here(); said("NO ADAPTER", 20); put("hub", "disk"); time.sleep(8); put_ = pi.serial(); tell("NO ADAPTER" in put_ or "No driver here" in put_, "the storage device alone: it goes on waiting for an adapter"); pi.qmp("device_add", id="adapter", bus="usb-bus.0", driver="usb-net", port="1.3", netdev="lan", mac="00:00:5e:00:53:0a"); ends("the adapter after the storage device"); pi.power(False)
+                tell((other(), files()) == same, f"{name}: nothing was written on the storage device, nor on the card")
+        elif part == "pulled":
+            start("system = p-big"); said("has p-big")
+            for what, out, back in (("the cable", lambda: pi.cable(False), lambda: pi.cable(True)), ("the adapter", pi.unplug, pi.plug)):
+                time.sleep(4); picture = shot(); tell("download:" not in pi.serial()[mark:], f"{what}: the download is still going on"); here(); out(); expect("The cable or the adapter came out", f"{what} out in the middle of a download ({picture})")
+                here(); time.sleep(3); back(); tell(said("has p-big", 40), f"{what} in again: it asks the server anew")
+            here(); tell(said("this kernel is too short", 1) == 0 and pi.serial().count("net-boot-pi v") == 1, "the loader has run all the time")
+        elif part == "refused":
+            start("system = p-unsigned"); expect("The plan is not signed", "a plan without a signature"); pi.power(False)
+            pi.settings("system = p-other"); pi.power(True); pi.plug(); expect("The key in boot.txt has not signed this plan", "signed by another key"); pi.power(False)
+            pi.settings("system = p-none"); pi.power(True); pi.plug(); expect("has no system called", "a system that is not there"); pi.power(False)
+            pi.settings("system = p-swapped"); pi.power(True); pi.plug(); expect("The plan is for", "a signed plan of another system in its place"); pi.power(False)
+            pi.settings("system = p-unsigned", "key ="); pi.power(True); pi.plug(); expect("No key in boot.txt", "without a key in boot.txt it starts, and says so")
+        elif part == "hang":
+            start("system = p-hang"); expect("If it hangs, this loader comes back", "a kernel that hangs in its first instruction is started"); here()
+            t = expect("BACK AGAIN. \"p-hang\" was started and has ended or hung (1 times)", "the loader is back by itself", 60); tell(10 < t < 25, f"that took {t:.0f} s: the watchdog has 15")
+            tell(said("(2 times)", 60), "it tries again, and is back again")
+        elif part == "button":
+            pi.rm(); pi.new("server = 10.0.5.2", "system = p-button", f"key = {mine}"); pi.server()
+            pi.power(True, "1280x720", "-chardev", "socket,id=hat,path=hat.sock,server=on,wait=off", "-device", "respeaker-2mic,id=hat,version=2,chardev=hat"); pi.plug()
+            def press(down): pi.qmp("qom-set", path="/machine/peripheral/hat", property="button", value=down)
+            expect("button: ready, GPIO 17 is 1", "the button of the ReSpeaker HAT"); here(); time.sleep(17); tell(pi.serial().count("net-boot-pi v") == 1 and "down" not in pi.serial()[mark:], "it waits, and the watchdog is stopped")
+            for n in (1, 2): here(); press(True); expect(f"button: down, {n}", f"press {n}", 5); here(); press(False); expect(f"button: up, {n}", "let go", 5)
+            here(); press(True); time.sleep(2); press(False); expect("button: up, 3", "held for 2 s, let go", 5); time.sleep(2); tell("restart" not in pi.serial()[mark:], "no restart after 2 s")
+            here(); press(True); expect("button: held for 3 s, restart", "held for 3 s", 8); press(False)
+            expect("button: ready, GPIO 17 is 1", "the Pi starts again and downloads again", 60); tell(pi.serial()[mark:].count("net-boot-pi v") == 1, "it came through the loader, once")
+        elif part == "mqtt":
+            pi.rm(); pi.new("server = 10.0.5.2", "system = p-mqtt", f"key = {mine}"); pi.server(); far = pi.NAME + "-far"
+            pi.inside("sh", "-c", "printf 'listener 1883 0.0.0.0\\nallow_anonymous true\\n' > /pi/far.conf")
+            pi.sh("docker", "run", "-d", "--rm", "--name", far, "--network", f"container:{pi.NAME}", "--memory", "200m", "--memory-swap", "200m", "-v", f"{pi.RUN}/far.conf:/mosquitto/config/mosquitto.conf:ro", BROKER)
+            def there(*c): return pi.sh("docker", "exec", far, *c, check=False).stdout.strip()
+            def hears(topic, do, seconds=4, at="127.0.0.1"):
+                s = subprocess.Popen(["docker", "exec", far, "mosquitto_sub", "-h", at, "-v", "-t", topic, "-W", str(seconds)], text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); time.sleep(1); do(); return s.communicate()[0].splitlines()
+            pi.power(True, "1280x720", "-chardev", "socket,id=hat,path=hat.sock,server=on,wait=off", "-device", "respeaker-2mic,id=hat,version=2,chardev=hat"); pi.plug()
+            def press(seconds): pi.qmp("qom-set", path="/machine/peripheral/hat", property="button", value=True); time.sleep(seconds); pi.qmp("qom-set", path="/machine/peripheral/hat", property="button", value=False)
+            expect("START: p-mqtt", "the Linux with the broker is loaded and checked", 120); here(); expect("LOOKING_FOR_USB", "it reads boot.txt from the card", 90)
+            time.sleep(3); pi.unplug(); time.sleep(2); pi.plug()                      # the emulator does not tell Linux of an adapter that was there before
+            expect("mqtt-pi: address 10.0.5.", "out and in again: an address", 90); said("panel: 2 10.0.5.", 20); time.sleep(1)
+            line = [x for x in pi.serial().splitlines() if "mqtt-pi: address" in x][-1]; ip = line.split("address ")[1].split(",")[0]; me = "pi/" + line.rsplit("pi/", 1)[1].strip("/ ")
+            time.sleep(6); tell({f"{me}/online 1", f"{me}/address {ip}"} <= set(hears(me + "/#", lambda: None)), f"the bridge: the other broker knows that it is online, and its address ({shot()})")
+            here(); there("mosquitto_pub", "-t", me + "/cmd/reboot", "-m", "now"); early = "first minute" in pi.serial()[mark:] or said("first minute", 6)
+            tell(early and "RESTART" not in pi.serial()[mark:], "cmd/reboot in the first minute is not done")
+            got = hears(me + "/button", lambda: press(.4)); tell(got == [f"{me}/button down 1", f"{me}/button up 1"], f"a press arrives at the other broker, once: {got}")
+            got = hears("#", lambda: there("mosquitto_pub", "-t", me + "/cmd/try", "-m", "hello"), at=ip); tell(got.count("cmd/try hello") == 1, "a command from there arrives at the broker of the Pi, once")
+            got = hears("#", lambda: there("mosquitto_pub", "-t", "other/thing", "-m", "x"), at=ip); tell(not any("other/thing" in x for x in got), "what is not below its own name does not")
+            time.sleep(35); here(); there("mosquitto_pub", "-t", me + "/cmd/reboot", "-m", "now")
+            expect("net-boot-pi v", "after the first minute: the loader is back", 30); expect("START: p-mqtt", "and loads again", 120); tell("BACK AGAIN" not in pi.serial()[mark:], "without taking it for a failure")
+        elif part == "quiet":                           # a system of 40 MB that does nothing at all, and a network that begins to talk when it has started. One packet is enough: a question of the loader to the adapter that is still open gets one answer
+            sent = (WORK / "still").read_bytes(); noise = "import socket, time; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)\nwhile True: s.sendto(b'NOISE' * 20, ('10.0.5.255', 9)); time.sleep(.003)"
+            for n in (1, 2, 3):
+                start("system = p-still"); expect("START: p-still", f"start {n}: 40 MB are loaded and checked", 120)
+                time.sleep(4)                           # what comes before the system is in its place gets written over
+                pi.inside("python3", "-Ic", noise, detach=True); time.sleep(4); pi.qmp("stop"); pi.qmp("pmemsave", val=0x80000, size=len(sent), filename="memory"); is_ = (pi.RUN / "memory").read_bytes()
+                other = [b for b in range(0, len(sent), 64) if is_[b:b + 64] != sent[b:b + 64]]
+                tell(is_[:4] == sent[:4] and not other, f"start {n}: 4 s of broadcasts later " + (f"{len(other) * 64} bytes at {other[0] + 0x80000:#x} are others, {is_.count(b'NOISE')} times the word of a broadcast" if other
+                     else "its memory is still what the server has sent, byte by byte"))
+        elif part == "address":
+            pi.rm(); pi.new("server = 10.0.5.2", "system = p-egg", f"key = {mine}"); pi.dhcp(False); pi.server(); pi.power(True); pi.plug()
+            expect("NO ADDRESS", "nobody gives an address", 40); pi.dhcp(True); tell(chick(seconds=60), "then somebody does: the chick by itself")
+        elif part == "card":
+            start("server ="); expect("boot.txt on the card has no server", "the card as it is built"); pi.power(False)
+            pi.settings("server = 10.0.5.2", "key = 1234"); pi.power(True); expect("has a mistake in line", "half of a key"); pi.power(False)
+            pi.inside("mdel", "-i", "/pi/card.img@@4M", "::boot.txt"); pi.power(True); expect("cannot be read", "no boot.txt")
+    except BaseException as e: tell(False, f"it stopped: {e!r}")
+    finally:
+        for f in ("serial.log", "server.log", "qemu.log", "wire.log"):
+            if (pi.RUN / f).exists(): shutil.copy(pi.RUN / f, OUT / f"{part}-{f}")
+        if part == "mqtt": pi.sh("docker", "stop", "-t", "1", pi.NAME + "-far", check=False)
+        pi.rm()
+    return bad
+
+
+def names():                                            # no Pi: two classes or functions of one name, of which the linker keeps one without a word
+    bad = 0
+    def tell(good, what): nonlocal bad; bad += not good; print("ok  " if good else "BAD ", f"names: {what}", flush=True)
+    r = subprocess.run([LAB / "build", "shell", "/lab/test/names.sh"], capture_output=True, text=True); tell(r.returncode == 0, "the check finds two classes of one name, and takes one class in two files" if r.returncode == 0 else r.stdout + r.stderr)
+    for name, (folder, work) in MADE.items():
+        if not list((LAB.parent / folder).glob("kernel8*.map")): print(f"names: {name} is left out, it is not built here"); continue
+        r = subprocess.run([LAB / "build", "names", LAB.parent / folder, LAB.parent / work], capture_output=True, text=True); tell(r.returncode == 0, f"{name}: {(r.stdout + r.stderr).strip()}")
+    return bad
+
+
+def main(parts):
+    if parts[:1] == ["one"]: sys.exit(bool(one(*parts[1:])))
+    if "starts" in parts: PARTS.extend(f"starts-{k}" for k in range(1, 7))       # only if somebody asks for it: ./prove starts. With JOBS=1 one after the other
+    parts = [q for p in parts for q in ([p] if p in PARTS else [q for q in PARTS if q.startswith(p + "-")] or [p])]
+    if unknown := set(parts) - set(PARTS): sys.exit(f"no such part: {unknown}\n{__doc__}")
+    if not CLAW.is_file():
+        if "keep-claw" in parts and parts != PARTS: print(f"keep-claw is left out: there is no {CLAW}")
+        PARTS.remove("keep-claw"); parts = [p for p in parts if p != "keep-claw"]
+    if not UPGRADE: print("the parts \"upgrade\" are left out: ./build card-upgrade first, with .work/in/new-loader.img and old-loader.img"); PARTS[:] = [p for p in PARTS if not p.startswith("upgrade")]; parts = [p for p in parts if not p.startswith("upgrade")]
+    parts = list(parts or PARTS); wrong = 0
+    if "names" in parts:
+        parts.remove("names"); wrong = names()
+        if not parts: sys.exit(bool(wrong))
+    global alone; alone = (WORK / "prove.lock").open("w")     # two proofs in one folder would take each other's files away
+    try: fcntl.flock(alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: sys.exit("another ./prove works in this folder")
+    if OUT.exists(): shutil.rmtree(OUT)
+    OUT.mkdir(parents=True); mine = key("key-1"); key("key-2"); (OUT / "no-key").mkdir(); word = f"NET-{random.randrange(10000):04}"
+    pack("key-1", "egg", "--name", "p-egg", "--word", word); pack("key-1", "hang", "--name", "p-hang"); pack("key-1", "button", "--name", "p-button"); pack("key-1", "small-linux", "--emulator", "--name", "p-linux", "--word", word); pack("key-1", "mqtt", "--emulator", "--name", "p-mqtt")
+    for which, *system in (("keep-a", "egg", "--word", word + "-A", "--version", "one"), ("keep-b", "egg", "--word", word + "-B"), ("keep-hang", "hang"), ("loader", "file", "/work/out/kernel8.img", "--watchdog", "on"), *([("upgrade", "file", "/work/out/card-upgrade.img", "--watchdog", "on")] if UPGRADE else [])): pack("key-1", *system, "--name", "p-keep"); shutil.move(WORK / "serve/p-keep", OUT / which)
+    for one_, which, how in (("upgrade-look", "look", "--look-only"), ("upgrade-try", "played", "--flag-played")):
+        if one_ not in parts: continue
+        if (WORK / f"out/card-{which}.img").is_file(): pack("key-1", "file", f"/work/out/card-{which}.img", "--watchdog", "on", "--name", "p-keep"); shutil.move(WORK / "serve/p-keep", OUT / which)
+        else: print(f"{one_} is left out: ./build card-upgrade {how} first"); parts.remove(one_)
+    if CLAW.is_file() and {"keep-claw", "upgrade"} & set(parts): shutil.copy(CLAW, WORK / "claw.img"); pack("key-1", "file", "/work/claw.img", "--name", "p-keep", "--watchdog", "on"); shutil.move(WORK / "serve/p-keep", OUT / "claw")
+    for which, more in (("keep-big", ""), ("keep-trial", " claw.try=60 watchdog.open_timeout=60")):      # .work/in/openwrt: what ../../small-linux/claw-openwrt/build pack --emulator --name p-keep has made
+        if which not in parts: continue
+        if not (WORK / "in/openwrt/plan").is_file(): print(f"{which} is left out: there is no .work/in/openwrt"); parts.remove(which); continue
+        at = OUT / {"keep-trial": "keep-try"}.get(which, which); shutil.copytree(WORK / "in/openwrt", at); plan = (at / "plan").read_text().split("signature ")[0].rstrip("\n") + more + "\n"; (at / "plan").write_text(plan)
+        s = subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", OUT / "key-1/key.pem", "-in", at / "plan"], capture_output=True, check=True).stdout; (at / "plan").write_text(plan + f"signature {s.hex()}\n")
+    pack("key-2", "egg", "--name", "p-other"); pack("no-key", "egg", "--name", "p-unsigned")
+    (WORK / "big").write_bytes(random.randbytes(40 << 20)); pack("key-1", "file", "/work/big", "--name", "p-big")
+    (WORK / "still").write_bytes(bytes.fromhex("00000014") + random.randbytes((40 << 20) - 4)); pack("key-1", "file", "/work/still", "--name", "p-still")        # b .
+    swapped = WORK / "serve/p-swapped"
+    if swapped.exists(): shutil.rmtree(swapped)
+    shutil.copytree(WORK / "serve/p-egg", swapped)
+    subprocess.run([LAB / "build", "shell", "bash", "-c", 'gcc -O1 -o /tmp/egg /template/src/test/egg.c /template/src/egg.c && for s in 1280x720 800x480 1920x1080; do for w in "$0" "$0-A" "$0-B"; do /tmp/egg picture ${s%x*} ${s#*x} 2 $w > /work/prove/want-$s-$w.ppm; done; done', word], check=True)
+    begin, running, bad, waiting = time.time(), {}, int(wrong > 0), list(parts)
+    while waiting or running:
+        while waiting and len(running) < int(os.environ.get("JOBS", 7)): p = waiting.pop(0); running[p] = subprocess.Popen([sys.executable, __file__, "one", p, mine, word])
+        for p, r in list(running.items()):
+            if r.poll() is not None: bad += r.returncode != 0; del running[p]
+        time.sleep(.2)
+    print(f"{'all ok' if not bad else f'{bad} parts BAD'}, in the emulator, {time.time() - begin:.0f} s; see {OUT}"); sys.exit(bool(bad))
+
+
+main(sys.argv[1:])

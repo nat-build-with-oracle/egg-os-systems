@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# In the tool box: is there an instruction in the program that a Cortex-A53 of a Raspberry Pi 3 has not?   check PROGRAM
+# QEMU cannot answer this alone: its Cortex-A53 has the cryptography of Armv8, that of the Raspberry Pi has not.
+set -euo pipefail
+program=$1 list=$(mktemp); trap 'rm "$list"' EXIT
+llvm-objdump-18 -d --no-show-raw-insn --mattr=+all "$program" > "$list"
+awk -F'\t' '
+  /^[0-9a-f]+ <.*>:$/ { f = $0; sub(/^[0-9a-f]+ </, "", f); sub(/>:$/, "", f); next }
+  { op = $2; sub(/ .*/, "", op); n++ }
+  op ~ /^(cas|swp|ldadd|ldclr|ldeor|ldset|ldsmax|ldsmin|ldumax|ldumin|stadd|stclr|steor|stset)/ { k = "atomics of 8.1" }
+  op ~ /^(udot|sdot|usdot|sudot)$/                          { k = "dot product" }
+  op ~ /^(aes|sha1|sha256|sha512|eor3|bcax|rax1|xar)/ || (op ~ /^pmull/ && $0 ~ /\.1q/) { k = "cryptography" }
+  op ~ /^(ldapr|fjcvtzs|sqrdmlah|sqrdmlsh|fcmla|fcadd|bfdot|smmla|ummla|irg|rdvl|whilelo)/ || $0 ~ /\tz[0-9]+\./ { k = "other, later than 8.0" }
+  k { c[k]++; where[k, f]++; k = "" }
+  END { printf "%d instructions\n", n; for (k in c) printf "%s: %d\n", k, c[k]
+        for (w in where) { split(w, a, SUBSEP); printf "  %s\t%d\tin %s\n", a[1], where[w], a[2] } }' "$list" | tee "$list.out"
+rm "$list.out"
+echo "needs $(llvm-objdump-18 -T "$program" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1); libraries: $(llvm-readelf-18 -d "$program" | sed -n 's/.*\[\(.*\)\]/\1/p' | tr '\n' ' ')"

@@ -1,0 +1,43 @@
+# wasi-pi: WebAssembly programs on a Raspberry Pi 3 A+, without Linux. Every recipe is a line around ./build
+
+set positional-arguments
+
+# what there is
+default:
+    @just --list --unsorted
+
+# all that the emulator needs, or one step: tools, kernel, card, examples, cores, shell. The kernel is .work/out/kernel8.img
+build *step:
+    ./build "$@"
+
+# examples/ to .work/out/programs/
+examples:
+    ./build examples
+
+# what needs no Pi, on this computer: the memory of a program, its files, and the official tests of WASI
+test *names:
+    ./build test "$@"
+
+# how the engine was chosen: the same programs and the official tests on each of them, without an operating system
+compare *engines:
+    ./build compare "$@"
+
+# after it: random programs, the same ones in each engine. Do they answer what Wasmtime answers?
+dice *ways:
+    ./build dice "$@"
+
+# an emulated Pi 3 A+ that net-boot-pi has started with our kernel; ./run says what else there is
+up *options:
+    ./run up "$@"
+
+# a program for it, and what it writes until its end: just program .work/out/programs/hello.wasm -- you
+program file *options:
+    ./run program "$@"
+
+# everything that the README claims, in the emulator
+prove *parts:
+    ./prove "$@"
+
+# stop the emulated Pi
+rm:
+    ./run rm
